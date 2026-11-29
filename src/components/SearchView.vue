@@ -7,6 +7,7 @@ import { useBackendStore } from '@/stores/backend'
 import { isEncryptedMarkdown } from '@/services/encrypted-markdown'
 import { protectedPageView } from '@/services/protected-pages'
 import { pageBoundToSource } from '@/services/page-sources'
+import { highlightParts } from '@/services/search'
 
 const store = useWorkspaceStore()
 const backend = useBackendStore()
@@ -36,7 +37,14 @@ watch(() => JSON.stringify([store.searchStorageSourceId, backend.profile.endpoin
 })
 function openResult(index: number) {
   const result = store.searchResults[index]
-  if (result) store.openPage(result.page.id)
+  if (!result) return
+  store.recordSearchOpen(store.searchQuery, result.page.id)
+  store.openPage(result.page.id)
+}
+function useHistory(query: string) {
+  store.searchQuery = query
+  resetSelection()
+  input.value?.focus()
 }
 function onKeydown(event: KeyboardEvent) {
   const count = store.searchResults.length
@@ -71,12 +79,24 @@ onMounted(() => void nextTick(() => input.value?.focus()))
         <button v-if="lockedPages.length" type="button" @click="unlockOpen = true">解锁正文搜索</button>
         <span v-if="unlockNotice" role="status">{{ unlockNotice }}</span>
       </div>
-      <p v-if="!store.searchQuery" class="search-hint">输入关键词开始搜索。标题匹配和标签匹配会优先显示。</p>
+      <template v-if="!store.searchQuery.trim()">
+        <p class="search-hint">输入关键词开始搜索。多个词需同时出现，"短语" 原样匹配，-词 排除，tag:名称 按标签过滤，标题可用拼音首字母。</p>
+        <div v-if="store.searchHistory.queries.length" class="search-history">
+          <div class="search-history-head"><span>最近搜索</span><button type="button" @click="store.clearSearchHistory()">清空</button></div>
+          <div class="search-history-items">
+            <span v-for="query in store.searchHistory.queries" :key="query" class="search-history-item">
+              <button type="button" @click="useHistory(query)">{{ query }}</button>
+              <button type="button" class="search-history-remove" :aria-label="`删除搜索记录 ${query}`" @click="store.removeSearchHistoryQuery(query)">×</button>
+            </span>
+          </div>
+        </div>
+      </template>
       <p v-else class="search-summary">找到 {{ store.searchResults.length }} 个页面</p>
       <div class="search-results">
         <button v-for="(result, index) in store.searchResults" :key="result.page.id" :class="{ selected: index === selectedIndex }" @click="openResult(index)">
-          <div><strong>{{ result.page.title }}</strong><span v-if="result.page.tags.length">{{ result.page.tags.map((tag) => `#${tag}`).join('  ') }}</span><small class="search-source" :class="result.sourceKind">{{ result.sourceName }}</small></div>
-          <p>{{ result.snippet || '页面没有可预览的正文。' }}</p>
+          <div><strong><template v-for="(part, partIndex) in highlightParts(result.page.title, result.titleHighlights)" :key="partIndex"><mark v-if="part.mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></strong><span v-if="result.page.tags.length">{{ result.page.tags.map((tag) => `#${tag}`).join('  ') }}</span><small class="search-source" :class="result.sourceKind">{{ result.sourceName }}</small></div>
+          <p v-if="result.snippet"><template v-for="(part, partIndex) in highlightParts(result.snippet, result.highlights)" :key="partIndex"><mark v-if="part.mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></p>
+          <p v-else>页面没有可预览的正文。</p>
         </button>
       </div>
     </section>
@@ -88,4 +108,14 @@ onMounted(() => void nextTick(() => input.value?.focus()))
 .search-protection-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; color: var(--text-faint); font-size: 11px; line-height: 1.6; }
 .search-protection-hint button { border: 0; border-radius: 4px; padding: 3px 6px; color: var(--text-muted); background: transparent; font-size: 11px; }
 .search-protection-hint button:hover { color: var(--accent-strong); background: var(--accent-soft); }
+.search-results mark { border-radius: 2px; padding: 0 1px; color: var(--accent-strong); background: var(--accent-soft); font-weight: 600; }
+.search-history { margin: -6px 0 18px; }
+.search-history-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; color: var(--text-faint); font-size: 11px; }
+.search-history-head button { border: 0; border-radius: 4px; padding: 2px 6px; color: var(--text-muted); background: transparent; font-size: 11px; }
+.search-history-head button:hover { color: var(--accent-strong); background: var(--accent-soft); }
+.search-history-items { display: flex; flex-wrap: wrap; gap: 6px; }
+.search-history-item { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-elevated); }
+.search-history-item button { border: 0; padding: 4px 4px 4px 9px; color: var(--text-secondary); background: transparent; font-size: 12px; }
+.search-history-item .search-history-remove { padding: 4px 8px 4px 4px; color: var(--text-faint); }
+.search-history-item button:hover { color: var(--accent-strong); }
 </style>

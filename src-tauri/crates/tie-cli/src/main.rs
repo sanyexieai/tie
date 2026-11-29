@@ -34,6 +34,14 @@ enum FormatCmd {
 }
 
 #[derive(Subcommand, Debug)]
+enum SearchIndexCmd {
+    /// Show `.tie/search-index/` state without changing it
+    Status,
+    /// Drop the search index and index every page again
+    Rebuild,
+}
+
+#[derive(Subcommand, Debug)]
 enum FilesCmd {
     List {
         #[arg(long)]
@@ -180,6 +188,11 @@ enum Commands {
     Format {
         #[command(subcommand)]
         action: FormatCmd,
+    },
+    /// Local full-text search index (device cache, never synced)
+    SearchIndex {
+        #[command(subcommand)]
+        action: SearchIndexCmd,
     },
     /// Export a page closure into a directory
     Export {
@@ -410,6 +423,10 @@ fn run() -> Result<(), String> {
                     FilesCmd::Ingest { path, mode, title } => {
                         print_json(&ws.files().ingest(&mode, &path, title.as_deref())?)
                     }
+                },
+                Commands::SearchIndex { action } => match action {
+                    SearchIndexCmd::Status => print_json(&ws.search_index_status()),
+                    SearchIndexCmd::Rebuild => print_json(&ws.rebuild_search_index()?),
                 },
                 Commands::Format { action } => match action {
                     FormatCmd::Check => {

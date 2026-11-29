@@ -52,6 +52,9 @@ export interface SearchResult {
   page: Page
   score: number
   snippet: string
+  /** snippet / title 中的命中区间（UTF-16 偏移） */
+  highlights?: [number, number][]
+  titleHighlights?: [number, number][]
   sourceName: string
   sourceKind: StorageKind
 }

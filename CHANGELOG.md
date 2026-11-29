@@ -2,6 +2,15 @@
 
 All notable changes to Tie are documented in this file.
 
+## [1.0.71] - 2026-11-29
+
+- CLI / MCP 搜索改用 tantivy 本地索引（`.tie/search-index/`），按文件指纹增量更新；1000 页工作区无变化时查询约 30 ms。索引占用、损坏或版本不符时自动退回全量扫描或重建，不进 Git 同步、`tie pack` 与导出。
+- 中文按二元组切分，任意两字以上片段与单字均可命中；英文支持前缀与标题拼写容错。字段按标题、标签、小标题、正文加权，并参考最近修改时间排序。
+- 查询语法：多个词需同时出现（无结果时退为任一出现）、`"短语"` 原样匹配、`-词` 排除、`tag:名称` / `#名称` 按标签过滤。新增 `tie search-index status|rebuild`，`tie_doctor` 输出索引状态。
+- 应用内搜索与命令面板换用同规则的新引擎：标题与摘要高亮命中词，支持拼音全拼与首字母，结合收藏、最近打开和点击次数排序。
+- 搜索框为空时显示最近搜索，可单条删除或清空，仅存本机；打开加密页面时不记录查询词。
+- 修复全角标签无法被 `tag:` 过滤命中的问题。
+
 ## [1.0.70] - 2026-11-28
 
 - 设置弹窗不再自动扫描本地 CLI 或刷新 MCP 状态，仅在展开「Agent 知识库」配置后按需检测，减少每次重开设置时的卡顿。
@@ -336,7 +345,8 @@ All notable changes to Tie are documented in this file.
 - Express backend with JWT auth, workspace pages, S3 providers, and AI tag suggestions.
 - Unit tests for sync merge, attachments, transfer policy, and sync queue.
 
-[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.70...HEAD
+[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.71...HEAD
+[1.0.71]: https://github.com/sanyexieai/tie/releases/tag/v1.0.71
 [1.0.70]: https://github.com/sanyexieai/tie/releases/tag/v1.0.70
 [1.0.69]: https://github.com/sanyexieai/tie/releases/tag/v1.0.69
 [1.0.68]: https://github.com/sanyexieai/tie/releases/tag/v1.0.68

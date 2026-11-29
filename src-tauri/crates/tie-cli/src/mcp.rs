@@ -425,7 +425,7 @@ fn tool_defs() -> Vec<Value> {
             "exclude": { "type": "array", "items": { "type": "string" }, "description": "忽略这些节点及各自全部后代；优先使用节点 ID" }
         }))),
         tool("tie_search", "先用 tie_tree 逐级选择知识分类，再按关键词或标签搜索。root 限定相关子树，exclude 忽略无关分支；结果带分类路径。加密页面默认仅搜索元数据；提供 password 时只在本次查询内尝试解锁相关正文，不保存密码或授权。", obj_props(json!({
-            "query": { "type": "string" },
+            "query": { "type": "string", "description": "多个词需同时出现（没有结果时退为任一出现）；\"短语\" 要求原样连续出现；-词 排除；tag:名称 或 #名称 按标签过滤。中文任意两字以上子串都能命中" },
             "tag": { "type": "string" },
             "limit": { "type": "integer" },
             "root": { "type": "string", "description": "分类节点 ID 或唯一标题，包含该节点及全部后代；省略时搜索全库" },
@@ -756,6 +756,7 @@ fn doctor(ws: &LocalWorkspace) -> Result<Value, String> {
             "TIE_ACTOR": std::env::var("TIE_ACTOR").ok(),
         },
         "formatCheck": report,
+        "searchIndex": ws.search_index_status(),
         "next": if !ok {
             "format check 失败：用 tie_get / tie_write 修，不要手写 frontmatter"
         } else if std::env::var("TIE_MCP_VIA").ok().as_deref() == Some("http") {

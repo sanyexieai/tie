@@ -1,0 +1,32 @@
+{
+  "description": "Shared search expectations for tie-local (Rust) and src/services/search.ts. Ordering details may differ; these cases may not.",
+  "pages": [
+    { "key": "rust", "title": "Rust 所有权", "tags": ["rust", "语言"], "markdown": "# Rust 所有权\n\n所有权转移与借用检查，理解 move 语义。\n" },
+    { "key": "db", "title": "数据库索引", "tags": ["数据库"], "markdown": "# 数据库索引\n\nB 树与倒排索引的区别。\n" },
+    { "key": "deploy", "title": "部署手册", "tags": ["运维"], "markdown": "# 部署手册\n\n## Nginx 配置\n\n反向代理与 TLS 证书。调用 `search_scoped` 接口。\n" },
+    { "key": "notes", "title": "杂记", "tags": [], "markdown": "# 杂记\n\n今天读了很多文章，内容涉及前端、后端、测试、产品设计、团队协作、写作方法、时间管理、阅读习惯、健身计划、旅行见闻、烹饪心得。其中一篇顺带提到了索引，但重点并不在此。还有关于音乐、电影、摄影、园艺、宠物、理财的零散想法。\n" },
+    { "key": "needle", "title": "needle", "tags": [], "markdown": "# needle\n\nneedle needle needle\n" },
+    { "key": "haystack", "title": "Haystack guide", "tags": ["memory"], "markdown": "# Haystack guide\n\nfind the needle in a haystack\n" }
+  ],
+  "cases": [
+    { "name": "CJK word in title ranks first", "query": "所有权", "first": "rust" },
+    { "name": "CJK substring", "query": "有权", "contains": ["rust"] },
+    { "name": "single CJK character", "query": "权", "contains": ["rust"] },
+    { "name": "words are combined with AND", "query": "rust 借用", "first": "rust", "absent": ["db", "deploy"] },
+    { "name": "falls back to OR when AND finds nothing", "query": "rust 不存在的词", "contains": ["rust"] },
+    { "name": "title match beats a long body mention", "query": "索引", "first": "db", "contains": ["notes"] },
+    { "name": "heading match", "query": "nginx", "first": "deploy" },
+    { "name": "code identifier", "query": "search_scoped", "first": "deploy" },
+    { "name": "quoted phrase", "query": "\"反向代理\"", "first": "deploy" },
+    { "name": "phrase order matters", "query": "\"代理反向\"", "none": true },
+    { "name": "exclude term", "query": "索引 -倒排", "absent": ["db"], "contains": ["notes"] },
+    { "name": "tag filter in query", "query": "tag:运维 证书", "first": "deploy" },
+    { "name": "hash tag filter", "query": "#数据库 索引", "only": ["db"] },
+    { "name": "full-width letters fold", "query": "ＲＵＳＴ", "first": "rust" },
+    { "name": "case-insensitive latin", "query": "NEEDLE", "first": "needle", "contains": ["haystack"] },
+    { "name": "exact title beats body frequency", "query": "needle", "first": "needle" },
+    { "name": "latin prefix", "query": "hayst", "first": "haystack" },
+    { "name": "nothing matches", "query": "完全不存在的内容", "none": true },
+    { "name": "pinyin initials (UI only)", "query": "sjk", "first": "db", "uiOnly": true }
+  ]
+}

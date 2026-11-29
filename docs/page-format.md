@@ -15,6 +15,7 @@
     history/<page_id>/<revision_id>.md
     assets/<page_id>/<filename>
     files/                 # 登记文件元数据与 copy 副本
+    search-index/          # 本机搜索索引（可随时删除，自动重建）
 ```
 
 - `pages/`：当前页面（软删页面仍保留文件，见 sidecar 的 `deleted_at`）。文件名用标题；同名的另一页单独写成 `<标题>-2.md`，不会覆盖。页面身份是 `.tie/meta/<id>` 里的 `id`，不写进正文。普通 Markdown 和外来 YAML 原样保留。旧的带 Tie frontmatter 的 `pages/*.md` 仍可读；下次保存时去掉这份头，正文不改。
@@ -23,6 +24,7 @@
 - `.tie/history/`：写入更新前归档的旧版本（每页最多保留 80 个）。
 - `.tie/assets/`：页面图片等附件；正文用 `tie://asset/<page_id>/<filename>` 引用。
 - `.tie/files/`：外部文件/目录登记（`tie://file/…`）与 copy 导入副本（`tie://path/…`）。
+- `.tie/search-index/`：CLI / MCP 搜索用的 tantivy 索引，是派生数据。不进 Git 同步、`tie pack` 和导出；删掉后下一次搜索会重建。见 [`search.md`](./search.md)。
 - **`.tiez`**：同一棵树的压缩携带形态（`tie pack` / `tie unpack`）；解压后与磁盘工作区 1:1。
 
 ### 解决方案文件（`.tie`）
@@ -182,6 +184,7 @@ tie --workspace "$OTHER_WORKSPACE" import ./pack --strategy skip
 | `delete` / `restore` / `purge` | 软删 / 恢复 / 彻底删除 |
 | `history` | 版本列表 / 读取 / 恢复 |
 | `files` | `.tie/files` 登记 |
+| `search-index status` / `rebuild` | 搜索索引状态 / 重建 |
 | `export` / `import` | 页面闭包（子集分享，不是整树 pack） |
 | `format check` | 格式校验 |
 

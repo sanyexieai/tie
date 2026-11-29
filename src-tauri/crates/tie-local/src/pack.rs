@@ -37,7 +37,7 @@ fn should_skip(rel: &Path) -> bool {
     matches!(
         first.as_ref(),
         ".git" | "node_modules" | "target" | ".DS_Store"
-    ) || first.ends_with(".tiez") || rel.starts_with(".tie/page-locks")
+    ) || first.ends_with(".tiez") || rel.starts_with(".tie/page-locks") || rel.starts_with(".tie/search-index")
         || [".tie/sync-index.json", ".tie/sync-index.json.tmp", ".tie/sync-cursor.json.tmp", ".tie/backend-sync.lock"].iter().any(|name| rel == Path::new(name))
 }
 
@@ -280,6 +280,8 @@ mod tests {
         fs::write(dir.join(".tie/sync-index.json.tmp"), "pending local cache").unwrap();
         fs::write(dir.join(".tie/backend-sync.lock"), "").unwrap();
         fs::write(dir.join(".tie/sync-cursor.json.tmp"), "pending cursor").unwrap();
+        assert!(!ws.search("Packed", None, 5, false).unwrap().is_empty());
+        assert!(dir.join(".tie/search-index").is_dir());
         let report = pack_tiez(&dir, &archive).unwrap();
         assert!(report.files >= 2);
         let unpacked = unpack_tiez(&archive, &out).unwrap();
@@ -289,6 +291,7 @@ mod tests {
         assert!(!out.join(".tie/sync-index.json.tmp").exists());
         assert!(!out.join(".tie/backend-sync.lock").exists());
         assert!(!out.join(".tie/sync-cursor.json.tmp").exists());
+        assert!(!out.join(".tie/search-index").exists());
         assert!(unpacked.solution.is_some());
 
         let ws2 = LocalWorkspace::open(&out, Some("src_local_packtest012345")).unwrap();

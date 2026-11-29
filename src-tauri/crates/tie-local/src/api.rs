@@ -107,6 +107,22 @@ pub struct FormatCheckReport {
     pub errors: Vec<FormatIssue>,
 }
 
+/// A page-like node that scope keys (`root` / `exclude`) resolve against.
+pub(crate) trait ScopeNode {
+    fn node_id(&self) -> &str;
+    fn node_title(&self) -> &str;
+}
+
+impl ScopeNode for Page {
+    fn node_id(&self) -> &str { &self.id }
+    fn node_title(&self) -> &str { &self.title }
+}
+
+impl ScopeNode for PageSummary {
+    fn node_id(&self) -> &str { &self.id }
+    fn node_title(&self) -> &str { &self.title }
+}
+
 impl LocalWorkspace {
     pub fn open(root: impl AsRef<Path>, default_source_id: Option<&str>) -> Result<Self, String> {
         let root = root.as_ref().canonicalize().map_err(|error| {
@@ -237,40 +253,7 @@ impl LocalWorkspace {
         }
     }
 
-    fn score_page(page: &Page, query: &str) -> i32 {
-        let q = query.to_lowercase();
-        let title = page.title.to_lowercase();
-        let tags: Vec<String> = page.tags.iter().map(|t| t.to_lowercase()).collect();
-        let body = if is_encrypted_markdown(&page.markdown) { String::new() } else { page.markdown.to_lowercase() };
-        let mut score = 0;
-        if title == q {
-            score += 100;
-        } else if title.contains(&q) {
-            score += 40;
-        }
-        for tag in &tags {
-            if tag == &q {
-                score += 30;
-            } else if tag.contains(&q) {
-                score += 12;
-            }
-        }
-        for token in q.split_whitespace().filter(|t| t.len() >= 2) {
-            if title.contains(token) {
-                score += 8;
-            }
-            if tags.iter().any(|tag| tag.contains(token)) {
-                score += 5;
-            }
-            let hits = body.matches(token).count();
-            if hits > 0 {
-                score += hits.min(8) as i32;
-            }
-        }
-        score
-    }
-
-    fn snippet(page: &Page, query: &str) -> String {
+    pub(crate) fn snippet(page: &Page, query: &str) -> String {
         if is_encrypted_markdown(&page.markdown) {
             return "已加密，解锁后查看正文".to_owned();
         }
@@ -323,113 +306,27 @@ impl LocalWorkspace {
         exclude: &[String],
         password: Option<&str>,
     ) -> Result<Vec<SearchHit>, String> {
-        let q = query.trim();
-        let tag_filter = tag.map(str::trim).filter(|t| !t.is_empty()).map(|t| t.to_lowercase());
-        let mut pages = self.load_all(include_deleted)?;
-        let mut by_parent: HashMap<String, Vec<String>> = HashMap::new();
-        let mut summaries = HashMap::new();
-        for page in &pages {
-            if let Some(parent) = &page.parent_id {
-                by_parent.entry(parent.clone()).or_default().push(page.id.clone());
-            }
-            summaries.entry(page.id.clone()).or_insert_with(|| Self::summarize(page));
-        }
-        let included = root.map(|key| {
-            Self::resolve_scope_page(&pages, key)
-                .map(|page| Self::subtree_ids(&page.id, &by_parent))
-        }).transpose()?;
-        let mut excluded = HashSet::new();
-        for key in exclude {
-            let page = Self::resolve_scope_page(&pages, key)?;
-            excluded.extend(Self::subtree_ids(&page.id, &by_parent));
-        }
-        pages.retain(|page| {
-            included.as_ref().is_none_or(|ids| ids.contains(&page.id))
-                && !excluded.contains(&page.id)
-        });
-        if let Some(tag) = &tag_filter {
-            pages.retain(|page| page.tags.iter().any(|item| item.to_lowercase() == *tag));
-        }
-        if q.is_empty() {
-            pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            pages.truncate(limit.clamp(1, 50));
-        }
-        if let Some(password) = password {
-            for page in &mut pages {
-                if is_encrypted_markdown(&page.markdown) {
-                    if let Ok(markdown) = crate::encryption::decrypt_markdown(&page.markdown, password) {
-                        page.markdown = markdown;
-                    }
-                }
-            }
-        }
-        let limit = limit.clamp(1, 50);
-        if q.is_empty() && tag_filter.is_none() {
-            pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            return Ok(pages
-                .into_iter()
-                .take(limit)
-                .map(|page| SearchHit {
-                    snippet: Self::snippet(&page, ""),
-                    breadcrumb: Self::page_breadcrumb(&page.id, &summaries),
-                    page: Self::summarize(&page),
-                    score: 0,
-                })
-                .collect());
-        }
-        let mut hits: Vec<SearchHit> = pages
-            .into_iter()
-            .filter_map(|page| {
-                let score = if q.is_empty() {
-                    1
-                } else {
-                    Self::score_page(&page, q)
-                };
-                if score <= 0 {
-                    return None;
-                }
-                Some(SearchHit {
-                    snippet: Self::snippet(&page, if q.is_empty() {
-                        tag_filter.as_deref().unwrap_or("")
-                    } else {
-                        q
-                    }),
-                    page: Self::summarize(&page),
-                    score,
-                    breadcrumb: Vec::new(),
-                })
-            })
-            .collect();
-        hits.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| b.page.updated_at.cmp(&a.page.updated_at))
-        });
-        hits.truncate(limit);
-        for hit in &mut hits {
-            hit.breadcrumb = Self::page_breadcrumb(&hit.page.id, &summaries);
-        }
-        Ok(hits)
+        crate::search::search(self, &crate::search::Request { query, tag, limit, include_deleted, root, exclude, password })
     }
 
-    pub(crate) fn resolve_scope_page<'a>(pages: &'a [Page], key: &str) -> Result<&'a Page, String> {
+    pub(crate) fn resolve_scope_page<'a, T: ScopeNode>(pages: &'a [T], key: &str) -> Result<&'a T, String> {
         let key = key.trim();
         if key.is_empty() {
             return Err("分类节点不能为空，请提供页面 ID 或唯一标题".into());
         }
-        if let Some(page) = pages.iter().find(|page| page.id == key) {
+        if let Some(page) = pages.iter().find(|page| page.node_id() == key) {
             return Ok(page);
         }
         let title = key.to_lowercase();
-        let mut matches = pages.iter().filter(|page| page.title.to_lowercase() == title);
+        let mut matches = pages.iter().filter(|page| page.node_title().to_lowercase() == title);
         let page = matches.next().ok_or_else(|| format!("分类节点不存在：{key}"))?;
-        if matches.any(|other| other.id != page.id) {
+        if matches.any(|other| other.node_id() != page.node_id()) {
             return Err(format!("分类标题不唯一：{key}；请使用页面 ID"));
         }
         Ok(page)
     }
 
-    fn subtree_ids(root: &str, by_parent: &HashMap<String, Vec<String>>) -> HashSet<String> {
+    pub(crate) fn subtree_ids(root: &str, by_parent: &HashMap<String, Vec<String>>) -> HashSet<String> {
         let mut visited = HashSet::new();
         let mut pending = vec![root.to_owned()];
         while let Some(id) = pending.pop() {
@@ -443,7 +340,7 @@ impl LocalWorkspace {
         visited
     }
 
-    fn page_breadcrumb(id: &str, summaries: &HashMap<String, PageSummary>) -> Vec<PageSummary> {
+    pub(crate) fn page_breadcrumb(id: &str, summaries: &HashMap<String, PageSummary>) -> Vec<PageSummary> {
         let mut path = Vec::new();
         let mut visited = HashSet::from([id.to_owned()]);
         let mut parent = summaries.get(id).and_then(|page| page.parent_id.as_deref());
@@ -461,6 +358,16 @@ impl LocalWorkspace {
 
     pub fn list_recent(&self, limit: usize, tag: Option<&str>) -> Result<Vec<SearchHit>, String> {
         self.search("", tag, limit, false)
+    }
+
+    /// State of `.tie/search-index/`; never modifies the index.
+    pub fn search_index_status(&self) -> crate::search::SearchIndexStatus {
+        crate::search::status(self)
+    }
+
+    /// Drop `.tie/search-index/` and index every page again.
+    pub fn rebuild_search_index(&self) -> Result<crate::search::SearchIndexStatus, String> {
+        crate::search::rebuild(self)
     }
 
     /// Page tree under optional root (default: all top-level pages).

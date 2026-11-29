@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { highlightParts } from '@/services/search'
 
 const store = useWorkspaceStore()
 const isDesktop = '__TAURI_INTERNALS__' in window
 const input = ref<HTMLInputElement | null>(null)
 const selectedIndex = ref(0)
 const query = computed(() => store.commandQuery.trim().toLocaleLowerCase())
-const pages = computed(() => store.pages
-  .filter((page) => !page.deletedAt && (!query.value || `${page.title} ${page.tags.join(' ')}`.toLocaleLowerCase().includes(query.value)))
-  .slice(0, 8))
+const pageHits = computed(() => query.value
+  ? store.searchPagesByTitle(store.commandQuery, 8)
+  : store.pages.filter((page) => !page.deletedAt).slice(0, 8).map((page) => ({ page, titleHighlights: [] as [number, number][] })))
+const pages = computed(() => pageHits.value.map((hit) => hit.page))
 function emitWorkspaceCommand(name: string) { window.dispatchEvent(new Event(name)) }
 const actions = computed(() => [
   { id: 'new', label: '新建页面', hint: '在当前工作区创建顶层页面', run: async () => { await store.createPage(null) } },
@@ -36,7 +38,10 @@ function sourceLabel(sourceId: string) {
 }
 async function select(index: number) {
   const page = pages.value[index]
-  if (page) store.openPage(page.id)
+  if (page) {
+    if (query.value) store.recordSearchOpen('', page.id)
+    store.openPage(page.id)
+  }
   else await actions.value[index - pages.value.length]?.run()
   store.closeCommandPalette()
 }
@@ -55,10 +60,14 @@ onMounted(() => void nextTick(() => input.value?.focus()))
   <div class="command-palette-backdrop" @mousedown.self="store.closeCommandPalette()">
     <section class="command-palette" role="dialog" aria-modal="true" aria-label="命令面板">
       <input ref="input" v-model="store.commandQuery" placeholder="搜索页面或命令…" @input="updateQuery" @keydown="onKeydown" />
-      <div v-if="pages.length" class="command-group"><p>页面</p><button v-for="(page, index) in pages" :key="page.id" :class="{ selected: selectedIndex === index }" @click="select(index)"><span>▱</span><strong>{{ page.title }}</strong><small>{{ sourceLabel(page.storageSourceId) }}</small></button></div>
+      <div v-if="pages.length" class="command-group"><p>页面</p><button v-for="({ page, titleHighlights }, index) in pageHits" :key="page.id" :class="{ selected: selectedIndex === index }" @click="select(index)"><span>▱</span><strong><template v-for="(part, partIndex) in highlightParts(page.title, titleHighlights)" :key="partIndex"><mark v-if="part.mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></strong><small>{{ sourceLabel(page.storageSourceId) }}</small></button></div>
       <div v-if="actions.length" class="command-group"><p>操作</p><button v-for="(action, index) in actions" :key="action.id" :class="{ selected: selectedIndex === pages.length + index }" @click="select(pages.length + index)"><span>⌘</span><strong>{{ action.label }}</strong><small>{{ action.hint }}</small></button></div>
       <p v-if="!total" class="command-empty">没有匹配的页面或命令。</p>
       <footer><span>↑↓ 选择</span><span>Enter 执行</span><span>Esc 关闭</span></footer>
     </section>
   </div>
 </template>
+
+<style scoped>
+.command-group mark { border-radius: 2px; padding: 0 1px; color: var(--accent-strong); background: var(--accent-soft); }
+</style>

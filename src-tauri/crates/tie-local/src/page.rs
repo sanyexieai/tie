@@ -389,6 +389,24 @@ pub fn read_stored_page(root: &Path, path: &Path) -> Result<Page, String> {
     Ok(page_from_meta(meta, content, ""))
 }
 
+/// Read a page without scanning `.tie/meta`: Tie documents parse directly,
+/// plain files need the id of their only sidecar.
+pub(crate) fn open_with_known_meta(root: &Path, path: &Path, page_id: Option<&str>, source_id: &str) -> Option<Page> {
+    let content = fs::read_to_string(path).ok()?;
+    if is_tie_document(&content) {
+        return parse_page(&content).ok();
+    }
+    let page_id = page_id.filter(|id| meta_id_ok(id))?;
+    let meta = parse_meta(&fs::read_to_string(page_meta_path(root, page_id)).ok()?)?;
+    let resolved = resolve_workspace_file(root, &meta.file)?;
+    paths_equal(&resolved, path).then(|| page_from_meta(meta, content, source_id))
+}
+
+/// `(id, file)` recorded in a sidecar.
+pub(crate) fn meta_id_and_file(text: &str) -> Option<(String, String)> {
+    parse_meta(text).map(|meta| (meta.id, meta.file))
+}
+
 /// Open a markdown file. Plain files get a sidecar and the bytes on disk stay as they are.
 pub fn open_or_adopt(root: &Path, path: &Path, source_id: &str) -> Result<Page, String> {
     open_or_adopt_with_meta_index(root, path, source_id, None)

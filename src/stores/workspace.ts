@@ -19,6 +19,8 @@ import { workspaceService } from '@/services/workspace'
 import { useBackendStore } from '@/stores/backend'
 import { encryptMarkdown, isEncryptedMarkdown, lockAllWorkspaceEncryption } from '@/services/encrypted-markdown'
 import { cacheProtectedPage, clearProtectedPages, protectedPageAuthorization, protectedPageView } from '@/services/protected-pages'
+import { SearchEngine, loadPinyin, pinyinReady, wantsPinyin, type SearchDoc } from '@/services/search'
+import { clearSearchHistory as clearStoredSearchHistory, loadSearchHistory, recordSearchOpen as recordStoredSearchOpen, removeSearchQuery } from '@/services/search-history'
 import type { SyncConflict, SyncResult } from '@/services/storage/types'
 import {
   connectSkill,
@@ -215,29 +217,58 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return matches.map((match) => ({ fromPageId: page.id, toPageId: match[1] }))
     })
   })
-  const searchResults = computed<SearchResult[]>(() => {
-    const query = searchQuery.value.trim().toLocaleLowerCase()
-    if (!query) return []
-    return pages.value
-      .filter((page) => !page.deletedAt && (!searchStorageSourceId.value || pageBoundToSource(page, searchStorageSourceId.value)))
-      .map((page) => {
-        const title = page.title.toLocaleLowerCase()
-        const tagText = page.tags.join(' ').toLocaleLowerCase()
-        const view = protectedPageView(page)
-        const body = view?.markdown.replace(/^# .*\n?/, '').toLocaleLowerCase() ?? ''
-        const titleScore = title === query ? 120 : title.startsWith(query) ? 90 : title.includes(query) ? 70 : 0
-        const tagScore = tagText.includes(query) ? 45 : 0
-        const bodyPosition = body.indexOf(query)
-        const bodyScore = bodyPosition >= 0 ? Math.max(10, 35 - Math.min(bodyPosition, 25)) : 0
-        const previewText = view ? view.markdown.replace(/^# .*\n?/, '').replace(/[#>*_~`|()[\]]/g, ' ').replace(/\s+/g, ' ').trim() : '正文已锁定'
-        const originalPosition = previewText.toLocaleLowerCase().indexOf(query)
-        const snippet = originalPosition >= 0 ? `${originalPosition > 42 ? '…' : ''}${previewText.slice(Math.max(0, originalPosition - 42), originalPosition + query.length + 72)}${previewText.length > originalPosition + query.length + 72 ? '…' : ''}` : previewText.slice(0, 114)
-        const source = allSources.value.find((item) => item.id === page.storageSourceId)
-        return { page, score: titleScore + tagScore + bodyScore, snippet, sourceName: source?.name ?? '未知来源', sourceKind: source?.kind ?? 'local' }
-      })
-      .filter((result) => result.score > 0)
-      .sort((a, b) => b.score - a.score || b.page.updatedAt.localeCompare(a.page.updatedAt))
+  const searchEngine = new SearchEngine()
+  const titleSearchEngine = new SearchEngine()
+  const pinyinVersion = ref(0)
+  const searchHistory = ref(loadSearchHistory())
+  function preparePinyin(query: string) {
+    if (!pinyinReady() && wantsPinyin(query)) void loadPinyin().then((ok) => { if (ok) pinyinVersion.value += 1 })
+  }
+  watch([searchQuery, commandQuery], ([search, command]) => { preparePinyin(search); preparePinyin(command) })
+  const searchSignals = computed(() => ({ favorites: favoritePageIds.value, recent: recentPageIds.value, clicks: searchHistory.value.clicks }))
+  const searchPages = computed(() => {
+    const byId = new Map<PageId, Page>()
+    for (const page of pages.value) {
+      if (!page.deletedAt && !byId.has(page.id) && (!searchStorageSourceId.value || pageBoundToSource(page, searchStorageSourceId.value))) byId.set(page.id, page)
+    }
+    return byId
   })
+  const searchDocs = computed<SearchDoc[]>(() => [...searchPages.value.values()].map((page) => ({
+    id: page.id,
+    title: page.title,
+    tags: page.tags,
+    markdown: protectedPageView(page)?.markdown ?? null,
+    updatedAt: page.updatedAt,
+  })))
+  const searchResults = computed<SearchResult[]>(() => {
+    if (!searchQuery.value.trim()) return []
+    void pinyinVersion.value
+    return searchEngine.search(searchDocs.value, searchQuery.value, { signals: searchSignals.value }).flatMap((hit) => {
+      const page = searchPages.value.get(hit.id)
+      if (!page) return []
+      const source = allSources.value.find((item) => item.id === page.storageSourceId)
+      return [{ page, score: hit.score, snippet: hit.snippet, highlights: hit.highlights, titleHighlights: hit.titleHighlights, sourceName: source?.name ?? '未知来源', sourceKind: source?.kind ?? 'local' }]
+    })
+  })
+  const titleSearchDocs = computed<SearchDoc[]>(() => mergePagesById(pages.value.filter((page) => !page.deletedAt))
+    .map((page) => ({ id: page.id, title: page.title, tags: page.tags, markdown: null, updatedAt: page.updatedAt })))
+  /** 命令面板：同一引擎，只搜标题和标签 */
+  function searchPagesByTitle(query: string, limit: number) {
+    void pinyinVersion.value
+    const hits = titleSearchEngine.search(titleSearchDocs.value, query, { scope: 'title', limit, signals: searchSignals.value })
+    return hits.flatMap((hit) => {
+      const page = pages.value.find((item) => item.id === hit.id && !item.deletedAt)
+      return page ? [{ page, titleHighlights: hit.titleHighlights }] : []
+    })
+  }
+  function recordSearchOpen(query: string, pageId: PageId) {
+    const page = pages.value.find((item) => item.id === pageId)
+    // 加密页面的查询词可能就是正文内容，不落盘
+    const keepQuery = page && !isEncryptedMarkdown(page.markdown) ? query : ''
+    searchHistory.value = recordStoredSearchOpen(searchHistory.value, keepQuery, pageId)
+  }
+  function removeSearchHistoryQuery(query: string) { searchHistory.value = removeSearchQuery(searchHistory.value, query) }
+  function clearSearchHistory() { searchHistory.value = clearStoredSearchHistory() }
   const tagIndex = computed<TagSummary[]>(() => {
     const counts = new Map<string, number>()
     pages.value.filter((page) => !page.deletedAt && (!tagStorageSourceId.value || pageBoundToSource(page, tagStorageSourceId.value))).forEach((page) => page.tags.forEach((tag) => counts.set(tag, (counts.get(tag) ?? 0) + 1)))
@@ -2076,7 +2107,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       .slice(0, 8)
   }
 
-  return { workspace, allSources, pages, activePageId, activePage, treeRevealRequest, revealActivePageInTree, defaultStorageSourceId, activeStorageSourceId, skillsWorkspaceSource, storageSourceOrder, pendingSyncCount, syncConflictsCount, syncConflictPages, registerEditorSaveHandler, holdPageForProtectionChange, sourceRuntimeStatus, syncConflicts, pageHasPendingRemoteSave, pageBackendSync, saving, reloading, initialized, initializationStage, backgroundStarted, tree, trashedPages, trashNotice, dismissTrashNotice, showingTrash, showingSearch, showingTags, showingGraph, showingRecent, showingFavorites, showingSkills, showingEncryptedDraft, encryptedDraftSourceId, showingSkillManager, activeSkillId, activeSkill, skillConnections, skillsLoading, showingCommandPalette, selectedTag, tagStorageSourceId, tagIndex, taggedPages, searchQuery, searchStorageSourceId, commandQuery, outlineScrollTarget, outlineScrollRequest, searchResults, links, favoritePageIds, favoritePages, recentPageIds, recentPages, collapsedPageIds, spellcheckEnabled, sourceMode, liveMarkdownEnabled, skillsSectionCollapsed, initialize, initializeBackground, reloadWorkspace, syncBackendSources, syncBackendNow, scheduleBackendSync, backendSyncMode, backendSyncRunning, backendSyncProgress, backendSyncLastCompletedAt, syncSource, syncRemoteSources, flushOfflineQueue, addStorageSource, openTieEntry, importTiez, packCurrentSourceTiez, importTiezBrowser, exportTiezBrowser, importMarkdownFiles, openFromFiles, removeStorageSource, renameStorageSource, renameWorkspace, canMoveStorageSource, moveStorageSource, reorderStorageSource, scrollToOutlineHeading, createPage, openEncryptedPage, createEncryptedPage, createChildPage, createChildFromText, createLinkedPage, duplicatePage, renamePage, linkUnlinkedMention, unlinkPageReference, persist, transferPage, canTransferPageTo, transferHistoryNotice, listPageRevisions, readPageRevision, restorePageRevision, exportPageMarkdown, readLatestPage, refreshPage, clearSyncConflict, adoptRemotePage, resolveConflictOverwriteLocal, resolveConflictLoadRemote, trashPage, restorePage, permanentlyDeletePage, emptyTrash, renameTag, deleteTag, movePage, reorderPage, toggleFavorite, toggleSpellcheck, toggleSourceMode, toggleLiveMarkdown, toggleSkillsSectionCollapsed, togglePageCollapsed, expandPage, expandPageAncestors, openPage, openMobileHome, openTrash, openSearch, openTags, openGraph, openRecent, openFavorites, openSkills, openSkillManager, selectSkill, refreshSkills, connectScannedSkill, disconnectManagedSkill, openCommandPalette, closeCommandPalette, outgoingLinks, backlinks, unlinkedMentions }
+  return { workspace, allSources, pages, activePageId, activePage, treeRevealRequest, revealActivePageInTree, defaultStorageSourceId, activeStorageSourceId, skillsWorkspaceSource, storageSourceOrder, pendingSyncCount, syncConflictsCount, syncConflictPages, registerEditorSaveHandler, holdPageForProtectionChange, sourceRuntimeStatus, syncConflicts, pageHasPendingRemoteSave, pageBackendSync, saving, reloading, initialized, initializationStage, backgroundStarted, tree, trashedPages, trashNotice, dismissTrashNotice, showingTrash, showingSearch, showingTags, showingGraph, showingRecent, showingFavorites, showingSkills, showingEncryptedDraft, encryptedDraftSourceId, showingSkillManager, activeSkillId, activeSkill, skillConnections, skillsLoading, showingCommandPalette, selectedTag, tagStorageSourceId, tagIndex, taggedPages, searchQuery, searchStorageSourceId, commandQuery, outlineScrollTarget, outlineScrollRequest, searchResults, searchHistory, searchPagesByTitle, recordSearchOpen, removeSearchHistoryQuery, clearSearchHistory, links, favoritePageIds, favoritePages, recentPageIds, recentPages, collapsedPageIds, spellcheckEnabled, sourceMode, liveMarkdownEnabled, skillsSectionCollapsed, initialize, initializeBackground, reloadWorkspace, syncBackendSources, syncBackendNow, scheduleBackendSync, backendSyncMode, backendSyncRunning, backendSyncProgress, backendSyncLastCompletedAt, syncSource, syncRemoteSources, flushOfflineQueue, addStorageSource, openTieEntry, importTiez, packCurrentSourceTiez, importTiezBrowser, exportTiezBrowser, importMarkdownFiles, openFromFiles, removeStorageSource, renameStorageSource, renameWorkspace, canMoveStorageSource, moveStorageSource, reorderStorageSource, scrollToOutlineHeading, createPage, openEncryptedPage, createEncryptedPage, createChildPage, createChildFromText, createLinkedPage, duplicatePage, renamePage, linkUnlinkedMention, unlinkPageReference, persist, transferPage, canTransferPageTo, transferHistoryNotice, listPageRevisions, readPageRevision, restorePageRevision, exportPageMarkdown, readLatestPage, refreshPage, clearSyncConflict, adoptRemotePage, resolveConflictOverwriteLocal, resolveConflictLoadRemote, trashPage, restorePage, permanentlyDeletePage, emptyTrash, renameTag, deleteTag, movePage, reorderPage, toggleFavorite, toggleSpellcheck, toggleSourceMode, toggleLiveMarkdown, toggleSkillsSectionCollapsed, togglePageCollapsed, expandPage, expandPageAncestors, openPage, openMobileHome, openTrash, openSearch, openTags, openGraph, openRecent, openFavorites, openSkills, openSkillManager, selectSkill, refreshSkills, connectScannedSkill, disconnectManagedSkill, openCommandPalette, closeCommandPalette, outgoingLinks, backlinks, unlinkedMentions }
 })
 
 if (import.meta.hot) {
