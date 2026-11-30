@@ -2,6 +2,13 @@
 
 All notable changes to Tie are documented in this file.
 
+## [1.0.74] - 2026-11-30
+
+- 支持跨项目多选页面、批量创建或加入视图，也可拖入已有视图；人工整理无需填写理由。
+- 视图菜单提供移出、排除子树、恢复、固定和定位原页，避免把视图操作误用于原页面；命令面板及正文新建页面按当前视图收入。
+- 新增 MCP 增量整理视图接口及可选参考说明，保留人工排除；打通桌面、浏览器和团队视图同步，保留并发修改及已删除页面的旧引用。
+- 合并协作写入版本校验和分享范围 MCP 更新，团队与分享页面须按读取版本写入，分享访问只开放获授权的页面子树。
+
 ## [1.0.73] - 2026-11-30
 
 - 发布包含团队工作区、角色与邀请、实时页面子树分享和自定义视图的安装包。
@@ -358,7 +365,8 @@ All notable changes to Tie are documented in this file.
 - Express backend with JWT auth, workspace pages, S3 providers, and AI tag suggestions.
 - Unit tests for sync merge, attachments, transfer policy, and sync queue.
 
-[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.73...HEAD
+[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.74...HEAD
+[1.0.74]: https://github.com/sanyexieai/tie/releases/tag/v1.0.74
 [1.0.73]: https://github.com/sanyexieai/tie/releases/tag/v1.0.73
 [1.0.72]: https://github.com/sanyexieai/tie/releases/tag/v1.0.72
 [1.0.71]: https://github.com/sanyexieai/tie/releases/tag/v1.0.71
