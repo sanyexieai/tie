@@ -2,6 +2,14 @@
 
 All notable changes to Tie are documented in this file.
 
+## [1.0.72] - 2026-11-30
+
+- 新增团队工作区，支持邀请链接、邀请码和邮箱邀请，以及所有者、管理员、可编辑、可评论、只读五种角色。
+- 支持团队成员管理、所有权转让与退出；团队页面保存和删除校验读取版本，避免覆盖其他成员的更新。
+- 新增实时页面子树分享和“与我共享”入口，可按角色授权、收回访问，并保留成员复制到个人工作区的副本。
+- 新增自定义视图，按页面、标签和规则组织目录，并在 CLI / MCP 中管理。
+- 修复 Android 构建继承桌面 CLI 附带程序配置而失败的问题；更新浏览器测试中的视图和协作接口响应。
+
 ## [1.0.71] - 2026-11-29
 
 - CLI / MCP 搜索改用 tantivy 本地索引（`.tie/search-index/`），按文件指纹增量更新；1000 页工作区无变化时查询约 30 ms。索引占用、损坏或版本不符时自动退回全量扫描或重建，不进 Git 同步、`tie pack` 与导出。
@@ -345,7 +353,8 @@ All notable changes to Tie are documented in this file.
 - Express backend with JWT auth, workspace pages, S3 providers, and AI tag suggestions.
 - Unit tests for sync merge, attachments, transfer policy, and sync queue.
 
-[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.71...HEAD
+[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.72...HEAD
+[1.0.72]: https://github.com/sanyexieai/tie/releases/tag/v1.0.72
 [1.0.71]: https://github.com/sanyexieai/tie/releases/tag/v1.0.71
 [1.0.70]: https://github.com/sanyexieai/tie/releases/tag/v1.0.70
 [1.0.69]: https://github.com/sanyexieai/tie/releases/tag/v1.0.69

@@ -55,6 +55,7 @@ test(`opens local desktop pages before deferred restoration (${hasFileReference 
             case 'load_workspace': return structuredClone(snapshot)
             case 'load_s3_provider_metadata':
             case 'consume_open_file_paths':
+            case 'list_workspace_views':
             case 'list_page_audit_events': return []
             case 'list_page_reviews': return { entries: [] }
             case 'get_change_origin': return { clientId: 'tie-desktop', clientName: 'Tie 桌面', clientVersion: 'test', deviceId: 'dev_startup', deviceName: 'Startup fixture', platform: 'windows', actor: 'Tie 桌面' }

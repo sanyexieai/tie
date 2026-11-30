@@ -66,6 +66,7 @@ async function openBrowserAgentSettings(page: Page, mcp: McpStatus) {
       body = { version: 1, revision: 'fixture-version', pages: [{ id: remotePage.id, version: remotePage.updatedAt }], reviews: [], assets: [], files: [] }
     }
     else if (url.pathname === '/api/v1/providers' || url.pathname === '/api/v1/me/mcp-tokens' || url.pathname === `/api/v1/workspaces/${workspace.id}/sources`) body = []
+    else if (request.method() === 'GET' && ['/api/v1/invites', '/api/v1/shares'].includes(url.pathname)) body = []
     else if (url.pathname === `/api/v1/workspaces/${workspace.id}/pages`) body = [remotePage]
     else if (url.pathname === `/api/v1/workspaces/${workspace.id}/pages/${remotePage.id}`) body = remotePage
     else if (url.pathname === `/api/v1/workspaces/${workspace.id}/pages/${remotePage.id}/reviews`) body = { entries: [] }

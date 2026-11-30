@@ -43,6 +43,7 @@ test('defers desktop CLI discovery until MCP settings open and keeps update chec
             case 'load_s3_providers':
             case 'consume_open_file_paths':
             case 'list_skill_connections':
+            case 'list_workspace_views':
             case 'list_page_audit_events': return []
             case 'list_page_reviews': return { entries: [] }
             case 'get_change_origin': return { clientId: 'tie-desktop', clientName: 'Tie 桌面', clientVersion: 'test', deviceId: 'dev_update', deviceName: 'Update fixture', platform: 'windows', actor: 'Tie 桌面' }

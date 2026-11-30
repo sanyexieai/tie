@@ -135,7 +135,10 @@ fn duplicate_and_shadowed_sidecars_do_not_force_rewrites() {
     shadow.id = "pg_shadow".into();
     crate::page::write_page_meta(&dir, &shadow, "pages/legacy.md").unwrap();
 
-    let expected: HashSet<String> = ws.load_all(false).unwrap().into_iter().map(|page| page.id).collect();
+    let loaded = ws.load_all(false).unwrap();
+    // Duplicate sidecars follow read_dir order, not file creation order.
+    let registered_id = loaded.iter().find(|page| page.title == "Registered").unwrap().id.clone();
+    let expected: HashSet<String> = loaded.into_iter().map(|page| page.id).collect();
     let found: HashSet<String> = ids(&search(&ws, &request("body")).unwrap()).into_iter().collect();
     assert_eq!(found, expected);
     let manifest = index::index_dir(&dir).join("tie-manifest.json");
@@ -144,6 +147,8 @@ fn duplicate_and_shadowed_sidecars_do_not_force_rewrites() {
     search(&ws, &request("body")).unwrap();
     assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
 
+    let meta = crate::paths::page_meta_path(&dir, &registered_id);
+    let text = fs::read_to_string(&meta).unwrap();
     fs::write(&meta, text.replace("tags: [initial]", "tags: [revised]")).unwrap();
     let revised = ws.list_recent(10, Some("revised")).unwrap();
     assert_eq!(revised.len(), 1);
