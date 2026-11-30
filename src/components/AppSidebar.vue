@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageTreeItem from '@/components/PageTreeItem.vue'
 import AppIcon from '@/components/AppIcon.vue'
+import SidebarSectionHeader from '@/components/SidebarSectionHeader.vue'
 import { renamedView, withAnchor, withScope, withoutAnchor, type ViewDefinition } from '@/services/views'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { supportsAgentSkills } from '@/services/platform'
@@ -32,6 +33,14 @@ const permanentTree = computed(() => store.tree.filter((node) => !sourcesById.va
 const activePageCount = computed(() => store.activeView
   ? store.viewMembers.filter((member) => !store.isCollabSourceId(store.pages.find((page) => page.id === member.id)?.storageSourceId)).length
   : store.pages.filter((page) => !page.deletedAt && !store.isCollabSourceId(page.storageSourceId)).length)
+const pageSectionActions = computed(() => [
+  { id: 'select', label: '批量选择页面', text: '选择', textButton: true, pressed: store.pageSelectionMode },
+  ...(store.activeView && store.canEditView(store.activeView.id)
+    ? [{ id: 'add', label: '添加页面到当前视图', text: '添加', textButton: true }] : []),
+  { id: 'reload', label: '同步并载入工作区', text: store.reloading ? '…' : '↻', disabled: store.reloading },
+  ...(!store.activeView || store.canEditView(store.activeView.id)
+    ? [{ id: 'new', label: store.activeView ? '新建页面并收入当前视图' : '新建顶层页面', text: '+' }] : []),
+])
 const sharedTree = computed(() => store.tree.filter((node) => store.isSharedSourceId(node.storageSourceId)))
 const sharedOwners = computed(() => Object.fromEntries(store.sharedSources.map((source) => [source.id, source.name.replace(/ 的分享$/, '')])))
 const collapsedTeams = ref<string[]>([])
@@ -82,6 +91,13 @@ const vFocus = { mounted: (el: HTMLElement) => el.focus() }
 const collabForm = ref<'team' | 'join' | null>(null)
 const collabFormText = ref('')
 const collabFormBusy = ref(false)
+const teamSectionActions = computed(() => [
+  { id: 'join', label: '用邀请加入', text: '⤓', expanded: collabForm.value === 'join' },
+  { id: 'team', label: '新建团队', text: '+', expanded: collabForm.value === 'team' },
+])
+function onTeamSectionAction(id: string) {
+  if (id === 'join' || id === 'team') openCollabForm(id)
+}
 function openCollabForm(kind: 'team' | 'join') {
   if (!backend.connected) {
     emit('connect-backend')
@@ -291,6 +307,19 @@ async function createTopLevel() {
   if (store.activeView) await store.createPageInView()
   else await store.createPage(null)
 }
+async function onPageSectionAction(id: string) {
+  switch (id) {
+    case 'select':
+      if (store.pageSelectionMode) store.clearPageSelection()
+      else store.pageSelectionMode = true
+      break
+    case 'add':
+      if (store.activeView) store.openViewPagePicker(store.activeView.id)
+      break
+    case 'reload': await reloadPages(); break
+    case 'new': await createTopLevel(); break
+  }
+}
 async function loadCollaboration() {
   if (!backend.connected) {
     invites.value = []
@@ -408,31 +437,15 @@ async function renameWorkspace() {
         <button type="button" class="danger" @click="deleteMenuView">× 删除视图</button>
       </div>
     </Teleport>
-    <div class="sidebar-section-title">
-      <button
-        type="button"
-        class="skills-section-toggle"
-        :aria-expanded="!sectionCollapsed('pages')"
-        :title="sectionCollapsed('pages') ? '展开我的页面' : '收起我的页面'"
-        @click="toggleSection('pages')"
-      >
-        <span class="skills-section-chevron" aria-hidden="true">{{ sectionCollapsed('pages') ? '▸' : '▾' }}</span>
-        <span>我的页面</span>
-        <small class="sidebar-page-count">{{ activePageCount }} 页</small>
-      </button>
-      <div class="sidebar-section-actions">
-        <button type="button" class="sidebar-text-action" :aria-pressed="store.pageSelectionMode" title="批量选择页面" aria-label="批量选择页面" @click="store.pageSelectionMode ? store.clearPageSelection() : store.pageSelectionMode = true">选择</button>
-        <button v-if="store.activeView && store.canEditView(store.activeView.id)" type="button" class="sidebar-text-action" title="添加页面到当前视图" aria-label="添加页面到当前视图" @click="store.openViewPagePicker(store.activeView.id)">添加</button>
-        <button
-          type="button"
-          title="同步并载入工作区"
-          aria-label="同步并载入工作区"
-          :disabled="store.reloading"
-          @click="reloadPages"
-        >{{ store.reloading ? '…' : '↻' }}</button>
-        <button v-if="!store.activeView || store.canEditView(store.activeView.id)" type="button" :title="store.activeView ? '新建页面并收入当前视图' : '新建顶层页面'" :aria-label="store.activeView ? '新建页面并收入当前视图' : '新建顶层页面'" @click="createTopLevel">+</button>
-      </div>
-    </div>
+    <SidebarSectionHeader
+      label="我的页面"
+      :count="`${activePageCount} 页`"
+      :expanded="!sectionCollapsed('pages')"
+      :toggle-title="sectionCollapsed('pages') ? '展开我的页面' : '收起我的页面'"
+      :actions="pageSectionActions"
+      @toggle="toggleSection('pages')"
+      @action="onPageSectionAction"
+    />
     <p v-if="deleteError" class="backend-error" role="alert">{{ deleteError }}</p>
     <p v-if="store.viewSyncConflicts.length" class="backend-error" role="alert">部分视图在两端都发生变更，已保留本机版本，请核对后再整理。</p>
     <div v-if="store.pageSelectionMode" class="view-selection-actions" role="group" aria-label="所选页面操作">
@@ -468,23 +481,16 @@ async function renameWorkspace() {
         @share="sharePageId = $event"
         @copy="copyTo"
       />
-      <div v-if="backend.connected" class="sidebar-section-title">
-        <button
-          type="button"
-          class="skills-section-toggle"
-          :aria-expanded="!sectionCollapsed('teams')"
-          :title="sectionCollapsed('teams') ? '展开团队' : '收起团队'"
-          @click="toggleSection('teams')"
-        >
-          <span class="skills-section-chevron" aria-hidden="true">{{ sectionCollapsed('teams') ? '▸' : '▾' }}</span>
-          <span>团队</span>
-          <small class="sidebar-page-count">{{ teamTrees.length }} 个</small>
-        </button>
-        <div class="sidebar-section-actions">
-          <button type="button" title="用邀请链接或邀请码加入" aria-label="用邀请加入" :aria-expanded="collabForm === 'join'" @click="openCollabForm('join')">⤓</button>
-          <button type="button" title="新建团队" aria-label="新建团队" :aria-expanded="collabForm === 'team'" @click="openCollabForm('team')">+</button>
-        </div>
-      </div>
+      <SidebarSectionHeader
+        v-if="backend.connected"
+        label="团队"
+        :count="`${teamTrees.length} 个`"
+        :expanded="!sectionCollapsed('teams')"
+        :toggle-title="sectionCollapsed('teams') ? '展开团队' : '收起团队'"
+        :actions="teamSectionActions"
+        @toggle="toggleSection('teams')"
+        @action="onTeamSectionAction"
+      />
       <form v-if="collabForm" class="collab-form" @submit.prevent="submitCollabForm">
         <input
           v-model="collabFormText"
