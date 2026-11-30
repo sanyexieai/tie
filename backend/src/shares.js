@@ -182,6 +182,16 @@ export function hasSharesIn(workspaceId, userId) {
   return sharesInWorkspaceFor(workspaceId, userId).length > 0
 }
 
+export function shareScopeFor(workspaceId, userId) {
+  const roots = {}
+  for (const share of sharesInWorkspaceFor(workspaceId, userId)) {
+    const page = readPage(workspaceId, share.rootPageId)
+    if (!page || page.deletedAt) continue
+    roots[share.rootPageId] = higherRole(roots[share.rootPageId], memberOf(share, userId).role)
+  }
+  return Object.keys(roots).length ? { roots } : null
+}
+
 export function sharedRootIds(workspaceId, userId) {
   return new Set(sharesInWorkspaceFor(workspaceId, userId).map((share) => share.rootPageId))
 }

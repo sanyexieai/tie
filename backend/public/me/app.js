@@ -91,10 +91,11 @@ async function render() {
   disposeVault()
   disposeVault = () => {}
   mainEl.replaceChildren()
-  const [workspaces, tokens, health] = await Promise.all([
+  const [workspaces, tokens, health, shares] = await Promise.all([
     api('/api/v1/workspaces'),
     api('/api/v1/me/mcp-tokens'),
     fetch('/health').then((response) => response.json()),
+    api('/api/v1/shares').catch(() => []),
   ])
   if (!state.token || state.me !== account || renderVersion !== version) return
   document.querySelectorAll('[data-account-view]').forEach((button) => {
@@ -109,7 +110,14 @@ async function render() {
     })
     return
   }
-  const workspaceOptions = ordered.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join('')
+  const sharedOwners = new Map()
+  for (const share of shares) {
+    if (!share.mine && !workspaces.some((item) => item.id === share.workspaceId)) sharedOwners.set(share.workspaceId, share.ownerName)
+  }
+  const workspaceOptions = [
+    ...ordered.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`),
+    ...[...sharedOwners].map(([id, owner]) => `<option value="${esc(id)}">${esc(owner)} 的分享（只含分享给你的页面）</option>`),
+  ].join('')
   const workspaceCards = ordered.map((workspace) => {
     return `<article class="panel"><h3>${esc(workspace.name)}${workspace.default ? ' <span class="tag">默认</span>' : ''}</h3><p class="hint">${esc(workspace.id)}</p><h4>存储方式</h4><p>服务器磁盘</p><p class="hint">页面存在这台服务器上。HTTP MCP 和各端同步读写的是同一份目录。</p></article>`
   }).join('')

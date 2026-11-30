@@ -21,7 +21,7 @@ import {
 import { mimeFromAssetName } from './assets.js'
 import { suggestTags } from './ai.js'
 import { assertProductionReady, createCorsMiddleware, resolveJwtSecret } from './config.js'
-import { handleMcpRequest, mcpStatus, mcpUrlForRequest } from './mcp-http.js'
+import { handleMcpRequest, mcpAccessFor, mcpStatus, mcpUrlForRequest } from './mcp-http.js'
 import { applySettingsPatch, detectCli, loadSettings, publicSettings } from './settings.js'
 import { createMcpToken, deleteMcpToken, deleteMcpTokensForWorkspace, listMcpTokens, revealMcpToken } from './mcp-tokens.js'
 import { assertUniqueUserIdentity, findUserByLogin, publicUser, roleForNewUser, userRole, verifyPassword } from './accounts.js'
@@ -256,9 +256,11 @@ app.post('/api/v1/me/mcp-tokens', auth, (req, res) => {
     return res.status(400).json({ message: 'reveal 必须为布尔值' })
   }
   const workspaceId = String(req.body.workspaceId ?? '').trim()
-  const workspace = findWorkspace(workspaceId, req.user.sub)
-  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
-  const name = String(req.body.name ?? '').trim() || workspace.name
+  const workspace = store.loadWorkspaces().find((item) => item.id === workspaceId)
+  const access = mcpAccessFor(workspace, req.user.sub)
+  if (!access) return res.status(404).json({ message: '工作区不存在' })
+  const ownerName = access.scope ? store.loadUsers().find((user) => user.id === workspace.ownerId)?.name || '别人' : ''
+  const name = String(req.body.name ?? '').trim() || (access.scope ? `${ownerName} 的分享` : workspace.name)
   const created = createMcpToken({ userId: req.user.sub, name, workspaceId }, jwtSecret)
   res.status(201).json(req.body.reveal === false ? { record: created.record } : created)
 })

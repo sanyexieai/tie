@@ -5,9 +5,29 @@ import { findMcpToken, touchMcpToken } from './mcp-tokens.js'
 import { store } from './store.js'
 import { callVaultTool, isVaultTool, vaultTools } from './vault-mcp.js'
 import { requestChangeOrigin } from './change-origin.js'
-import { mcpToolAllowed, memberRole, workspaceKind } from './access.js'
+import { higherRole, mcpToolAllowed, memberRole, workspaceKind } from './access.js'
+import { shareScopeFor } from './shares.js'
 
 const LOCAL_FILE_TOOLS = new Set(['tie_file_ingest', 'tie_file_open_hint', 'tie_export', 'tie_import'])
+const SHARE_TOOLS = new Set([
+  'tie_doctor', 'tie_search', 'tie_list_recent', 'tie_tree', 'tie_get', 'tie_history', 'tie_revision_get', 'tie_diff',
+  'tie_changes', 'tie_signal_list', 'tie_signal_add', 'tie_signal_resolve', 'tie_write', 'tie_restore',
+])
+
+export function mcpAccessFor(workspace, userId) {
+  if (!workspace) return null
+  const role = memberRole(workspace, userId)
+  if (role) return { role, scope: null }
+  if (workspaceKind(workspace) === 'team') return null
+  const scope = shareScopeFor(workspace.id, userId)
+  if (!scope) return null
+  return { role: Object.values(scope.roots).reduce((best, item) => higherRole(best, item), null), scope }
+}
+
+function toolAllowed(caller, name) {
+  if (caller.scope && !SHARE_TOOLS.has(name)) return false
+  return mcpToolAllowed(caller.role, name)
+}
 const INTERNAL_PROTECTION_TOOLS = new Set(['tie_internal_protection_read', 'tie_internal_protection_replace'])
 
 export function mcpStatus() {
@@ -101,11 +121,11 @@ function resolveCaller(req, jwtSecret) {
   const token = findMcpToken(rawToken)
   if (token) {
     const workspace = store.loadWorkspaces().find((item) => item.id === token.workspaceId)
-    const role = memberRole(workspace, token.userId)
-    if (!workspace || !role) return { error: 404, message: '这个令牌绑定的工作区已经不存在' }
+    const access = mcpAccessFor(workspace, token.userId)
+    if (!access) return { error: 404, message: '这个令牌绑定的工作区已经不存在，或分享已经收回' }
     const user = store.loadUsers().find((item) => item.id === token.userId)
     if (!user || user.disabled) return { error: 403, message: '账号已停用' }
-    return { workspace, role, userId: user.id, userName: user.name, clientName: token.name || 'HTTP MCP', principal: { type: 'mcp-token', id: token.id }, touch: token.id }
+    return { workspace, ...access, userId: user.id, userName: user.name, clientName: token.name || 'HTTP MCP', principal: { type: 'mcp-token', id: token.id }, touch: token.id }
   }
   let payload
   try {
@@ -119,9 +139,9 @@ function resolveCaller(req, jwtSecret) {
   const workspaceId = headerValue(req, 'x-tie-workspace')
   if (!workspaceId) return { error: 400, message: '缺少工作区' }
   const workspace = store.loadWorkspaces().find((item) => item.id === workspaceId)
-  const role = memberRole(workspace, user.id)
-  if (!workspace || !role) return { error: 404, message: '工作区不存在' }
-  return { workspace, role, userId: user.id, userName: user.name, clientName: 'HTTP MCP', principal: { type: 'session', id: payload.sid || '' }, touch: null }
+  const access = mcpAccessFor(workspace, user.id)
+  if (!access) return { error: 404, message: '工作区不存在' }
+  return { workspace, ...access, userId: user.id, userName: user.name, clientName: 'HTTP MCP', principal: { type: 'session', id: payload.sid || '' }, touch: null }
 }
 
 export async function handleMcpRequest(req, res, jwtSecret) {
@@ -163,10 +183,12 @@ export async function handleMcpRequest(req, res, jwtSecret) {
     res.status(202).end()
     return
   }
-  if (message.method === 'tools/call' && !mcpToolAllowed(caller.role, message.params?.name)) {
+  if (message.method === 'tools/call' && !toolAllowed(caller, message.params?.name)) {
     res.json({
       jsonrpc: '2.0', id: message.id ?? null,
-      result: { isError: true, content: [{ type: 'text', text: '当前角色不能使用这个工具。团队库的写入只对编辑者开放，评论只对评论者以上开放。' }] },
+      result: { isError: true, content: [{ type: 'text', text: caller.scope
+        ? '通过分享访问时不能使用这个工具，或你的分享权限不够。'
+        : '当前角色不能使用这个工具。团队库的写入只对编辑者开放，评论只对评论者以上开放。' }] },
     })
     return
   }
@@ -191,13 +213,17 @@ export async function handleMcpRequest(req, res, jwtSecret) {
   const workspaceDir = store.workspaceDir(workspace.id)
   try {
     const origin = requestChangeOrigin(req, { userId: caller.userId, actor: caller.userName, clientName: caller.clientName })
-    if (workspaceKind(workspace) === 'team') origin.actor = caller.userName
+    const collaborative = workspaceKind(workspace) === 'team' || Boolean(caller.scope)
+    if (collaborative) origin.actor = caller.userName
     const protectionCall = message.method === 'tools/call' && (message.params?.name === 'tie_page_protection' || message.params?.arguments?.password !== undefined)
-    const response = await exchangeWithTie(status.cli, ['--workspace', workspaceDir, 'mcp'], message, protectionCall ? 120000 : 20000, {
+    const args = ['--workspace', workspaceDir, 'mcp', ...(caller.scope ? ['--scope', JSON.stringify(caller.scope)] : [])]
+    const response = await exchangeWithTie(status.cli, args, message, protectionCall ? 120000 : 20000, {
       TIE_CHANGE_ORIGIN: JSON.stringify(origin),
+      ...(collaborative ? { TIE_MCP_REQUIRE_EXPECTED: '1' } : {}),
     })
     if (message.method === 'tools/list' && Array.isArray(response.result?.tools)) {
-      response.result.tools = [...response.result.tools.filter((tool) => !LOCAL_FILE_TOOLS.has(tool.name) && !isVaultTool(tool.name) && mcpToolAllowed(caller.role, tool.name)), ...vaultTools]
+      const tools = response.result.tools.filter((tool) => !LOCAL_FILE_TOOLS.has(tool.name) && !isVaultTool(tool.name) && toolAllowed(caller, tool.name))
+      response.result.tools = caller.scope ? tools : [...tools, ...vaultTools]
     }
     if (caller.touch) touchMcpToken(caller.touch)
     res.json(response)

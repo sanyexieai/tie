@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { backendService, localBackendEndpoint, type BackendMcpToken } from '@/services/backend'
+import { backendService, localBackendEndpoint, parseBackendWorkspaceId, type BackendMcpToken } from '@/services/backend'
 import { clearTemporaryBrowserPages, pushTemporaryBrowserPages, temporaryBrowserPages } from '@/services/browser-backend'
 import { isTauriDesktop } from '@/services/platform'
 import { useBackendStore } from '@/stores/backend'
@@ -41,6 +41,10 @@ const mcpTokensNotice = ref('')
 const mcpTokenName = ref('')
 const mcpTokenWorkspace = ref('')
 const mcpAccountUrl = computed(() => `${backend.profile.endpoint.replace(/\/+$/, '')}/me/`)
+const tokenWorkspaces = computed(() => [
+  ...backend.workspaces.map((item) => ({ id: item.id, name: item.name })),
+  ...store.sharedSources.map((source) => ({ id: parseBackendWorkspaceId(source.id), name: `${source.name}（只含分享给你的页面）` })),
+])
 
 async function toggleMcpTokens() {
   mcpTokensOpen.value = !mcpTokensOpen.value
@@ -51,7 +55,7 @@ async function loadMcpTokens() {
   mcpTokensError.value = ''
   try {
     mcpTokens.value = await backendService.listMcpTokens(backend.profile)
-    if (!backend.workspaces.some((item) => item.id === mcpTokenWorkspace.value)) {
+    if (!tokenWorkspaces.value.some((item) => item.id === mcpTokenWorkspace.value)) {
       mcpTokenWorkspace.value = backend.workspaces.find((item) => item.default)?.id ?? backend.workspaces[0]?.id ?? ''
     }
   } catch (error) {
@@ -97,7 +101,7 @@ async function openMcpAccount(section = '') {
   }
 }
 function tokenWorkspaceName(workspaceId: string) {
-  return backend.workspaces.find((item) => item.id === workspaceId)?.name ?? workspaceId
+  return tokenWorkspaces.value.find((item) => item.id === workspaceId)?.name ?? workspaceId
 }
 function addServer() { if (!newServerEndpoint.value.trim()) return; const server = backend.addServer(newServerEndpoint.value); selectedServerId.value = server.id; endpoint.value = server.endpoint; newServerEndpoint.value = '' }
 function useLocalServer() {
@@ -241,7 +245,7 @@ async function logout() {
             <small>给 Agent 授权访问指定工作区。此处可签发和作废；令牌内容只在“我的账号”页查看和复制。</small>
             <div class="backend-mcp-issue">
               <label>令牌名称<input v-model="mcpTokenName" placeholder="例如 我的 Agent" :disabled="mcpTokensBusy" /></label>
-              <label>授权工作区<select v-model="mcpTokenWorkspace" :disabled="mcpTokensBusy"><option v-for="workspace in backend.workspaces" :key="workspace.id" :value="workspace.id">{{ workspace.name }}</option></select></label>
+              <label>授权工作区<select v-model="mcpTokenWorkspace" :disabled="mcpTokensBusy"><option v-for="workspace in tokenWorkspaces" :key="workspace.id" :value="workspace.id">{{ workspace.name }}</option></select></label>
               <button type="button" class="backend-primary-button" :disabled="mcpTokensBusy || !mcpTokenWorkspace" @click="issueMcpToken">签发令牌</button>
             </div>
             <p v-if="mcpTokensBusy" class="backend-empty" role="status">正在处理…</p>

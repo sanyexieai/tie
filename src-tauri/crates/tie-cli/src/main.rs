@@ -247,7 +247,11 @@ enum Commands {
         strategy: String,
     },
     /// Speak MCP on stdin/stdout. Agents launch: tie mcp
-    Mcp,
+    Mcp {
+        /// Limit tools to shared page subtrees, e.g. {"roots":{"pg_x":"editor"}} (used by the HTTP server)
+        #[arg(long)]
+        scope: Option<String>,
+    },
     /// Align this local workspace with the bound Tie backend.
     Sync {
         /// Keep running and align with the backend on an interval
@@ -365,7 +369,10 @@ fn run() -> Result<(), String> {
             backend_url,
             ..
         } if login || register || logout => sync::account(login, register, logout, backend_url.as_deref(), email.as_deref(), password.as_deref(), name.as_deref()),
-        Commands::Mcp => mcp::serve(workspace_flag.as_deref(), source_id.as_deref()),
+        Commands::Mcp { scope } => {
+            mcp::install_scope(scope)?;
+            mcp::serve(workspace_flag.as_deref(), source_id.as_deref())
+        }
         other => {
             let root = workspace_flag
                 .ok_or("请通过 --workspace 或 TIE_WORKSPACE 指定工作区根目录或 .tie 解决方案")?;
@@ -579,7 +586,7 @@ fn run() -> Result<(), String> {
                 }
                 Commands::Init { .. }
                 | Commands::Open { .. }
-                | Commands::Mcp
+                | Commands::Mcp { .. }
                 | Commands::Unpack { .. } => unreachable!(),
             }
         }

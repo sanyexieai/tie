@@ -9,6 +9,11 @@ use tie_local::{
 
 mod history;
 mod protection;
+mod scope;
+
+pub fn install_scope(raw: Option<String>) -> Result<(), String> {
+    scope::install(raw)
+}
 
 pub fn serve(root: Option<&Path>, source_id: Option<&str>) -> Result<(), String> {
     let mut runtime = McpRuntime::new(root, source_id)?;
@@ -102,7 +107,11 @@ impl McpRuntime {
                 } else {
                     "有服务器绑定时，内容请求优先使用 HTTP。HTTP 异常不会自动切换本地；调用 tie_connection 查看原因，并先向用户确认，获准后才能 confirm_local。无本地登录会话时请用户提供 MCP token。工具列表成功不代表 HTTP 已连通，请看 tie_doctor.transport。"
                 };
-                result["instructions"] = json!(format!("{connection_instructions} 检索知识时，用户在看某个项目或方案就先 tie_view_list，用 tie_tree 和 tie_search 的 view 只看该视图；没有合适视图时用 tie_view_save 按锚点页新建（默认含子树和 1 跳出链），确认后再保存。已有视图用同一个 id 再调用 tie_view_save，可以改名称、锚点或出链跳数；列表会整份替换。否则先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
+                let access_instructions = match scope::current() {
+                    Ok(Some(_)) => " 这次通过分享访问：只能看到别人分享给你的页面及其子页面，按各自权限读写；不能使用视图，新建页面要用 parentId 放在有编辑权限的分享页面下面。",
+                    _ => "",
+                };
+                result["instructions"] = json!(format!("{connection_instructions}{access_instructions} 修改已有页面前先 tie_get，把返回的 updatedAt 作为 expectedUpdatedAt 传给 tie_write，团队和分享页面必须这样做。检索知识时，用户在看某个项目或方案就先 tie_view_list，用 tie_tree 和 tie_search 的 view 只看该视图；没有合适视图时用 tie_view_save 按锚点页新建（默认含子树和 1 跳出链），确认后再保存。已有视图用同一个 id 再调用 tie_view_save，可以改名称、锚点或出链跳数；列表会整份替换。否则先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
             }
             return Some(response);
         }
@@ -508,6 +517,7 @@ fn tool_defs() -> Vec<Value> {
             "kind": { "type": "string" },
             "matchTitle": { "type": "boolean" },
             "icon": { "type": "string" },
+            "expectedUpdatedAt": { "type": "string", "description": "修改已有页面时传 tie_get 返回的 updatedAt；页面期间被别人改过则拒绝写入。团队和分享页面必须传" },
             "actor": { "type": "string", "description": "Agent 名。不要写「我」" },
             "encrypted": { "type": "boolean", "description": "新建加密页时设为 true；已有页面改变保护模式请使用 tie_page_protection" }
         }))),
@@ -581,6 +591,26 @@ fn obj_props(properties: Value) -> Value {
 }
 
 fn call_tool(ws: &LocalWorkspace, name: &str, args: &Value) -> Result<Value, String> {
+    let Some(scope) = scope::current()? else { return call_tool_in(ws, name, args, None) };
+    let args = scope.authorize(ws, name, args)?;
+    if name == "tie_doctor" {
+        return Ok(json!({
+            "ok": true,
+            "backend": "tie",
+            "transport": std::env::var("TIE_MCP_VIA").unwrap_or_else(|_| "local".to_owned()),
+            "access": "share",
+            "next": "这次通过分享访问：只能看到分享给你的页面和它们的子页面，按各自权限读写",
+        }));
+    }
+    let ids = scope.page_ids(ws)?;
+    let mut value = call_tool_in(ws, name, &args, Some(&ids))?;
+    if matches!(name, "tie_search" | "tie_list_recent") {
+        scope.trim_breadcrumbs(&ids, &mut value);
+    }
+    Ok(value)
+}
+
+fn call_tool_in(ws: &LocalWorkspace, name: &str, args: &Value, scoped: Option<&HashSet<String>>) -> Result<Value, String> {
     match name {
         "tie_secret_search" | "tie_secret_use" | "tie_secret_usage" => {
             Err("凭据工具由服务器 HTTP MCP 提供，不支持本地降级或通过 CLI 读取明文。".into())
@@ -591,7 +621,7 @@ fn call_tool(ws: &LocalWorkspace, name: &str, args: &Value) -> Result<Value, Str
         "tie_list_recent" => {
             let limit = int_arg(args, "limit", 20);
             let (root, exclude) = search_scope_args(args)?;
-            let only = view_ids(ws, args)?;
+            let only = allowed_ids(view_ids(ws, args)?, scoped);
             let hits = ws.search_scoped_filtered("", str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?, only.as_ref())?;
             Ok(json!(flatten_hits(hits)))
         }
@@ -599,7 +629,7 @@ fn call_tool(ws: &LocalWorkspace, name: &str, args: &Value) -> Result<Value, Str
             let query = str_arg(args, "query").unwrap_or("");
             let limit = int_arg(args, "limit", 12);
             let (root, exclude) = search_scope_args(args)?;
-            let only = view_ids(ws, args)?;
+            let only = allowed_ids(view_ids(ws, args)?, scoped);
             let hits = ws.search_scoped_filtered(query, str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?, only.as_ref())?;
             Ok(json!({
                 "workspace": ws.root().display().to_string(),
@@ -701,7 +731,7 @@ fn call_tool(ws: &LocalWorkspace, name: &str, args: &Value) -> Result<Value, Str
                     .filter(|depth| (1..=8).contains(depth))
                     .ok_or("depth 必须是 1 到 8 的整数")? as usize,
             };
-            let only = view_ids(ws, args)?;
+            let only = allowed_ids(view_ids(ws, args)?, scoped);
             let outline = match &only {
                 Some(ids) => ws.tree_outline_in(root, depth, ids)?,
                 None => ws.tree_outline(root, depth)?,
@@ -868,16 +898,43 @@ fn write_page(ws: &LocalWorkspace, args: &Value) -> Result<Value, String> {
             .unwrap_or(false),
         icon: str_owned(args, "icon"),
     };
+    let existing = match (&input.page_id, input.match_title, input.title.as_deref()) {
+        (Some(id), _, _) => ws.get_by_id(id)?,
+        (None, true, Some(title)) => ws.find_by_title(title)?,
+        _ => None,
+    };
+    if let Some(page) = &existing {
+        check_expected_version(&page.updated_at, optional_string_arg(args, "expectedUpdatedAt")?)?;
+    }
     protection::prepare_write(ws, args, &mut input)?;
     let saved = tie_local::changes::with_change_context(origin, None, false, || ws.write_page(input))?;
 
     Ok(serde_json::to_value(saved).map_err(|error| error.to_string())?)
 }
 
+const EXPECTED_VERSION_REQUIRED: &str = "这是多人协作的页面，修改已有页面时必须传 expectedUpdatedAt（取自 tie_get 返回的 updatedAt），防止覆盖别人的修改";
+
+fn expected_version_required() -> bool {
+    std::env::var("TIE_MCP_REQUIRE_EXPECTED").ok().as_deref() == Some("1")
+}
+
+fn check_expected_version(current: &str, expected: Option<&str>) -> Result<(), String> {
+    match expected {
+        Some(expected) if expected != current => Err(format!(
+            "页面已经被修改过（当前版本 {current}），请重新 tie_get 读取最新内容，合并后再用新的 expectedUpdatedAt 写入"
+        )),
+        None if expected_version_required() => Err(EXPECTED_VERSION_REQUIRED.into()),
+        _ => Ok(()),
+    }
+}
+
 fn restore_page(ws: &LocalWorkspace, args: &Value) -> Result<Value, String> {
     let key = required_str(args, "id_or_title")?;
     let revision_id = required_str(args, "revisionId")?;
     let expected = optional_string_arg(args, "expectedUpdatedAt")?;
+    if expected.is_none() && expected_version_required() {
+        return Err(EXPECTED_VERSION_REQUIRED.into());
+    }
     if protection::password(args)?.is_some() {
         protection::check_page(ws, key, args)?;
         let revision = ws.get_revision(key, revision_id)?;
@@ -930,6 +987,14 @@ fn view_ids(ws: &LocalWorkspace, args: &Value) -> Result<Option<HashSet<String>>
     let Some(id) = optional_string_arg(args, "view")? else { return Ok(None) };
     let resolved = ws.resolve_view(id)?;
     Ok(Some(resolved.members.into_iter().map(|member| member.id).collect()))
+}
+
+fn allowed_ids(view: Option<HashSet<String>>, scoped: Option<&HashSet<String>>) -> Option<HashSet<String>> {
+    match (view, scoped) {
+        (Some(view), Some(scoped)) => Some(view.intersection(scoped).cloned().collect()),
+        (Some(view), None) => Some(view),
+        (None, scoped) => scoped.cloned(),
+    }
 }
 
 fn search_scope_args(args: &Value) -> Result<(Option<&str>, Vec<String>), String> {
