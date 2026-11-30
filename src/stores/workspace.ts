@@ -1,6 +1,6 @@
 import { computed, ref, watch } from 'vue'
 import { acceptHMRUpdate, defineStore } from 'pinia'
-import { backendService, isBackendRemoteSourceId, isBackendSourceId } from '@/services/backend'
+import { backendService, backendWorkspaceSource, isBackendRemoteSourceId, isBackendSourceId, type ShareSummary } from '@/services/backend'
 import { backendSyncScope, changedManifestIds, holdBrowserManifest, rememberBrowserManifest, rememberedBrowserManifest, removedManifestIds, type LocalSyncVersions } from '@/services/backend-sync'
 import { invalidateRegisteredFiles } from '@/services/files'
 import { mergePageSourceIds, mergePagesById, normalizePageSources, pageBoundToSource, pageContentEqual, pageSourceIds, pageWriteEqual, prunePageSources, remapPageSourceIds, withPageSources } from '@/services/page-sources'
@@ -20,6 +20,10 @@ import { useBackendStore } from '@/stores/backend'
 import { encryptMarkdown, isEncryptedMarkdown, lockAllWorkspaceEncryption } from '@/services/encrypted-markdown'
 import { cacheProtectedPage, clearProtectedPages, protectedPageAuthorization, protectedPageView } from '@/services/protected-pages'
 import { SearchEngine, loadPinyin, pinyinReady, wantsPinyin, type SearchDoc } from '@/services/search'
+import { deleteView as deleteStoredView, loadViews, saveView } from '@/services/view-store'
+import { emptyView, memberIds, renamedView, resolveView, withAnchor, withoutAnchor, withScope, type ViewDefinition, type ViewMember } from '@/services/views'
+import { copyPagesWithNewIds, pageAndDescendants } from '@/services/share-set'
+import { pickAccountWorkspace as pickPersonalWorkspace } from '@/services/browser-backend'
 import { clearSearchHistory as clearStoredSearchHistory, loadSearchHistory, recordSearchOpen as recordStoredSearchOpen, removeSearchQuery } from '@/services/search-history'
 import type { SyncConflict, SyncResult } from '@/services/storage/types'
 import {
@@ -115,6 +119,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const selectedTag = ref<string | null>(null)
   const tagStorageSourceId = ref<string | null>(null)
   const searchQuery = ref('')
+  const searchOutsideView = ref(false)
+  const views = ref<ViewDefinition[]>([])
+  const activeViewId = ref<string | null>(null)
   const searchStorageSourceId = ref<string | null>(null)
   const commandQuery = ref('')
   const outlineScrollTarget = ref<number | null>(null)
@@ -138,6 +145,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const sourceMode = ref(false)
   const liveMarkdownEnabled = ref(false)
   const skillsSectionCollapsed = ref(true)
+  const viewsSectionCollapsed = ref(false)
+  const teamSources = ref<StorageSource[]>([])
+  const teamRoles = ref<Record<string, string>>({})
+  const sharedSources = ref<StorageSource[]>([])
+  const sharedPageRoles = ref<Record<PageId, string>>({})
+  const sharedRootIds = ref<PageId[]>([])
+  const shareList = ref<ShareSummary[]>([])
   const s3ProvidersVersion = ref(0)
   const syncQueueVersion = ref(0)
   const syncConflicts = ref<Map<PageId, SyncConflict & { sourceId: string }>>(new Map())
@@ -155,6 +169,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     ...(workspace.value?.sources ?? []).filter((source) => (
       isWorkspaceFileSource(source) || (!desktopCanSync() && isBackendSourceId(source.id))
     )),
+    ...teamSources.value,
+    ...sharedSources.value,
     // 桌面端只显示本地目录，后台由同步进程对齐；网页直接使用后台工作区。
     // 存量直连 S3 只读兼容（设置页已禁止新建）。
     ...(s3ProvidersVersion.value >= 0 ? loadLocalS3Providers().map(s3StorageSource) : []),
@@ -165,6 +181,38 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     window.addEventListener('tie:sync-queue-changed', () => { syncQueueVersion.value += 1 })
   }
   const allSources = computed(() => sortSourcesByOrder(rawSources.value, storageSourceOrder.value))
+  function isTeamSourceId(sourceId: string | null | undefined) {
+    return Boolean(sourceId && teamSources.value.some((source) => source.id === sourceId))
+  }
+  function teamRole(sourceId: string | null | undefined) {
+    return sourceId ? teamRoles.value[sourceId] ?? null : null
+  }
+  function isSharedSourceId(sourceId: string | null | undefined) {
+    return Boolean(sourceId && sharedSources.value.some((source) => source.id === sourceId))
+  }
+  function isCollabSourceId(sourceId: string | null | undefined) {
+    return isTeamSourceId(sourceId) || isSharedSourceId(sourceId)
+  }
+  function canEditSource(sourceId: string | null | undefined) {
+    if (isSharedSourceId(sourceId)) return false
+    const role = teamRole(sourceId)
+    return !role || role === 'owner' || role === 'admin' || role === 'editor'
+  }
+  function pageRole(pageId: PageId | null | undefined) {
+    const page = pageId ? pages.value.find((item) => item.id === pageId) : null
+    if (!page) return null
+    if (isSharedSourceId(page.storageSourceId)) return sharedPageRoles.value[page.id] ?? 'reader'
+    return teamRole(page.storageSourceId) ?? 'owner'
+  }
+  function canEditPage(pageId: PageId | null | undefined) {
+    const page = pageId ? pages.value.find((item) => item.id === pageId) : null
+    if (!page) return false
+    if (isSharedSourceId(page.storageSourceId)) return sharedPageRoles.value[page.id] === 'editor'
+    return canEditSource(page.storageSourceId)
+  }
+  function isSharedRoot(pageId: PageId | null | undefined) {
+    return Boolean(pageId && sharedRootIds.value.includes(pageId))
+  }
   const pendingSyncCount = computed(() => syncQueueVersion.value >= 0 ? syncQueue.count() : 0)
   function pageHasPendingRemoteSave(pageId: PageId | null | undefined) {
     void syncQueueVersion.value
@@ -179,7 +227,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const visible = usesMobileUi.value
       ? allSources.value.filter((source) => isMobileSupportedStorageSource(source))
       : allSources.value
-    const candidates = visible.filter((source) => !source.temporary)
+    const candidates = visible.filter((source) => !source.temporary && !isCollabSourceId(source.id))
     const available = candidates.filter((source) => source.available !== false)
     const pool = available.length ? available : candidates
     return pool.find((source) => isCloudStorageSourceId(source.id))?.id
@@ -226,10 +274,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
   watch([searchQuery, commandQuery], ([search, command]) => { preparePinyin(search); preparePinyin(command) })
   const searchSignals = computed(() => ({ favorites: favoritePageIds.value, recent: recentPageIds.value, clicks: searchHistory.value.clicks }))
+  const activeView = computed(() => views.value.find((view) => view.id === activeViewId.value) ?? null)
+  const viewMembers = computed<ViewMember[]>(() => {
+    if (!activeView.value) return []
+    const readable = pages.value.map((page) => {
+      const unlocked = protectedPageView(page)
+      return unlocked ? { ...page, markdown: unlocked.markdown } : page
+    })
+    return resolveView(readable, activeView.value)
+  })
+  const viewMemberIdSet = computed(() => activeView.value ? memberIds(viewMembers.value) : null)
+  function pageInActiveView(pageId: PageId) {
+    return !viewMemberIdSet.value || viewMemberIdSet.value.has(pageId)
+  }
   const searchPages = computed(() => {
     const byId = new Map<PageId, Page>()
     for (const page of pages.value) {
-      if (!page.deletedAt && !byId.has(page.id) && (!searchStorageSourceId.value || pageBoundToSource(page, searchStorageSourceId.value))) byId.set(page.id, page)
+      if (!page.deletedAt && !byId.has(page.id) && (!searchStorageSourceId.value || pageBoundToSource(page, searchStorageSourceId.value)) && (searchOutsideView.value || pageInActiveView(page.id))) byId.set(page.id, page)
     }
     return byId
   })
@@ -250,7 +311,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return [{ page, score: hit.score, snippet: hit.snippet, highlights: hit.highlights, titleHighlights: hit.titleHighlights, sourceName: source?.name ?? '未知来源', sourceKind: source?.kind ?? 'local' }]
     })
   })
-  const titleSearchDocs = computed<SearchDoc[]>(() => mergePagesById(pages.value.filter((page) => !page.deletedAt))
+  const titleSearchDocs = computed<SearchDoc[]>(() => mergePagesById(pages.value.filter((page) => !page.deletedAt && pageInActiveView(page.id)))
     .map((page) => ({ id: page.id, title: page.title, tags: page.tags, markdown: null, updatedAt: page.updatedAt })))
   /** 命令面板：同一引擎，只搜标题和标签 */
   function searchPagesByTitle(query: string, limit: number) {
@@ -271,12 +332,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function clearSearchHistory() { searchHistory.value = clearStoredSearchHistory() }
   const tagIndex = computed<TagSummary[]>(() => {
     const counts = new Map<string, number>()
-    pages.value.filter((page) => !page.deletedAt && (!tagStorageSourceId.value || pageBoundToSource(page, tagStorageSourceId.value))).forEach((page) => page.tags.forEach((tag) => counts.set(tag, (counts.get(tag) ?? 0) + 1)))
+    pages.value.filter((page) => !page.deletedAt && pageInActiveView(page.id) && (!tagStorageSourceId.value || pageBoundToSource(page, tagStorageSourceId.value))).forEach((page) => page.tags.forEach((tag) => counts.set(tag, (counts.get(tag) ?? 0) + 1)))
     return [...counts.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'))
   })
-  const taggedPages = computed(() => selectedTag.value ? pages.value.filter((page) => !page.deletedAt && (!tagStorageSourceId.value || pageBoundToSource(page, tagStorageSourceId.value)) && page.tags.includes(selectedTag.value!)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) : [])
+  const taggedPages = computed(() => selectedTag.value ? pages.value.filter((page) => !page.deletedAt && pageInActiveView(page.id) && (!tagStorageSourceId.value || pageBoundToSource(page, tagStorageSourceId.value)) && page.tags.includes(selectedTag.value!)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) : [])
   const tree = computed<PageTreeNode[]>(() => {
-    const scopedPages = mergePagesById(pages.value.filter((page) => !page.deletedAt))
+    const scopedPages = mergePagesById(pages.value.filter((page) => !page.deletedAt && pageInActiveView(page.id)))
     const children = new Map<PageId | null, Page[]>()
     scopedPages.forEach((page) => {
       let parentId = page.parentId
@@ -412,6 +473,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       sourceMode.value = preferences.sourceMode
       liveMarkdownEnabled.value = preferences.liveMarkdownEnabled === true
       skillsSectionCollapsed.value = preferences.skillsSectionCollapsed
+      viewsSectionCollapsed.value = preferences.viewsSectionCollapsed === true
+      activeViewId.value = preferences.activeViewId ?? null
       storageSourceOrder.value = preferences.storageSourceOrder.map((id) => s3Remap.get(id) ?? id)
       activePageId.value = preferences.recentPageIds
         .map((pageId) => healed.find((page) => page.id === pageId && !page.deletedAt)?.id)
@@ -433,6 +496,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     backgroundStarted.value = true
     if (backgroundInitialization) return backgroundInitialization
     backgroundInitialization = (async () => {
+      void refreshViews().catch((error) => { console.warn('视图加载失败', error) })
       updatingStartupSources = true
       try {
         await refreshS3Providers({ migrateLegacy: true })
@@ -450,6 +514,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       await runPendingWorkspaceMigrations()
       await refreshBackendSyncCursor()
       await bootstrapRemoteSync()
+      await refreshTeamPages().catch((error) => { console.warn('团队库加载失败', error) })
     })()
     return backgroundInitialization
   }
@@ -549,7 +614,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (reloading.value) return false
     reloading.value = true
     try {
-      return await applyWorkspaceReload()
+      const ok = await applyWorkspaceReload()
+      await refreshViews()
+      return ok
     } finally { reloading.value = false }
   }
 
@@ -576,11 +643,111 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
   }
 
-  function pickAccountWorkspace(workspaces: { id: string; name: string; default?: boolean }[]) {
-    return workspaces.find((item) => item.default)
-      ?? workspaces.find((item) => item.name === '我的工作区')
-      ?? workspaces[0]
-      ?? null
+  watch(
+    () => `${backend.connected}|${backend.workspaces.map((item) => `${item.id}:${item.kind ?? ''}:${item.role ?? ''}`).join(',')}`,
+    () => { if (initialized.value) void refreshTeamPages().catch((error) => { console.warn('团队库刷新失败', error) }) },
+  )
+  let teamRefreshFlight: Promise<void> | null = null
+  function refreshTeamPages() {
+    teamRefreshFlight ??= loadTeamPages().finally(() => { teamRefreshFlight = null })
+    return teamRefreshFlight
+  }
+
+  async function loadTeamPages() {
+    const profile = { ...backend.profile }
+    const online = backend.connected && Boolean(profile.accessToken)
+    const teams = online ? backend.workspaces.filter((item) => item.kind === 'team') : []
+    const shares = online ? await backendService.listShares(profile).catch((error) => {
+      console.warn('分享列表加载失败', error)
+      return null
+    }) : []
+    const ownWorkspaceIds = new Set(backend.workspaces.map((item) => item.id))
+    const received = (shares ?? []).filter((share) => !share.mine && !ownWorkspaceIds.has(share.workspaceId))
+    const sharedWorkspaces = [...new Map(received.map((share) => [share.workspaceId, share])).values()]
+    const nextTeamSources = teams.map((team) => ({ ...backendWorkspaceSource(team, profile.endpoint), id: `backend:${team.id}` }))
+    const nextSharedSources = sharedWorkspaces.map((share) => backendWorkspaceSource(
+      { id: share.workspaceId, name: `${share.ownerName} 的分享`, ownerId: '', createdAt: share.createdAt }, profile.endpoint,
+    ))
+    const nextIds = new Set([...nextTeamSources, ...(shares === null ? sharedSources.value : nextSharedSources)].map((source) => source.id))
+    const roles: Record<PageId, string> = shares === null ? { ...sharedPageRoles.value } : {}
+    const roots: PageId[] = shares === null ? [...sharedRootIds.value] : []
+    const loaded = await Promise.all([...teams.map((team) => team.id), ...sharedWorkspaces.map((share) => share.workspaceId)].map(async (workspaceId) => {
+      const sourceId = `backend:${workspaceId}`
+      try {
+        const listed = await backendService.listPages(profile, workspaceId) as (Page & { access?: string; shareRoot?: boolean })[]
+        return {
+          sourceId,
+          pages: listed.map(({ access, shareRoot, ...page }) => {
+            if (access) roles[page.id] = access
+            if (shareRoot) roots.push(page.id)
+            return normalizePageSources({ ...page, storageSourceId: sourceId, storageSourceIds: [sourceId] })
+          }),
+        }
+      } catch (error) {
+        console.warn('协作页面加载失败', workspaceId, error)
+        return null
+      }
+    }))
+    if (backendSyncScope(backend.profile, '') !== backendSyncScope(profile, '')) return
+    const previousTeamIds = new Set([...teamSources.value, ...sharedSources.value].map((source) => source.id))
+    teamSources.value = nextTeamSources
+    sharedSources.value = shares === null ? sharedSources.value : nextSharedSources
+    if (shares !== null) shareList.value = shares
+    sharedPageRoles.value = roles
+    sharedRootIds.value = roots
+    teamRoles.value = Object.fromEntries(teams.map((team) => [`backend:${team.id}`, team.role ?? 'reader']))
+    const dirtyId = editorHasUnsavedChanges?.() ? activePageId.value : null
+    const current = new Map(pages.value.map((page) => [page.id, page]))
+    const refreshed = new Set(loaded.filter((item) => item).map((item) => item!.sourceId))
+    const incoming = new Map<string, Page>()
+    for (const item of loaded) {
+      if (!item) continue
+      for (const page of item.pages) {
+        const local = current.get(page.id)
+        const keepLocal = local && (local.id === dirtyId || local.updatedAt > page.updatedAt || pageHasPendingRemoteSave(local.id))
+        incoming.set(page.id, keepLocal ? local! : page)
+      }
+    }
+    const kept = pages.value.filter((page) => {
+      if (incoming.has(page.id)) return false
+      const sourceId = page.storageSourceId
+      if (!isBackendSourceId(sourceId) || page.id === dirtyId) return true
+      if (refreshed.has(sourceId)) return false
+      return !(previousTeamIds.has(sourceId) && !nextIds.has(sourceId))
+    })
+    setPages([...kept, ...incoming.values()])
+    if (activePageId.value && !pages.value.some((page) => page.id === activePageId.value && !page.deletedAt)) {
+      activePageId.value = pages.value.find((page) => !page.deletedAt && !isCollabSourceId(page.storageSourceId))?.id ?? null
+    }
+  }
+
+  async function openSharedPage(workspaceId: string, pageId: PageId) {
+    await refreshTeamPages()
+    const sourceId = `backend:${workspaceId}`
+    const page = pages.value.find((item) => item.id === pageId && item.storageSourceId === sourceId)
+    if (page) openPage(page.id)
+    return Boolean(page)
+  }
+
+  async function copyPageTree(pageId: PageId, targetSourceId: string | null) {
+    if (editorSaveHandler && !await editorSaveHandler()) return []
+    const targetId = targetSourceId ?? defaultStorageSourceId.value
+    if (!targetId || isTemporaryStorageSourceId(targetId)) throw new Error('请先打开一个正式工作区')
+    if (!canEditSource(targetId)) throw new Error('你在这个团队库里没有编辑权限')
+    const sourcePages = pageAndDescendants(pages.value, pageId)
+    if (!sourcePages.length) throw new Error('页面不存在')
+    const copies = copyPagesWithNewIds(sourcePages, targetId, () => `pg_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`)
+    copies[0] = { ...copies[0]!, sortKey: pages.value.filter((page) => !page.deletedAt && page.parentId === null && page.storageSourceId === targetId).length }
+    const saved: Page[] = []
+    for (const copy of copies) saved.push(await workspaceService.savePage(copy))
+    pages.value = mergePagesById([...pages.value, ...saved])
+    if (saved[0]) {
+      activePageId.value = saved[0].id
+      markRecentlyOpened(saved[0].id)
+    }
+    clearSpecialViews()
+    if (!isCollabSourceId(targetId)) scheduleBackendSync()
+    return saved
   }
 
   function syncBackendNow(options?: { quiet?: boolean }): Promise<{ pushed: number; pulled: number; conflicts: string[] }> {
@@ -728,7 +895,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const workspaces = await backendService.listWorkspaces(profile)
       if (!currentAccount()) return empty
       backend.workspaces = workspaces
-      const target = pickAccountWorkspace(workspaces)
+      void refreshTeamPages().catch((error) => { console.warn('团队库刷新失败', error) })
+      const target = pickPersonalWorkspace(workspaces)
       if (!target) return empty
       backendSyncWorkspaceId = target.id
       if (!desktopCanSync()) {
@@ -931,6 +1099,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     sourceMode.value = preferences.sourceMode
     liveMarkdownEnabled.value = preferences.liveMarkdownEnabled === true
     skillsSectionCollapsed.value = preferences.skillsSectionCollapsed
+    viewsSectionCollapsed.value = preferences.viewsSectionCollapsed === true
+    activeViewId.value = preferences.activeViewId ?? null
     persistPreferences()
     showingTrash.value = false
     showingSearch.value = false
@@ -1099,7 +1269,130 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       liveMarkdownEnabled: liveMarkdownEnabled.value,
       storageSourceOrder: storageSourceOrder.value.filter((id) => !temporarySourceIds.has(id)),
       skillsSectionCollapsed: skillsSectionCollapsed.value,
+      viewsSectionCollapsed: viewsSectionCollapsed.value,
+      activeViewId: activeViewId.value,
     })
+  }
+
+  async function refreshViews() {
+    if (!workspace.value) return
+    views.value = await loadViews(allSources.value, workspace.value.id)
+    if (activeViewId.value && !views.value.some((view) => view.id === activeViewId.value)) {
+      activeViewId.value = null
+      persistPreferences()
+    }
+  }
+
+  function setActiveView(viewId: string | null) {
+    activeViewId.value = viewId && views.value.some((view) => view.id === viewId) ? viewId : null
+    searchOutsideView.value = false
+    persistPreferences()
+    const current = activePageId.value
+    if (activeViewId.value && current && !pageInActiveView(current)) {
+      const anchor = activeView.value?.anchors.find((id) => pageInActiveView(id))
+      if (anchor) openPage(anchor)
+    }
+  }
+
+  async function createViewFromPage(pageId: PageId) {
+    const page = pages.value.find((item) => item.id === pageId && !item.deletedAt)
+    if (!page || !workspace.value) return
+    const title = window.prompt('视图名称', page.title)?.trim()
+    if (!title) return
+    const source = allSources.value.find((item) => item.id === page.storageSourceId)
+    const sourceId = source && (source.kind === 'local' || source.kind === 'smb') && source.path && !source.temporary ? source.id : ''
+    try {
+      const saved = await saveView({ ...emptyView(title, pageId), sourceId }, workspace.value.id)
+      await refreshViews()
+      setActiveView(saved.id)
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : '保存视图失败')
+    }
+  }
+
+  async function saveViewChanges(next: ViewDefinition) {
+    const current = views.value.find((view) => view.id === next.id)
+    if (!current || !workspace.value) return
+    try {
+      await saveView({ ...next, sourceId: current.sourceId }, workspace.value.id)
+      await refreshViews()
+      const open = activePageId.value
+      if (activeViewId.value === next.id && open && !pageInActiveView(open)) {
+        const anchor = activeView.value?.anchors.find((id) => pageInActiveView(id))
+        if (anchor) openPage(anchor)
+      }
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : '更新视图失败')
+    }
+  }
+
+  async function persistActiveView(next: ViewDefinition) {
+    const current = activeView.value
+    if (!current || next === current) return
+    await saveViewChanges({ ...next, id: current.id, sourceId: current.sourceId })
+  }
+
+  async function renameActiveView(title: string) {
+    const current = activeView.value
+    if (!current || title.trim() === current.title) return
+    try {
+      await persistActiveView(renamedView(current, title))
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : '更新视图失败')
+    }
+  }
+
+  async function addViewAnchor(pageId: PageId) {
+    const current = activeView.value
+    const page = pages.value.find((item) => item.id === pageId && !item.deletedAt)
+    if (!current || !page) return
+    await persistActiveView(withAnchor(current, pageId))
+  }
+
+  async function removeViewAnchor(pageId: PageId) {
+    const current = activeView.value
+    if (!current) return
+    try {
+      await persistActiveView(withoutAnchor(current, pageId))
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : '更新视图失败')
+    }
+  }
+
+  async function setActiveViewScope(scope: { includeSubtree?: boolean, linkDepth?: number }) {
+    const current = activeView.value
+    if (!current) return
+    await persistActiveView(withScope(current, scope))
+  }
+
+  async function toggleViewMembership(pageId: PageId) {
+    const current = activeView.value
+    if (!current || !workspace.value) return
+    const reason = viewMembers.value.find((member) => member.id === pageId)?.reason
+    const next: ViewDefinition = { ...current, pins: current.pins.filter((id) => id !== pageId), excludes: current.excludes.filter((id) => id !== pageId) }
+    if (!reason) next.pins.push(pageId)
+    else if (reason !== 'pin') next.excludes.push(pageId)
+    await saveViewChanges(next)
+  }
+
+  async function deleteViewById(viewId: string) {
+    const current = views.value.find((view) => view.id === viewId)
+    if (!current || !workspace.value) return
+    if (!window.confirm(`删除视图「${current.title}」？页面仍留在原来的位置。`)) return
+    try {
+      await deleteStoredView(current, workspace.value.id)
+      if (activeViewId.value === viewId) {
+        activeViewId.value = null
+        persistPreferences()
+      }
+      await refreshViews()
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : '删除视图失败')
+    }
+  }
+
+  async function deleteActiveView() {
+    if (activeView.value) await deleteViewById(activeView.value.id)
   }
 
   function markRecentlyOpened(pageId: PageId) {
@@ -1131,6 +1424,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function toggleSkillsSectionCollapsed() {
     skillsSectionCollapsed.value = !skillsSectionCollapsed.value
+    persistPreferences()
+  }
+
+  function toggleViewsSectionCollapsed() {
+    viewsSectionCollapsed.value = !viewsSectionCollapsed.value
     persistPreferences()
   }
 
@@ -1168,10 +1466,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     treeRevealRequest.value += 1
   }
 
-  async function createPage(parentId: PageId | null) {
+  async function createPage(parentId: PageId | null, sourceId?: string) {
     if (editorSaveHandler && !await editorSaveHandler()) return null
+    if (sourceId && !parentId) {
+      if (!canEditSource(sourceId)) throw new Error('你在这个团队库里没有编辑权限')
+      const page = await workspaceService.createPage(null, sourceId)
+      pages.value = mergePagesById([...pages.value, page])
+      activePageId.value = page.id
+      markRecentlyOpened(page.id)
+      clearSpecialViews()
+      return page
+    }
     const parent = parentId ? pages.value.find((item) => item.id === parentId) : null
     if (parent && isTemporaryStorageSourceId(parent.storageSourceId)) throw new Error('临时工作区仅编辑当前文件，请在正式工作区创建页面')
+    if (parent && !canEditPage(parent.id)) throw new Error('你对这一页没有编辑权限')
     const fallbackPage = pages.value.find((item) => {
       if (item.deletedAt) return false
       if (isTemporaryStorageSourceId(item.storageSourceId)) return false
@@ -1855,7 +2163,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (parentId) {
       const parent = pages.value.find((item) => item.id === parentId)
       if (!parent || isTemporaryStorageSourceId(parent.storageSourceId)) return false
+      if ((isCollabSourceId(page.storageSourceId) || isCollabSourceId(parent.storageSourceId)) && page.storageSourceId !== parent.storageSourceId) return false
+      if (isSharedSourceId(parent.storageSourceId) && !canEditPage(parent.id)) return false
+    } else if (isSharedSourceId(page.storageSourceId)) {
+      return false
     }
+    if (!canEditPage(page.id) || isSharedRoot(page.id)) return false
     let current = parentId
     while (current) {
       const parent = pages.value.find((page) => page.id === current)
@@ -2074,6 +2387,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!pageId || !backend.connected) return null
     const page = pages.value.find((item) => item.id === pageId)
     if (page && isTemporaryStorageSourceId(page.storageSourceId)) return null
+    if (page && isCollabSourceId(page.storageSourceId)) {
+      if (syncConflicts.value.has(pageId)) return 'conflict'
+      return pageHasPendingRemoteSave(pageId) ? 'pending' : 'synced'
+    }
     if (!desktopCanSync()) return page && isBackendSourceId(page.storageSourceId) ? 'synced' : null
     if (syncConflicts.value.has(pageId)) return 'conflict'
     if (pageHasPendingRemoteSave(pageId)) return 'pending'
@@ -2107,7 +2424,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       .slice(0, 8)
   }
 
-  return { workspace, allSources, pages, activePageId, activePage, treeRevealRequest, revealActivePageInTree, defaultStorageSourceId, activeStorageSourceId, skillsWorkspaceSource, storageSourceOrder, pendingSyncCount, syncConflictsCount, syncConflictPages, registerEditorSaveHandler, holdPageForProtectionChange, sourceRuntimeStatus, syncConflicts, pageHasPendingRemoteSave, pageBackendSync, saving, reloading, initialized, initializationStage, backgroundStarted, tree, trashedPages, trashNotice, dismissTrashNotice, showingTrash, showingSearch, showingTags, showingGraph, showingRecent, showingFavorites, showingSkills, showingEncryptedDraft, encryptedDraftSourceId, showingSkillManager, activeSkillId, activeSkill, skillConnections, skillsLoading, showingCommandPalette, selectedTag, tagStorageSourceId, tagIndex, taggedPages, searchQuery, searchStorageSourceId, commandQuery, outlineScrollTarget, outlineScrollRequest, searchResults, searchHistory, searchPagesByTitle, recordSearchOpen, removeSearchHistoryQuery, clearSearchHistory, links, favoritePageIds, favoritePages, recentPageIds, recentPages, collapsedPageIds, spellcheckEnabled, sourceMode, liveMarkdownEnabled, skillsSectionCollapsed, initialize, initializeBackground, reloadWorkspace, syncBackendSources, syncBackendNow, scheduleBackendSync, backendSyncMode, backendSyncRunning, backendSyncProgress, backendSyncLastCompletedAt, syncSource, syncRemoteSources, flushOfflineQueue, addStorageSource, openTieEntry, importTiez, packCurrentSourceTiez, importTiezBrowser, exportTiezBrowser, importMarkdownFiles, openFromFiles, removeStorageSource, renameStorageSource, renameWorkspace, canMoveStorageSource, moveStorageSource, reorderStorageSource, scrollToOutlineHeading, createPage, openEncryptedPage, createEncryptedPage, createChildPage, createChildFromText, createLinkedPage, duplicatePage, renamePage, linkUnlinkedMention, unlinkPageReference, persist, transferPage, canTransferPageTo, transferHistoryNotice, listPageRevisions, readPageRevision, restorePageRevision, exportPageMarkdown, readLatestPage, refreshPage, clearSyncConflict, adoptRemotePage, resolveConflictOverwriteLocal, resolveConflictLoadRemote, trashPage, restorePage, permanentlyDeletePage, emptyTrash, renameTag, deleteTag, movePage, reorderPage, toggleFavorite, toggleSpellcheck, toggleSourceMode, toggleLiveMarkdown, toggleSkillsSectionCollapsed, togglePageCollapsed, expandPage, expandPageAncestors, openPage, openMobileHome, openTrash, openSearch, openTags, openGraph, openRecent, openFavorites, openSkills, openSkillManager, selectSkill, refreshSkills, connectScannedSkill, disconnectManagedSkill, openCommandPalette, closeCommandPalette, outgoingLinks, backlinks, unlinkedMentions }
+  return { workspace, allSources, pages, activePageId, activePage, treeRevealRequest, revealActivePageInTree, defaultStorageSourceId, activeStorageSourceId, skillsWorkspaceSource, storageSourceOrder, pendingSyncCount, syncConflictsCount, syncConflictPages, registerEditorSaveHandler, holdPageForProtectionChange, sourceRuntimeStatus, syncConflicts, pageHasPendingRemoteSave, pageBackendSync, saving, reloading, initialized, initializationStage, backgroundStarted, tree, trashedPages, trashNotice, dismissTrashNotice, showingTrash, showingSearch, showingTags, showingGraph, showingRecent, showingFavorites, showingSkills, showingEncryptedDraft, encryptedDraftSourceId, showingSkillManager, activeSkillId, activeSkill, skillConnections, skillsLoading, showingCommandPalette, selectedTag, tagStorageSourceId, tagIndex, taggedPages, searchQuery, searchStorageSourceId, commandQuery, outlineScrollTarget, outlineScrollRequest, searchResults, searchHistory, searchOutsideView, searchPagesByTitle, recordSearchOpen, removeSearchHistoryQuery, clearSearchHistory, views, activeViewId, activeView, viewMembers, pageInActiveView, setActiveView, createViewFromPage, renameActiveView, addViewAnchor, removeViewAnchor, setActiveViewScope, saveViewChanges, toggleViewMembership, deleteViewById, deleteActiveView, refreshViews, links, favoritePageIds, favoritePages, recentPageIds, recentPages, collapsedPageIds, spellcheckEnabled, sourceMode, liveMarkdownEnabled, skillsSectionCollapsed, viewsSectionCollapsed, initialize, initializeBackground, reloadWorkspace, teamSources, isTeamSourceId, teamRole, canEditSource, refreshTeamPages, copyPageTree, sharedSources, isSharedSourceId, isCollabSourceId, canEditPage, pageRole, isSharedRoot, shareList, openSharedPage, syncBackendSources, syncBackendNow, scheduleBackendSync, backendSyncMode, backendSyncRunning, backendSyncProgress, backendSyncLastCompletedAt, syncSource, syncRemoteSources, flushOfflineQueue, addStorageSource, openTieEntry, importTiez, packCurrentSourceTiez, importTiezBrowser, exportTiezBrowser, importMarkdownFiles, openFromFiles, removeStorageSource, renameStorageSource, renameWorkspace, canMoveStorageSource, moveStorageSource, reorderStorageSource, scrollToOutlineHeading, createPage, openEncryptedPage, createEncryptedPage, createChildPage, createChildFromText, createLinkedPage, duplicatePage, renamePage, linkUnlinkedMention, unlinkPageReference, persist, transferPage, canTransferPageTo, transferHistoryNotice, listPageRevisions, readPageRevision, restorePageRevision, exportPageMarkdown, readLatestPage, refreshPage, clearSyncConflict, adoptRemotePage, resolveConflictOverwriteLocal, resolveConflictLoadRemote, trashPage, restorePage, permanentlyDeletePage, emptyTrash, renameTag, deleteTag, movePage, reorderPage, toggleFavorite, toggleSpellcheck, toggleSourceMode, toggleLiveMarkdown, toggleSkillsSectionCollapsed, toggleViewsSectionCollapsed, togglePageCollapsed, expandPage, expandPageAncestors, openPage, openMobileHome, openTrash, openSearch, openTags, openGraph, openRecent, openFavorites, openSkills, openSkillManager, selectSkill, refreshSkills, connectScannedSkill, disconnectManagedSkill, openCommandPalette, closeCommandPalette, outgoingLinks, backlinks, unlinkedMentions }
 })
 
 if (import.meta.hot) {

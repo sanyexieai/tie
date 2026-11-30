@@ -57,7 +57,7 @@ function localSnapshot(): WorkspaceSnapshot {
 function preferencesKey(workspaceId: string) { return `${preferencesPrefix}${workspaceId}` }
 
 function defaultPreferences(): WorkspacePreferences {
-  return { favoritePageIds: [], recentPageIds: [], collapsedPageIds: [], spellcheckEnabled: true, sourceMode: false, liveMarkdownEnabled: false, storageSourceOrder: [], skillsSectionCollapsed: true }
+  return { favoritePageIds: [], recentPageIds: [], collapsedPageIds: [], spellcheckEnabled: true, sourceMode: false, liveMarkdownEnabled: false, storageSourceOrder: [], skillsSectionCollapsed: true, viewsSectionCollapsed: false }
 }
 
 async function isTauri() {
@@ -376,6 +376,8 @@ export const workspaceService = {
           ? [...new Set(parsed.storageSourceOrder.filter((id): id is string => typeof id === 'string'))]
           : [],
         skillsSectionCollapsed: typeof parsed.skillsSectionCollapsed === 'boolean' ? parsed.skillsSectionCollapsed : true,
+        viewsSectionCollapsed: parsed.viewsSectionCollapsed === true,
+        activeViewId: typeof parsed.activeViewId === 'string' ? parsed.activeViewId : null,
       }
     } catch { return defaultPreferences() }
   },

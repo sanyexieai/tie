@@ -20,6 +20,8 @@ export interface BackendWorkspace {
   createdAt: string
   default?: boolean
   storageProviderId?: string | null
+  kind?: 'personal' | 'team'
+  role?: CollabRole
 }
 
 export interface BackendStorageSource {
@@ -119,6 +121,79 @@ export function parseBackendWorkspaceId(sourceId: string) {
 }
 
 type BackendPagePayload = Omit<Page, 'storageSourceId'>
+
+export type CollabRole = 'owner' | 'admin' | 'editor' | 'commenter' | 'reader'
+export type GrantRole = Exclude<CollabRole, 'owner'>
+
+export interface CollabMember {
+  accountId: string
+  name: string
+  role: CollabRole
+  addedAt: string
+  self: boolean
+  email?: string
+}
+
+export interface ShareSummary {
+  id: string
+  workspaceId: string
+  rootPageId: string
+  title: string
+  mine: boolean
+  role: CollabRole | null
+  ownerName: string
+  memberCount: number
+  createdAt: string
+}
+
+export interface ShareDetail extends ShareSummary {
+  members: CollabMember[]
+  link?: { token: string; role: GrantRole } | null
+}
+
+export interface ShareLinkChange {
+  role?: GrantRole
+  reset?: boolean
+  enabled?: boolean
+}
+
+export interface InviteRecord {
+  id: string
+  kind: 'team' | 'share'
+  targetId: string
+  role: GrantRole
+  type: 'link' | 'email'
+  email: string | null
+  createdAt: string
+  expiresAt: string
+  maxUses: number | null
+  uses: number
+}
+
+export interface InviteInput {
+  type: 'link' | 'email'
+  role: GrantRole
+  email?: string
+  days?: number
+  maxUses?: number | null
+}
+
+export interface ReceivedInvite {
+  id: string
+  kind: 'team' | 'share'
+  targetId: string
+  role: GrantRole
+  name: string
+  invitedBy: string
+  expiresAt: string | null
+}
+
+export interface AcceptedInvite {
+  kind: 'team' | 'share'
+  workspaceId: string
+  shareId?: string
+  rootPageId?: string
+}
 type BackendFileResource = {
   id: string
   title: string
@@ -624,10 +699,10 @@ export const backendService = {
     })
     return { ...saved, storageSourceId: page.storageSourceId }
   },
-  async deletePages(profile: BackendProfile, workspaceId: string, pageIds: string[]) {
+  async deletePages(profile: BackendProfile, workspaceId: string, pageIds: string[], expectations?: Record<string, string>) {
     await request<null>(profile, `/api/v1/workspaces/${workspaceId}/pages`, {
       method: 'POST',
-      body: JSON.stringify({ pageIds }),
+      body: JSON.stringify({ pageIds, expectations }),
     })
   },
   async listPageRevisions(profile: BackendProfile, workspaceId: string, pageId: string) {
@@ -728,6 +803,87 @@ export const backendService = {
   async listProviderPageAssets(profile: BackendProfile, providerId: string, pageId: string) {
     const result = await request<{ assets: string[] }>(profile, `/api/v1/providers/${providerId}/pages/${pageId}/assets`)
     return result.assets ?? []
+  },
+  async listShares(profile: BackendProfile) {
+    return request<ShareSummary[]>(profile, '/api/v1/shares', { cache: 'no-store' })
+  },
+  async sharePage(profile: BackendProfile, workspaceId: string, pageId: string) {
+    return request<ShareDetail>(profile, '/api/v1/shares', { method: 'POST', body: JSON.stringify({ workspaceId, pageId }) })
+  },
+  async getShare(profile: BackendProfile, shareId: string) {
+    return request<ShareDetail>(profile, `/api/v1/shares/${shareId}`, { cache: 'no-store' })
+  },
+  async deleteShare(profile: BackendProfile, shareId: string) {
+    await request<null>(profile, `/api/v1/shares/${shareId}`, { method: 'DELETE' })
+  },
+  async setShareMemberRole(profile: BackendProfile, shareId: string, accountId: string, role: GrantRole) {
+    return request<ShareDetail>(profile, `/api/v1/shares/${shareId}/members/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: JSON.stringify({ role }) })
+  },
+  async removeShareMember(profile: BackendProfile, shareId: string, accountId: string) {
+    await request<null>(profile, `/api/v1/shares/${shareId}/members/${encodeURIComponent(accountId)}`, { method: 'DELETE' })
+  },
+  async updateShareLink(profile: BackendProfile, shareId: string, change: ShareLinkChange) {
+    return request<ShareDetail>(profile, `/api/v1/shares/${shareId}/link`, { method: 'PATCH', body: JSON.stringify(change) })
+  },
+  async listShareInvites(profile: BackendProfile, shareId: string) {
+    return request<InviteRecord[]>(profile, `/api/v1/shares/${shareId}/invites`, { cache: 'no-store' })
+  },
+  async createShareInvite(profile: BackendProfile, shareId: string, input: InviteInput) {
+    return request<{ invite: InviteRecord; token?: string }>(profile, `/api/v1/shares/${shareId}/invites`, { method: 'POST', body: JSON.stringify(input) })
+  },
+  async createTeam(profile: BackendProfile, name: string) {
+    return request<BackendWorkspace>(profile, '/api/v1/teams', { method: 'POST', body: JSON.stringify({ name }) })
+  },
+  async renameTeam(profile: BackendProfile, workspaceId: string, name: string) {
+    return request<BackendWorkspace>(profile, `/api/v1/workspaces/${workspaceId}`, { method: 'PATCH', body: JSON.stringify({ name }) })
+  },
+  async deleteTeam(profile: BackendProfile, workspaceId: string, confirmName: string) {
+    await request<null>(profile, `/api/v1/workspaces/${workspaceId}`, { method: 'DELETE', body: JSON.stringify({ confirmName }) })
+  },
+  async listTeamMembers(profile: BackendProfile, workspaceId: string) {
+    return request<CollabMember[]>(profile, `/api/v1/teams/${workspaceId}/members`, { cache: 'no-store' })
+  },
+  async setTeamMemberRole(profile: BackendProfile, workspaceId: string, accountId: string, role: GrantRole) {
+    return request<CollabMember[]>(profile, `/api/v1/teams/${workspaceId}/members/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: JSON.stringify({ role }) })
+  },
+  async removeTeamMember(profile: BackendProfile, workspaceId: string, accountId: string) {
+    await request<null>(profile, `/api/v1/teams/${workspaceId}/members/${encodeURIComponent(accountId)}`, { method: 'DELETE' })
+  },
+  async transferTeam(profile: BackendProfile, workspaceId: string, accountId: string) {
+    return request<CollabMember[]>(profile, `/api/v1/teams/${workspaceId}/transfer`, { method: 'POST', body: JSON.stringify({ accountId }) })
+  },
+  async listTeamInvites(profile: BackendProfile, workspaceId: string) {
+    return request<InviteRecord[]>(profile, `/api/v1/teams/${workspaceId}/invites`, { cache: 'no-store' })
+  },
+  async createTeamInvite(profile: BackendProfile, workspaceId: string, input: InviteInput) {
+    return request<{ invite: InviteRecord; token?: string }>(profile, `/api/v1/teams/${workspaceId}/invites`, { method: 'POST', body: JSON.stringify(input) })
+  },
+  async revokeInvite(profile: BackendProfile, inviteId: string) {
+    return request<{ id: string }>(profile, `/api/v1/invites/${inviteId}`, { method: 'DELETE' })
+  },
+  async listReceivedInvites(profile: BackendProfile) {
+    return request<ReceivedInvite[]>(profile, '/api/v1/invites', { cache: 'no-store' })
+  },
+  async acceptInvite(profile: BackendProfile, inviteId: string) {
+    return request<AcceptedInvite>(profile, `/api/v1/invites/${inviteId}/accept`, { method: 'POST' })
+  },
+  async declineInvite(profile: BackendProfile, inviteId: string) {
+    return request<{ id: string }>(profile, `/api/v1/invites/${inviteId}/decline`, { method: 'POST' })
+  },
+  async previewInviteLink(profile: BackendProfile, token: string) {
+    return request<ReceivedInvite>(profile, `/api/v1/invite-links/${encodeURIComponent(token)}`, { cache: 'no-store' })
+  },
+  async acceptInviteLink(profile: BackendProfile, token: string) {
+    return request<AcceptedInvite>(profile, `/api/v1/invite-links/${encodeURIComponent(token)}/accept`, { method: 'POST' })
+  },
+  async acquirePageLease(profile: BackendProfile, workspaceId: string, pageId: string) {
+    return request<{ userId: string; until: number }>(profile, `/api/v1/workspaces/${workspaceId}/pages/${pageId}/lease`, { method: 'POST' })
+  },
+  async readPageLease(profile: BackendProfile, workspaceId: string, pageId: string) {
+    return request<{ lease: { userId: string; until: number } | null }>(profile, `/api/v1/workspaces/${workspaceId}/pages/${pageId}/lease`, { cache: 'no-store' })
+  },
+  async releasePageLease(profile: BackendProfile, workspaceId: string, pageId: string) {
+    await request<null>(profile, `/api/v1/workspaces/${workspaceId}/pages/${pageId}/lease`, { method: 'DELETE' })
   },
   async loadAllPages(profile: BackendProfile, sourceIdFor: (workspaceId: string) => string) {
     if (!profile.accessToken) return [] as Page[]

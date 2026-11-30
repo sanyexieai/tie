@@ -42,7 +42,7 @@ beforeEach(() => {
     throw new Error(`unexpected command: ${command}`)
   })
   vi.spyOn(workspaceService, 'loadLocal').mockResolvedValue(snapshot())
-  vi.spyOn(workspaceService, 'loadPreferences').mockReturnValue({ favoritePageIds: ['first'], recentPageIds: ['second'], collapsedPageIds: ['first'], spellcheckEnabled: true, sourceMode: false, skillsSectionCollapsed: true, storageSourceOrder: ['local:a'] })
+  vi.spyOn(workspaceService, 'loadPreferences').mockReturnValue({ favoritePageIds: ['first'], recentPageIds: ['second'], collapsedPageIds: ['first'], spellcheckEnabled: true, sourceMode: false, skillsSectionCollapsed: true, viewsSectionCollapsed: false, storageSourceOrder: ['local:a'] })
   vi.spyOn(workspaceService, 'savePreferences').mockImplementation(() => {})
   vi.spyOn(workspaceService, 'flushSyncQueue').mockResolvedValue([])
 })

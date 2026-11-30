@@ -56,7 +56,7 @@ import {
   sourceById,
 } from '@/services/link-runtime'
 
-const props = defineProps<{ modelValue: string; pages: Page[]; sources: StorageSource[]; pageId: string; spellcheck: boolean; createLinkedPage?: (title: string) => Promise<Page>; expandToChild?: (title: string) => Promise<Page>; enablePheromone?: boolean; enableBlockSource?: boolean; liveMarkdown?: boolean; backgroundStarted?: boolean; privateDocument?: boolean; protectedPageActions?: boolean }>()
+const props = defineProps<{ modelValue: string; pages: Page[]; sources: StorageSource[]; pageId: string; spellcheck: boolean; createLinkedPage?: (title: string) => Promise<Page>; expandToChild?: (title: string) => Promise<Page>; enablePheromone?: boolean; enableBlockSource?: boolean; liveMarkdown?: boolean; backgroundStarted?: boolean; privateDocument?: boolean; protectedPageActions?: boolean; readonly?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [markdown: string]; navigate: [pageId: string]; 'create-child': []; 'source-dirty': [dirty: boolean] }>()
 const lowlight = createLowlight(common)
 const assetRefreshers = new Map<HTMLImageElement, () => void>()
@@ -1171,6 +1171,7 @@ let syncingExternalValue = false
 const editor = useEditor({
   content: props.modelValue,
   contentType: 'markdown',
+  editable: !props.readonly,
   extensions: [
     StarterKit.configure({
       codeBlock: false,
@@ -1676,6 +1677,7 @@ watch(() => props.pages.map((page) => `${page.id}:${page.parentId ?? ''}:${page.
   scheduleDecorateFileLinks()
 })
 watch(() => props.spellcheck, (enabled) => editor.value?.view.dom.setAttribute('spellcheck', String(enabled)))
+watch(() => props.readonly, (readonly) => editor.value?.setEditable(!readonly))
 watch(() => props.pageId, () => scheduleDecorateFileLinks())
 watch(() => props.backgroundStarted, (ready) => { if (ready) scheduleDecorateFileLinks() })
 watch(() => pheromoneRevision(props.pageId, props.pages.find((page) => page.id === props.pageId)?.storageSourceId ?? ''), () => {

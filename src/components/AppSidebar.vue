@@ -1,24 +1,226 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageTreeItem from '@/components/PageTreeItem.vue'
 import AppIcon from '@/components/AppIcon.vue'
+import { renamedView, withAnchor, withScope, withoutAnchor, type ViewDefinition } from '@/services/views'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { supportsAgentSkills } from '@/services/platform'
 import { useBackendStore } from '@/stores/backend'
+import { backendService, type ReceivedInvite } from '@/services/backend'
+import { parseInviteToken, roleLabel } from '@/services/collab'
+import ShareDialog from '@/components/ShareDialog.vue'
+import TeamDialog from '@/components/TeamDialog.vue'
 
 const store = useWorkspaceStore()
 const backend = useBackendStore()
 const sidebarRoot = ref<HTMLElement | null>(null)
 const topLevelDragOver = ref(false)
 const deleteError = ref('')
-const emit = defineEmits<{ close: []; 'open-storage-settings': [] }>()
+const emit = defineEmits<{ close: []; 'open-storage-settings': []; 'connect-backend': [] }>()
+const sharePageId = ref<string | null>(null)
+const invites = ref<ReceivedInvite[]>([])
+const teamDialogId = ref<string | null>(null)
+const collabError = ref('')
+const teams = computed(() => backend.workspaces.filter((item) => item.kind === 'team'))
 const sourcesById = computed(() => Object.fromEntries(store.allSources.map((source) => [source.id, source])))
 const temporaryWorkspaces = computed(() => store.allSources.filter((source) => source.temporary).map((source) => ({
   source,
   nodes: store.tree.filter((node) => node.storageSourceId === source.id),
 })))
-const permanentTree = computed(() => store.tree.filter((node) => !sourcesById.value[node.storageSourceId]?.temporary))
-const activePageCount = computed(() => store.pages.filter((page) => !page.deletedAt).length)
+const permanentTree = computed(() => store.tree.filter((node) => !sourcesById.value[node.storageSourceId]?.temporary && !store.isCollabSourceId(node.storageSourceId)))
+const activePageCount = computed(() => store.activeView
+  ? store.viewMembers.filter((member) => !store.isCollabSourceId(store.pages.find((page) => page.id === member.id)?.storageSourceId)).length
+  : store.pages.filter((page) => !page.deletedAt && !store.isCollabSourceId(page.storageSourceId)).length)
+const sharedTree = computed(() => store.tree.filter((node) => store.isSharedSourceId(node.storageSourceId)))
+const sharedOwners = computed(() => Object.fromEntries(store.sharedSources.map((source) => [source.id, source.name.replace(/ 的分享$/, '')])))
+const collapsedTeams = ref<string[]>([])
+type SidebarSection = 'pages' | 'teams' | 'shared'
+const SECTION_STORAGE_KEY = 'tie.sidebar.collapsedSections'
+function readCollapsedSections(): SidebarSection[] {
+  try {
+    const value = JSON.parse(localStorage.getItem(SECTION_STORAGE_KEY) ?? '[]')
+    return Array.isArray(value) ? value.filter((item): item is SidebarSection => ['pages', 'teams', 'shared'].includes(item)) : []
+  } catch { return [] }
+}
+const collapsedSections = ref<SidebarSection[]>(readCollapsedSections())
+function sectionCollapsed(section: SidebarSection) {
+  return collapsedSections.value.includes(section)
+}
+function toggleSection(section: SidebarSection) {
+  collapsedSections.value = sectionCollapsed(section)
+    ? collapsedSections.value.filter((item) => item !== section)
+    : [...collapsedSections.value, section]
+  try { localStorage.setItem(SECTION_STORAGE_KEY, JSON.stringify(collapsedSections.value)) } catch { return }
+}
+const teamTrees = computed(() => teams.value.map((team) => {
+  const sourceId = `backend:${team.id}`
+  return {
+    team,
+    sourceId,
+    nodes: store.tree.filter((node) => node.storageSourceId === sourceId),
+    count: store.pages.filter((page) => !page.deletedAt && page.storageSourceId === sourceId).length,
+    editable: store.canEditSource(sourceId),
+  }
+}))
+function toggleTeam(sourceId: string) {
+  collapsedTeams.value = collapsedTeams.value.includes(sourceId)
+    ? collapsedTeams.value.filter((id) => id !== sourceId)
+    : [...collapsedTeams.value, sourceId]
+}
+async function createTeamTopLevel(sourceId: string) {
+  deleteError.value = ''
+  try { await store.createPage(null, sourceId) }
+  catch (error) { deleteError.value = error instanceof Error ? error.message : '新建团队页面失败' }
+}
+async function copyTo(pageId: string, targetSourceId: string | null) {
+  deleteError.value = ''
+  try { await store.copyPageTree(pageId, targetSourceId) }
+  catch (error) { deleteError.value = error instanceof Error ? error.message : '复制页面失败' }
+}
+const vFocus = { mounted: (el: HTMLElement) => el.focus() }
+const collabForm = ref<'team' | 'join' | null>(null)
+const collabFormText = ref('')
+const collabFormBusy = ref(false)
+function openCollabForm(kind: 'team' | 'join') {
+  if (!backend.connected) {
+    emit('connect-backend')
+    return
+  }
+  collabError.value = ''
+  collabFormText.value = ''
+  collabForm.value = collabForm.value === kind ? null : kind
+}
+async function submitCollabForm() {
+  const text = collabFormText.value.trim()
+  if (!text || collabFormBusy.value) return
+  collabError.value = ''
+  if (collabForm.value === 'join') {
+    const token = parseInviteToken(text)
+    if (!token) {
+      collabError.value = '没有识别出邀请链接或邀请码'
+      return
+    }
+    collabForm.value = null
+    window.location.hash = `#/invite/${token}`
+    return
+  }
+  collabFormBusy.value = true
+  try {
+    const team = await backendService.createTeam(backend.profile, text)
+    collabForm.value = null
+    await backend.refreshWorkspaces().catch(() => undefined)
+    await store.refreshTeamPages()
+    teamDialogId.value = team.id
+  } catch (error) {
+    collabError.value = error instanceof Error ? error.message : '创建团队失败'
+  } finally {
+    collabFormBusy.value = false
+  }
+}
+async function answerInvite(invite: ReceivedInvite, accept: boolean) {
+  collabError.value = ''
+  try {
+    if (!accept) {
+      await backendService.declineInvite(backend.profile, invite.id)
+      invites.value = invites.value.filter((item) => item.id !== invite.id)
+      return
+    }
+    const result = await backendService.acceptInvite(backend.profile, invite.id)
+    invites.value = invites.value.filter((item) => item.id !== invite.id)
+    await backend.refreshWorkspaces().catch(() => undefined)
+    await store.refreshTeamPages()
+    if (result.kind === 'share' && result.rootPageId) await store.openSharedPage(result.workspaceId, result.rootPageId)
+    else {
+      const first = store.tree.find((node) => node.storageSourceId === `backend:${result.workspaceId}`)
+      if (first) store.openPage(first.id)
+    }
+  } catch (error) {
+    collabError.value = error instanceof Error ? error.message : '处理邀请失败'
+  }
+}
+const menuViewId = ref<string | null>(null)
+const menuStyle = ref<Record<string, string>>({})
+const menuButton = ref<HTMLElement | null>(null)
+const menuView = computed(() => store.views.find((view) => view.id === menuViewId.value) ?? null)
+const multipleViewSources = computed(() => new Set(store.views.map((view) => view.sourceId).filter(Boolean)).size > 1)
+const menuAnchorCandidates = computed(() => {
+  const anchors = new Set(menuView.value?.anchors ?? [])
+  return store.pages.filter((page) => !page.deletedAt && !anchors.has(page.id)).sort((a, b) => a.title.localeCompare(b.title, 'zh-CN') || a.id.localeCompare(b.id))
+})
+function viewSourceName(view: { sourceId?: string }) {
+  if (!multipleViewSources.value || !view.sourceId) return ''
+  return store.allSources.find((source) => source.id === view.sourceId)?.name ?? ''
+}
+function pageTitle(id: string) {
+  return store.pages.find((page) => page.id === id)?.title || '已删除的页面'
+}
+function positionViewMenu() {
+  const button = menuButton.value
+  if (!button) return
+  const rect = button.getBoundingClientRect()
+  const menuWidth = 196
+  const pad = 8
+  const left = Math.min(Math.max(pad, rect.right - menuWidth), window.innerWidth - menuWidth - pad)
+  const spaceBelow = window.innerHeight - rect.bottom - pad
+  const preferUp = spaceBelow < 240 && rect.top > spaceBelow
+  menuStyle.value = preferUp
+    ? { left: `${left}px`, bottom: `${window.innerHeight - rect.top + 4}px`, top: 'auto', maxHeight: `${Math.max(160, rect.top - pad * 2)}px` }
+    : { left: `${left}px`, top: `${rect.bottom + 4}px`, bottom: 'auto', maxHeight: `${Math.max(160, spaceBelow)}px` }
+}
+function openViewMenu(viewId: string, event: MouseEvent) {
+  const button = event.currentTarget
+  if (!(button instanceof HTMLElement)) return
+  if (menuViewId.value === viewId) {
+    menuViewId.value = null
+    return
+  }
+  menuButton.value = button
+  menuViewId.value = viewId
+  void nextTick(() => positionViewMenu())
+}
+function closeViewMenu() { menuViewId.value = null }
+function toggleViewsSection() {
+  if (!store.viewsSectionCollapsed) closeViewMenu()
+  store.toggleViewsSectionCollapsed()
+}
+function onViewMenuOutside(event: MouseEvent) {
+  const target = event.target
+  if (!menuViewId.value || !(target instanceof Node)) return
+  if (menuButton.value?.contains(target) || document.querySelector('.view-action-menu')?.contains(target)) return
+  closeViewMenu()
+}
+async function applyMenuView(next: ViewDefinition) {
+  await store.saveViewChanges(next)
+}
+async function renameMenuView() {
+  const view = menuView.value
+  if (!view) return
+  closeViewMenu()
+  const title = window.prompt('视图名称', view.title)
+  if (title === null || title.trim() === view.title) return
+  try { await store.saveViewChanges(renamedView(view, title)) }
+  catch (error) { window.alert(error instanceof Error ? error.message : '更新视图失败') }
+}
+async function deleteMenuView() {
+  const view = menuView.value
+  if (!view) return
+  closeViewMenu()
+  await store.deleteViewById(view.id)
+}
+onMounted(() => {
+  document.addEventListener('click', onViewMenuOutside)
+  window.addEventListener('resize', positionViewMenu)
+  window.addEventListener('scroll', positionViewMenu, true)
+  window.addEventListener('focus', onWindowFocus)
+  void loadCollaboration()
+})
+watch(() => backend.connected, () => { void loadCollaboration() })
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', onWindowFocus)
+  document.removeEventListener('click', onViewMenuOutside)
+  window.removeEventListener('resize', positionViewMenu)
+  window.removeEventListener('scroll', positionViewMenu, true)
+})
 const trashCount = computed(() => store.trashedPages.length)
 const defaultSourceName = computed(() => store.allSources.find((source) => source.id === store.defaultStorageSourceId)?.name ?? '未设置')
 const connectionLabel = computed(() => backend.connected ? '本地 + 服务器' : '本地')
@@ -69,6 +271,15 @@ watch(() => store.backgroundStarted, (ready) => {
 }, { immediate: true })
 
 async function createTopLevel() { await store.createPage(null) }
+async function loadCollaboration() {
+  if (!backend.connected) {
+    invites.value = []
+    return
+  }
+  invites.value = await backendService.listReceivedInvites(backend.profile).catch(() => invites.value)
+  if (store.initialized) void store.refreshTeamPages().catch(() => undefined)
+}
+function onWindowFocus() { void loadCollaboration() }
 async function reloadPages() {
   if (store.reloading) return
   await store.syncRemoteSources()
@@ -131,8 +342,56 @@ async function renameWorkspace() {
       <button type="button" class="ghost" @click="store.dismissTrashNotice()">×</button>
     </p>
     <div class="sidebar-section-title">
-      <span>我的页面</span>
-      <small class="sidebar-page-count">{{ activePageCount }} 页</small>
+      <button
+        type="button"
+        class="skills-section-toggle"
+        :aria-expanded="!store.viewsSectionCollapsed"
+        :title="store.viewsSectionCollapsed ? '展开我的视图' : '收起我的视图'"
+        @click="toggleViewsSection"
+      >
+        <span class="skills-section-chevron" aria-hidden="true">{{ store.viewsSectionCollapsed ? '▸' : '▾' }}</span>
+        <span>我的视图</span>
+        <small class="sidebar-page-count">{{ store.views.length }} 个</small>
+      </button>
+    </div>
+    <div v-show="!store.viewsSectionCollapsed" class="view-list" role="list" aria-label="我的视图">
+      <button v-if="store.views.length" type="button" class="view-row" :class="{ selected: !store.activeViewId }" @click="store.setActiveView(null)">
+        <span>全部页面</span>
+      </button>
+      <div v-for="view in store.views" :key="view.id" class="view-row" :class="{ selected: view.id === store.activeViewId, open: menuViewId === view.id }" role="listitem">
+        <button type="button" :title="viewSourceName(view) || view.title" @click="store.setActiveView(view.id)">
+          <strong>{{ view.title }}</strong>
+          <small v-if="viewSourceName(view)">{{ viewSourceName(view) }}</small>
+        </button>
+        <button type="button" class="view-more" aria-label="调整视图" aria-haspopup="menu" :aria-expanded="menuViewId === view.id" @click.stop="openViewMenu(view.id, $event)">⋯</button>
+      </div>
+      <p v-if="!store.views.length" class="view-empty">在页面菜单里选择「聚焦为视图」</p>
+    </div>
+    <Teleport to="body">
+      <div v-if="menuView" class="tree-action-menu tree-action-menu-portal view-action-menu" role="menu" :style="menuStyle" @click.stop>
+        <button type="button" @click="renameMenuView">✎ 重命名</button>
+        <button type="button" :class="{ active: menuView.includeSubtree }" @click="applyMenuView(withScope(menuView, { includeSubtree: !menuView.includeSubtree }))">包含子页面</button>
+        <button v-for="depth in [0, 1, 2, 3, 4]" :key="depth" type="button" :class="{ active: menuView.linkDepth === depth }" @click="applyMenuView(withScope(menuView, { linkDepth: depth }))">{{ depth ? `出链 ${depth} 层` : '不出链' }}</button>
+        <div class="tree-bind-menu">
+          <p class="tree-bind-empty">锚点</p>
+          <button v-for="id in menuView.anchors" :key="id" type="button" class="bound" :disabled="menuView.anchors.length === 1" @click="applyMenuView(withoutAnchor(menuView, id))">{{ pageTitle(id) }}<small>{{ menuView.anchors.length > 1 ? '移除' : '保留' }}</small></button>
+          <button v-for="page in menuAnchorCandidates" :key="page.id" type="button" @click="applyMenuView(withAnchor(menuView, page.id))">+ {{ page.title || '无标题' }}</button>
+        </div>
+        <button type="button" class="danger" @click="deleteMenuView">× 删除视图</button>
+      </div>
+    </Teleport>
+    <div class="sidebar-section-title">
+      <button
+        type="button"
+        class="skills-section-toggle"
+        :aria-expanded="!sectionCollapsed('pages')"
+        :title="sectionCollapsed('pages') ? '展开我的页面' : '收起我的页面'"
+        @click="toggleSection('pages')"
+      >
+        <span class="skills-section-chevron" aria-hidden="true">{{ sectionCollapsed('pages') ? '▸' : '▾' }}</span>
+        <span>我的页面</span>
+        <small class="sidebar-page-count">{{ activePageCount }} 页</small>
+      </button>
       <div class="sidebar-section-actions">
         <button
           type="button"
@@ -155,7 +414,7 @@ async function renameWorkspace() {
         @drop.prevent="dropAtTopLevel"
       >拖到这里设为顶层页面</div>
       <PageTreeItem
-        v-for="node in permanentTree"
+        v-for="node in sectionCollapsed('pages') ? [] : permanentTree"
         :key="node.id"
         :node="node"
         :active-page-id="store.activePageId"
@@ -167,7 +426,114 @@ async function renameWorkspace() {
         @remove="remove"
         @move="move"
         @reorder="reorder"
+        @share="sharePageId = $event"
+        @copy="copyTo"
       />
+      <div v-if="backend.connected" class="sidebar-section-title">
+        <button
+          type="button"
+          class="skills-section-toggle"
+          :aria-expanded="!sectionCollapsed('teams')"
+          :title="sectionCollapsed('teams') ? '展开团队' : '收起团队'"
+          @click="toggleSection('teams')"
+        >
+          <span class="skills-section-chevron" aria-hidden="true">{{ sectionCollapsed('teams') ? '▸' : '▾' }}</span>
+          <span>团队</span>
+          <small class="sidebar-page-count">{{ teamTrees.length }} 个</small>
+        </button>
+        <div class="sidebar-section-actions">
+          <button type="button" title="用邀请链接或邀请码加入" aria-label="用邀请加入" :aria-expanded="collabForm === 'join'" @click="openCollabForm('join')">⤓</button>
+          <button type="button" title="新建团队" aria-label="新建团队" :aria-expanded="collabForm === 'team'" @click="openCollabForm('team')">+</button>
+        </div>
+      </div>
+      <form v-if="collabForm" class="collab-form" @submit.prevent="submitCollabForm">
+        <input
+          v-model="collabFormText"
+          v-focus
+          :placeholder="collabForm === 'team' ? '新团队的名称' : '粘贴邀请链接、邀请码或分享码'"
+          :aria-label="collabForm === 'team' ? '新团队的名称' : '邀请链接或邀请码'"
+          :maxlength="collabForm === 'team' ? 80 : 300"
+          @keydown.esc="collabForm = null"
+        />
+        <button type="submit" :disabled="!collabFormText.trim() || collabFormBusy">{{ collabForm === 'team' ? '创建' : '加入' }}</button>
+        <button type="button" @click="collabForm = null">取消</button>
+      </form>
+      <p v-if="collabError" class="backend-error" role="alert">{{ collabError }}</p>
+      <div v-if="invites.length" class="invite-inbox" role="list" aria-label="收到的邀请">
+        <div v-for="invite in invites" :key="invite.id" class="invite-item" role="listitem">
+          <p><strong>{{ invite.invitedBy }}</strong> 邀请你{{ invite.kind === 'team' ? '加入团队' : '协作页面' }}「{{ invite.name }}」<small>{{ roleLabel(invite.role) }}</small></p>
+          <div>
+            <button type="button" @click="answerInvite(invite, false)">拒绝</button>
+            <button type="button" class="invite-accept" @click="answerInvite(invite, true)">接受</button>
+          </div>
+        </div>
+      </div>
+      <p v-if="backend.connected && !teamTrees.length && !sectionCollapsed('teams')" class="view-empty">点「+」新建团队，或用邀请加入别人的团队</p>
+      <section v-for="item in sectionCollapsed('teams') ? [] : teamTrees" :key="item.sourceId" class="team-tree" :data-team-source-id="item.sourceId">
+        <div class="sidebar-section-title team-tree-head">
+          <button
+            type="button"
+            class="team-tree-toggle"
+            :aria-expanded="!collapsedTeams.includes(item.sourceId)"
+            :title="`${item.team.name}（${roleLabel(item.team.role)}）`"
+            @click="toggleTeam(item.sourceId)"
+          >{{ collapsedTeams.includes(item.sourceId) ? '▸' : '▾' }} {{ item.team.name }}</button>
+          <small class="sidebar-page-count">{{ item.editable ? '' : `${roleLabel(item.team.role)} · ` }}{{ item.count }} 页</small>
+          <div class="sidebar-section-actions">
+            <button type="button" :title="`${item.team.name} 的成员与设置`" :aria-label="`${item.team.name} 的成员与设置`" @click="teamDialogId = item.team.id">⋯</button>
+            <button v-if="item.editable" type="button" :title="`在 ${item.team.name} 新建页面`" :aria-label="`在 ${item.team.name} 新建页面`" @click="createTeamTopLevel(item.sourceId)">+</button>
+          </div>
+        </div>
+        <template v-if="!collapsedTeams.includes(item.sourceId)">
+          <PageTreeItem
+            v-for="node in item.nodes"
+            :key="node.id"
+            :node="node"
+            :active-page-id="store.activePageId"
+            :sources-by-id="sourcesById"
+            @select="store.openPage($event)"
+            @create="createChild"
+            @duplicate="duplicate"
+            @rename="rename"
+            @remove="remove"
+            @move="move"
+            @reorder="reorder"
+            @copy="copyTo"
+          />
+          <p v-if="!item.nodes.length" class="view-empty">还没有页面</p>
+        </template>
+      </section>
+      <section v-if="sharedTree.length" class="shared-tree" aria-label="与我共享">
+        <div class="sidebar-section-title">
+          <button
+            type="button"
+            class="skills-section-toggle"
+            :aria-expanded="!sectionCollapsed('shared')"
+            :title="sectionCollapsed('shared') ? '展开与我共享' : '收起与我共享'"
+            @click="toggleSection('shared')"
+          >
+            <span class="skills-section-chevron" aria-hidden="true">{{ sectionCollapsed('shared') ? '▸' : '▾' }}</span>
+            <span>与我共享</span>
+            <small class="sidebar-page-count">{{ sharedTree.length }} 个</small>
+          </button>
+        </div>
+        <PageTreeItem
+          v-for="node in sectionCollapsed('shared') ? [] : sharedTree"
+          :key="node.id"
+          :node="node"
+          :active-page-id="store.activePageId"
+          :sources-by-id="sourcesById"
+          :subtitle="sharedOwners[node.storageSourceId]"
+          @select="store.openPage($event)"
+          @create="createChild"
+          @duplicate="duplicate"
+          @rename="rename"
+          @remove="remove"
+          @move="move"
+          @reorder="reorder"
+          @copy="copyTo"
+        />
+      </section>
       <section v-for="{ source, nodes } in temporaryWorkspaces" :key="source.id" :data-temporary-source-id="source.id">
         <div class="sidebar-section-title">
           <span :title="source.path">{{ source.name }}</span>
@@ -188,7 +554,8 @@ async function renameWorkspace() {
         />
       </section>
     </div>
-
+    <ShareDialog v-if="sharePageId" :page-id="sharePageId" @close="sharePageId = null" @connect="emit('connect-backend')" />
+    <TeamDialog v-if="teamDialogId" :workspace-id="teamDialogId" @close="teamDialogId = null" />
 
     <div v-if="supportsAgentSkills" class="sidebar-section-title skills-section-title">
       <button
@@ -237,3 +604,41 @@ async function renameWorkspace() {
     </button>
   </aside>
 </template>
+
+<style scoped>
+.sidebar-section-title.team-tree-head { margin-top: 0; padding-top: 2px; padding-left: 14px; }
+.team-tree-head .sidebar-page-count { flex: none; white-space: nowrap; }
+.collab-form { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin: 2px 8px 6px 14px; }
+.collab-form input { flex: 1 1 100%; min-width: 0; padding: 3px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-main); color: var(--text); font: inherit; font-size: 12px; }
+.collab-form button { flex: none; padding: 2px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-muted); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+.collab-form button:disabled { opacity: .5; cursor: default; }
+.sidebar-section-title.team-tree-head { position: relative; }
+.team-tree-head .sidebar-section-actions { position: absolute; top: 50%; right: 0; visibility: hidden; transform: translateY(-50%); }
+.team-tree-head:hover .sidebar-section-actions, .team-tree-head:focus-within .sidebar-section-actions { visibility: visible; }
+.team-tree-head:hover .sidebar-page-count, .team-tree-head:focus-within .sidebar-page-count { visibility: hidden; }
+.invite-inbox { display: grid; gap: 6px; margin: 4px 10px 8px; }
+.invite-item { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elevated); font-size: 12px; }
+.invite-item p { margin: 0 0 6px; line-height: 1.5; color: var(--text-secondary); }
+.invite-item small { margin-left: 4px; color: var(--text-tertiary); }
+.invite-item div { display: flex; justify-content: flex-end; gap: 6px; }
+.invite-item button { border: 1px solid var(--border-strong); border-radius: 6px; padding: 2px 10px; background: var(--bg-muted); color: var(--text); font: inherit; cursor: pointer; }
+.invite-item .invite-accept { background: var(--accent-soft); }
+.team-tree-toggle { flex: 0 1 auto; min-width: 0; overflow: hidden; border: 0; padding: 0; color: var(--text-primary); background: transparent; font: inherit; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.view-list { flex: 0 1 auto; max-height: 168px; margin: 0 6px; overflow: auto; overscroll-behavior: contain; }
+.view-row { display: flex; align-items: center; width: 100%; border: 0; border-radius: 6px; padding: 0; color: var(--text-secondary); background: transparent; text-align: left; }
+button.view-row { padding: 6px 8px; font-size: 12px; }
+button.view-row span { display: block; overflow: hidden; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
+.view-row > button:first-child { flex: 1; min-width: 0; border: 0; border-radius: 6px; padding: 6px 8px; color: inherit; background: transparent; text-align: left; font-size: 12px; }
+.view-row > button:first-child strong,
+.view-row > button:first-child span { display: block; overflow: hidden; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
+.view-row small { display: block; overflow: hidden; color: var(--text-faint); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.view-row:hover { background: var(--bg-hover); }
+.view-row.selected { color: var(--text); background: var(--bg-selected); }
+.view-more { flex: none; width: 22px; height: 22px; margin-right: 4px; border: 0; border-radius: 4px; padding: 0; color: var(--text-subtle); background: transparent; opacity: 0; }
+.view-row:hover .view-more,
+.view-row.selected .view-more,
+.view-row.open .view-more,
+.view-row:focus-within .view-more { opacity: 1; }
+.view-more:hover { color: var(--text); background: var(--bg-hover); }
+.view-empty { margin: 0; padding: 6px 8px 8px; color: var(--text-faint); font-size: 11px; line-height: 1.45; }
+</style>

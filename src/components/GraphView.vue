@@ -109,6 +109,7 @@ function buildGraph() {
   const includeTags = showTags.value || Boolean(activeTag)
   const pages = store.pages.filter((page) => (
     !page.deletedAt
+    && store.pageInActiveView(page.id)
     && (!sourceFilter.value || pageBoundToSource(page, sourceFilter.value))
     && (!activeTag || page.tags.includes(activeTag))
     && (!query || `${page.title} ${page.tags.join(' ')}`.toLocaleLowerCase().includes(query))

@@ -10,10 +10,20 @@ const selectedIndex = ref(0)
 const query = computed(() => store.commandQuery.trim().toLocaleLowerCase())
 const pageHits = computed(() => query.value
   ? store.searchPagesByTitle(store.commandQuery, 8)
-  : store.pages.filter((page) => !page.deletedAt).slice(0, 8).map((page) => ({ page, titleHighlights: [] as [number, number][] })))
+  : store.pages.filter((page) => !page.deletedAt && store.pageInActiveView(page.id)).slice(0, 8).map((page) => ({ page, titleHighlights: [] as [number, number][] })))
 const pages = computed(() => pageHits.value.map((hit) => hit.page))
 function emitWorkspaceCommand(name: string) { window.dispatchEvent(new Event(name)) }
+const viewActions = computed(() => {
+  const items: { id: string, label: string, hint: string, run: () => void, requiresPage?: boolean, requiresDesktop?: boolean }[] = []
+  if (store.activeViewId) items.push({ id: 'view-all', label: '显示全部页面', hint: '退出当前视图', run: () => { store.setActiveView(null) } })
+  for (const view of store.views) {
+    if (view.id === store.activeViewId) continue
+    items.push({ id: `view-${view.id}`, label: `切换到视图「${view.title}」`, hint: '只看这个视图里的页面', run: () => { store.setActiveView(view.id) } })
+  }
+  return items.filter((item) => query.value && `${item.label} ${item.hint}`.toLocaleLowerCase().includes(query.value))
+})
 const actions = computed(() => [
+  ...viewActions.value,
   { id: 'new', label: '新建页面', hint: '在当前工作区创建顶层页面', run: async () => { await store.createPage(null) } },
   { id: 'open-files', label: '从文件打开', hint: '打开本地 Markdown；必要时自动创建工作区', requiresDesktop: true, run: async () => { await store.openFromFiles() } },
   { id: 'new-child', label: '新建子页面', hint: '在当前页面下创建子页面', requiresPage: true, run: async () => { if (store.activePage) await store.createChildPage(store.activePage.id) } },

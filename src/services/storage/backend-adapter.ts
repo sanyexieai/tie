@@ -65,7 +65,8 @@ export const backendStorageAdapter: StorageAdapter = {
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
     const pageIds = pages.map((page) => page.id)
     try {
-      await backendService.deletePages(profile, parseBackendWorkspaceId(sourceId), pageIds)
+      const expectations = Object.fromEntries(pages.map((page) => [page.id, page.updatedAt]))
+      await backendService.deletePages(profile, parseBackendWorkspaceId(sourceId), pageIds, expectations)
       pageIds.forEach((pageId) => syncQueue.removeForPage(pageId))
     } catch (error) {
       if (isRetryableStorageError(error, 'backend')) {

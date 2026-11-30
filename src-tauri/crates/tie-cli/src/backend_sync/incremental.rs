@@ -298,7 +298,7 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
                 let response = client.post(format!("{}/api/v1/workspaces/{}/pages", target.url.trim_end_matches('/'), target.workspace_id))
                     .bearer_auth(token).header("x-tie-replication", "1")
                     .header("x-tie-origin", tie_local::changes::origin_header(&tie_local::changes::current_origin())?)
-                    .json(&json!({ "pageIds": [id] })).send().map_err(|error| error.to_string())?;
+                    .json(&json!({ "pageIds": [id], "expectations": { id: &remote.updated_at } })).send().map_err(|error| error.to_string())?;
                 if !response.status().is_success() { return Err(format!("永久删除尚未同步：{}", response.status())); }
                 cursor.remove(id); pushed += 1;
             } else {

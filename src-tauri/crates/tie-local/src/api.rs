@@ -306,7 +306,22 @@ impl LocalWorkspace {
         exclude: &[String],
         password: Option<&str>,
     ) -> Result<Vec<SearchHit>, String> {
-        crate::search::search(self, &crate::search::Request { query, tag, limit, include_deleted, root, exclude, password })
+        self.search_scoped_filtered(query, tag, limit, include_deleted, root, exclude, password, None)
+    }
+
+    /// `only` further restricts matches to those page ids. `None` does not add a restriction.
+    pub fn search_scoped_filtered(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        limit: usize,
+        include_deleted: bool,
+        root: Option<&str>,
+        exclude: &[String],
+        password: Option<&str>,
+        only: Option<&HashSet<String>>,
+    ) -> Result<Vec<SearchHit>, String> {
+        crate::search::search(self, &crate::search::Request { query, tag, limit, include_deleted, root, exclude, password, only })
     }
 
     pub(crate) fn resolve_scope_page<'a, T: ScopeNode>(pages: &'a [T], key: &str) -> Result<&'a T, String> {
@@ -378,19 +393,28 @@ impl LocalWorkspace {
                 children: node.children.into_iter().map(plain).collect(),
             }
         }
-        Ok(self.tree_nodes(root_id, None)?.into_iter().map(plain).collect())
+        Ok(self.tree_nodes(root_id, None, None)?.into_iter().map(plain).collect())
     }
 
     /// Return the requested number of hierarchy levels; returned roots count as level one.
     pub fn tree_outline(&self, root: Option<&str>, depth: usize) -> Result<Vec<TreeOutlineNode>, String> {
-        self.tree_nodes(root, Some(depth.clamp(1, 8)))
+        self.tree_nodes(root, Some(depth.clamp(1, 8)), None)
     }
 
-    fn tree_nodes(&self, root: Option<&str>, depth: Option<usize>) -> Result<Vec<TreeOutlineNode>, String> {
+    /// Same as `tree_outline`, keeping only pages in `only`. Parents outside the set are skipped,
+    /// so included pages hang from the nearest included ancestor.
+    pub fn tree_outline_in(&self, root: Option<&str>, depth: usize, only: &HashSet<String>) -> Result<Vec<TreeOutlineNode>, String> {
+        self.tree_nodes(root, Some(depth.clamp(1, 8)), Some(only))
+    }
+
+    fn tree_nodes(&self, root: Option<&str>, depth: Option<usize>, only: Option<&HashSet<String>>) -> Result<Vec<TreeOutlineNode>, String> {
         let mut pages = self.load_all(false)?;
         pages.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.title.cmp(&b.title)).then_with(|| a.id.cmp(&b.id)));
         let mut known = HashSet::new();
         pages.retain(|page| known.insert(page.id.clone()));
+        if let Some(only) = only {
+            pages.retain(|page| only.contains(&page.id));
+        }
         let by_id: HashMap<&str, usize> = pages.iter().enumerate().map(|(index, page)| (page.id.as_str(), index)).collect();
         let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut roots = Vec::new();

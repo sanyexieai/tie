@@ -8,7 +8,7 @@ mod mcp_http;
 mod sync;
 
 use tie_local::{
-    pack_tiez, unpack_tiez, ExportOptions, ImportStrategy, LocalWorkspace, WritePageInput,
+    pack_tiez, unpack_tiez, ExportOptions, ImportStrategy, LocalWorkspace, ViewDefinition, WritePageInput,
     DEFAULT_EXPORT_DEPTH,
 };
 
@@ -31,6 +31,34 @@ struct Cli {
 enum FormatCmd {
     /// Parse every pages/*.md and report errors
     Check,
+}
+
+#[derive(Subcommand, Debug)]
+enum ViewCmd {
+    /// List saved views
+    List,
+    /// Resolve one view to its pages and why each is included
+    Show { id: String },
+    /// Delete a view. Pages stay where they are
+    Delete { id: String },
+    /// Create or replace a view. Pass every anchor, pin and exclude; omitted lists are cleared
+    Save {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        title: String,
+        #[arg(long = "anchor", required = true)]
+        anchors: Vec<String>,
+        #[arg(long = "pin")]
+        pins: Vec<String>,
+        #[arg(long = "exclude")]
+        excludes: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        link_depth: usize,
+        /// Do not include descendants of the anchors
+        #[arg(long)]
+        no_subtree: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -188,6 +216,11 @@ enum Commands {
     Format {
         #[command(subcommand)]
         action: FormatCmd,
+    },
+    /// Focused page sets. A view does not move pages
+    View {
+        #[command(subcommand)]
+        action: ViewCmd,
     },
     /// Local full-text search index (device cache, never synced)
     SearchIndex {
@@ -422,6 +455,25 @@ fn run() -> Result<(), String> {
                     FilesCmd::OpenHint { file_id } => print_json(&ws.files().open_hint(&file_id)?),
                     FilesCmd::Ingest { path, mode, title } => {
                         print_json(&ws.files().ingest(&mode, &path, title.as_deref())?)
+                    }
+                },
+                Commands::View { action } => match action {
+                    ViewCmd::List => print_json(&ws.list_views()?),
+                    ViewCmd::Show { id } => print_json(&ws.resolve_view(&id)?),
+                    ViewCmd::Delete { id } => {
+                        ws.delete_view(&id)?;
+                        print_json(&serde_json::json!({ "deleted": id }))
+                    }
+                    ViewCmd::Save { id, title, anchors, pins, excludes, link_depth, no_subtree } => {
+                        print_json(&ws.save_view(ViewDefinition {
+                            id: id.unwrap_or_default(),
+                            title,
+                            anchors,
+                            include_subtree: !no_subtree,
+                            link_depth,
+                            pins,
+                            excludes,
+                        })?)
                     }
                 },
                 Commands::SearchIndex { action } => match action {

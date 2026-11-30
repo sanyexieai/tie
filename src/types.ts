@@ -78,4 +78,8 @@ export interface WorkspacePreferences {
   liveMarkdownEnabled?: boolean
   storageSourceOrder: string[]
   skillsSectionCollapsed: boolean
+  /** 侧栏「我的视图」是否收起 */
+  viewsSectionCollapsed?: boolean
+  /** 本机正在看的视图。空表示整个工作区 */
+  activeViewId?: string | null
 }

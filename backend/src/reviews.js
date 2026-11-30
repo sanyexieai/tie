@@ -133,7 +133,7 @@ function contentLimit(value, plainLimit) {
   return isEncryptedMarkdown(value) ? Buffer.byteLength(value) <= MAX_ENCRYPTED_REVIEW_BYTES : value.length <= plainLimit
 }
 
-export function addPageSignal(workspaceId, pageId, input, origin) {
+export function addPageSignal(workspaceId, pageId, input, origin, options = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid('信息素内容无效')
   const page = getWorkspacePage(workspaceId, pageId)
   if (!['support', 'objection', 'correction'].includes(input.opinionKind)) throw invalid('信息素类型无效')
@@ -141,7 +141,7 @@ export function addPageSignal(workspaceId, pageId, input, origin) {
   if (input.quote != null && (typeof input.quote !== 'string' || !contentLimit(input.quote, 20000))) throw invalid('引用内容无效')
   if (input.baseUpdatedAt != null && (typeof input.baseUpdatedAt !== 'string' || input.baseUpdatedAt.length > 100)) throw invalid('引用版本无效')
   if (input.actor != null && (typeof input.actor !== 'string' || input.actor.length > 240 || /[\r\n\0]/.test(input.actor))) throw invalid('意见来源无效')
-  if (input.actor?.trim()) origin = { ...origin, actor: input.actor.trim() }
+  if (!options.stampActor && input.actor?.trim()) origin = { ...origin, actor: input.actor.trim() }
   const current = readReviews(workspaceId, pageId)
   if (input.replyTo && !current.entries.some((item) => item.id === input.replyTo && item.kind === 'opinion')) throw invalid('回复的信息素不存在')
   const id = input.id || `op_${crypto.randomUUID().replaceAll('-', '')}`

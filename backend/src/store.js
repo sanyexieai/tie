@@ -65,4 +65,10 @@ export const store = {
   saveMcpTokens(tokens) { writeJson('mcp-tokens.json', tokens) },
   loadSessions() { return readJson('sessions.json', []) },
   saveSessions(sessions) { writeJson('sessions.json', sessions) },
+  loadShares() { return readJson('shares.json', []) },
+  saveShares(shares) { writeJson('shares.json', shares) },
+  loadLeases() { return readJson('leases.json', {}) },
+  saveLeases(leases) { writeJson('leases.json', leases) },
+  loadInvites() { return readJson('invites.json', []) },
+  saveInvites(invites) { writeJson('invites.json', invites) },
 }

@@ -15,6 +15,7 @@ const props = defineProps<{
   depth?: number
   touchReorder?: boolean
   compact?: boolean
+  subtitle?: string
 }>()
 const emit = defineEmits<{
   select: [id: string]
@@ -24,6 +25,8 @@ const emit = defineEmits<{
   remove: [id: string]
   move: [pageId: string, parentId: string]
   reorder: [pageId: string, targetId: string, position: 'before' | 'after']
+  share: [id: string]
+  copy: [pageId: string, targetSourceId: string | null]
 }>()
 const store = useWorkspaceStore()
 const backend = useBackendStore()
@@ -34,6 +37,14 @@ const expanded = computed(() => !store.collapsedPageIds.includes(props.node.id))
 const hasChildren = computed(() => props.node.children.length > 0)
 const livePage = computed(() => store.pages.find((page) => page.id === props.node.id) ?? props.node)
 const temporary = computed(() => Boolean(props.sourcesById[livePage.value.storageSourceId]?.temporary))
+const inTeam = computed(() => store.isTeamSourceId(livePage.value.storageSourceId))
+const inShared = computed(() => store.isSharedSourceId(livePage.value.storageSourceId))
+const inCollab = computed(() => inTeam.value || inShared.value)
+const sharedRoot = computed(() => store.isSharedRoot(livePage.value.id))
+const editable = computed(() => store.canEditPage(livePage.value.id))
+const copyTargets = computed(() => inCollab.value || temporary.value
+  ? []
+  : store.teamSources.filter((source) => store.canEditSource(source.id)))
 const boundSourceIds = computed(() => {
   const known = new Set(store.allSources.map((source) => source.id))
   return pageSourceIds(livePage.value).filter((id) => known.has(id))
@@ -399,6 +410,7 @@ onBeforeUnmount(() => {
         </button>
         <span class="page-glyph" :title="isEncryptedMarkdown(node.markdown) ? '加密 Markdown' : undefined">{{ isEncryptedMarkdown(node.markdown) ? '🔒' : DEFAULT_PAGE_ICON }}</span>
         <span class="tree-title">{{ node.title || '无标题' }}</span>
+        <small v-if="subtitle" class="tree-subtitle" :title="`${subtitle} 分享给你`">{{ subtitle }}</small>
         <span
           v-if="backendSync"
           class="page-sync-state"
@@ -420,11 +432,18 @@ onBeforeUnmount(() => {
               :style="menuStyle"
               @click.stop
             >
-              <button v-if="!temporary" type="button" title="新建子页面" @click="actionsOpen = false; emit('create', node.id)">+ 新建子页面</button>
-              <button type="button" title="重命名页面" @click="actionsOpen = false; emit('rename', node.id)">✎ 重命名</button>
-              <button v-if="!temporary" type="button" title="复制页面" @click="actionsOpen = false; emit('duplicate', node.id)">⧉ 复制页面</button>
-              <button v-if="!temporary" type="button" role="menuitem" @click="convertPageProtection">{{ isEncryptedMarkdown(livePage.markdown) ? '转为普通页面' : '转为加密页面' }}</button>
-              <button type="button" class="danger" :title="temporary ? '关闭工作区' : '删除页面'" @click="actionsOpen = false; emit('remove', node.id)">× {{ temporary ? '关闭工作区' : '删除页面' }}</button>
+              <button v-if="!temporary && editable" type="button" title="新建子页面" @click="actionsOpen = false; emit('create', node.id)">+ 新建子页面</button>
+              <button v-if="editable" type="button" title="重命名页面" @click="actionsOpen = false; emit('rename', node.id)">✎ 重命名</button>
+              <button v-if="!temporary && editable && !sharedRoot" type="button" title="复制页面" @click="actionsOpen = false; emit('duplicate', node.id)">⧉ 复制页面</button>
+              <button type="button" title="用这一页做锚点，带上子树和一层出链" @click="actionsOpen = false; store.createViewFromPage(node.id)">聚焦为视图</button>
+              <button v-for="target in copyTargets" :key="target.id" type="button" title="连同子页面复制一份到团队库，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, target.id)">⇢ 复制到团队「{{ target.name }}」</button>
+              <button v-if="inCollab" type="button" title="连同子页面复制一份到我的页面，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, null)">⇠ 复制到我的页面</button>
+              <button v-if="!temporary && !inCollab" type="button" title="邀请别人查看、评论或编辑这一页和它的子页面" @click="actionsOpen = false; emit('share', node.id)">分享页面</button>
+              <button v-if="store.activeView && !store.activeView.anchors.includes(node.id)" type="button" title="带上子页面，并按当前视图的出链层数展开" @click="actionsOpen = false; store.addViewAnchor(node.id)">设为锚点</button>
+              <button v-if="store.activeView && store.activeView.anchors.includes(node.id) && store.activeView.anchors.length > 1" type="button" title="不再作为锚点；至少保留一个" @click="actionsOpen = false; store.removeViewAnchor(node.id)">取消锚点</button>
+              <button v-if="store.activeView" type="button" :title="store.pageInActiveView(node.id) ? '从当前视图移出这一页；锚点和子树会连同后代一起排除' : '只固定这一页，不带子页面和链接'" @click="actionsOpen = false; store.toggleViewMembership(node.id)">{{ store.pageInActiveView(node.id) ? '移出当前视图' : '收入当前视图' }}</button>
+              <button v-if="!temporary && !inShared && (!inTeam || store.teamRole(livePage.storageSourceId) === 'owner')" type="button" role="menuitem" @click="convertPageProtection">{{ isEncryptedMarkdown(livePage.markdown) ? '转为普通页面' : '转为加密页面' }}</button>
+              <button v-if="editable && !sharedRoot" type="button" class="danger" :title="temporary ? '关闭工作区' : '删除页面'" @click="actionsOpen = false; emit('remove', node.id)">× {{ temporary ? '关闭工作区' : '删除页面' }}</button>
             </div>
           </Teleport>
         </span>
@@ -447,6 +466,8 @@ onBeforeUnmount(() => {
         @remove="emit('remove', $event)"
         @move="(pageId, parentId) => emit('move', pageId, parentId)"
         @reorder="(pageId, targetId, position) => emit('reorder', pageId, targetId, position)"
+        @share="emit('share', $event)"
+        @copy="(pageId, targetSourceId) => emit('copy', pageId, targetSourceId)"
       />
     </div>
   </div>
@@ -454,4 +475,5 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .tree-actions.compact-actions { display: flex; align-items: center; margin-right: 8px; }
+.tree-subtitle { flex: none; max-width: 5em; overflow: hidden; color: var(--text-tertiary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 </style>

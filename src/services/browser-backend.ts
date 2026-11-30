@@ -35,10 +35,11 @@ export function clearTemporaryBrowserPages() {
   }
 }
 
-export function pickAccountWorkspace<T extends { id: string; name: string; default?: boolean }>(workspaces: T[]) {
-  return workspaces.find((item) => item.default)
-    ?? workspaces.find((item) => item.name === '我的工作区')
-    ?? workspaces[0]
+export function pickAccountWorkspace<T extends { id: string; name: string; default?: boolean; kind?: string }>(workspaces: T[]) {
+  const personal = workspaces.filter((item) => item.kind !== 'team')
+  return personal.find((item) => item.default)
+    ?? personal.find((item) => item.name === '我的工作区')
+    ?? personal[0]
     ?? null
 }
 

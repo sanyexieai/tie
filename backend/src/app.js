@@ -8,7 +8,7 @@ import path from 'node:path'
 import { store } from './store.js'
 import { watchWorkspace } from './live.js'
 import * as workspaceStorage from './workspace-storage.js'
-import { ensureWorkspaceSolution } from './workspace-pages.js'
+import { ensureWorkspaceSolution, getWorkspacePage } from './workspace-pages.js'
 import { addPageSignal, readReviews, resolvePageSignal, saveMergedReviews } from './reviews.js'
 import { requestChangeOrigin } from './change-origin.js'
 import {
@@ -32,6 +32,20 @@ import { assertResourceId } from './resource-id.js'
 import { mountVault } from './vault-routes.js'
 import { readPageProtection, replacePageProtection } from './page-protection.js'
 import { workspaceAssetVersions, workspaceSyncManifest } from './sync-manifest.js'
+import { allows, memberRole, presentWorkspace, workspaceKind } from './access.js'
+import {
+  SHARE_ROLES, addShareMember, assertSharedDelete, assertSharedWrite, deleteShare, deleteWorkspaceShares, getShare,
+  hasSharesIn, listSharesFor, removeShareMember, setShareMemberRole, shareByLinkToken, shareDetail, shareForPage, shareRoleForChain,
+  sharedPagesFor, updateShareLink,
+} from './shares.js'
+import {
+  acquireLease, addMember, assertCanGrant, assertTeamDelete, assertTeamWrite, createTeam, readLease, releaseLease,
+  removeMember, setMemberRole, teamMembers, transferOwnership,
+} from './team.js'
+import {
+  consumeInvite, createInvite, declineInvite, emailInviteFor, emailInvitesFor, findInvite, inviteByToken,
+  listTargetInvites, revokeInvite, revokeTargetInvites,
+} from './invites.js'
 
 export function createApp(options = {}) {
   const jwtSecret = resolveJwtSecret(options)
@@ -90,12 +104,27 @@ function adminOnly(req, res, next) {
   next()
 }
 
-function findWorkspace(workspaceId, userId) {
-  return store.loadWorkspaces().find((item) => item.id === workspaceId && item.ownerId === userId)
+function findWorkspace(workspaceId, userId, minRole = 'owner') {
+  const workspace = store.loadWorkspaces().find((item) => item.id === workspaceId)
+  if (!workspace || !allows(memberRole(workspace, userId), minRole)) return null
+  return workspace
+}
+
+function findPageWorkspace(req, minRole, pageId = req.params.pageId) {
+  const workspace = store.loadWorkspaces().find((item) => item.id === req.params.workspaceId)
+  if (!workspace) return null
+  const member = memberRole(workspace, req.user.sub)
+  if (member) return allows(member, minRole) ? workspace : null
+  if (workspaceKind(workspace) === 'team') return null
+  return allows(shareRoleForChain(workspace.id, pageId, req.user.sub), minRole) ? workspace : null
+}
+
+function sharedAccess(workspace, userId) {
+  return workspaceKind(workspace) !== 'team' && !memberRole(workspace, userId)
 }
 
 function writeWorkspace(ownerId, name, extra = {}) {
-  const workspace = { id: newId('ws'), name, ownerId, createdAt: nowIso(), ...extra }
+  const workspace = { id: newId('ws'), name, ownerId, createdAt: nowIso(), kind: 'personal', ...extra }
   const workspaces = store.loadWorkspaces()
   workspaces.push(workspace)
   store.saveWorkspaces(workspaces)
@@ -249,8 +278,8 @@ app.delete('/api/v1/me/mcp-tokens/:tokenId', auth, (req, res) => {
 
 app.get('/api/v1/workspaces', auth, (req, res) => {
   ensureDefaultWorkspace(req.user.sub)
-  const workspaces = store.loadWorkspaces().filter((item) => item.ownerId === req.user.sub)
-  res.json(workspaces)
+  const workspaces = store.loadWorkspaces().filter((item) => memberRole(item, req.user.sub))
+  res.json(workspaces.map((item) => presentWorkspace(item, req.user.sub)))
 })
 
 app.post('/api/v1/workspaces', auth, (req, res) => {
@@ -260,25 +289,31 @@ app.post('/api/v1/workspaces', auth, (req, res) => {
 })
 
 app.patch('/api/v1/workspaces/:workspaceId', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'admin')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   if (req.body.name !== undefined) {
     const name = String(req.body.name ?? '').trim()
     if (!name) return res.status(400).json({ message: '工作区名称不能为空' })
+    if ([...name].length > 80) return res.status(400).json({ message: '名称最多 80 个字符' })
     workspace.name = name
   }
   const workspaces = store.loadWorkspaces().map((item) => item.id === workspace.id ? workspace : item)
   store.saveWorkspaces(workspaces)
-  res.json(workspace)
+  res.json(presentWorkspace(workspace, req.user.sub))
 })
 
 app.delete('/api/v1/workspaces/:workspaceId', auth, (req, res) => {
   const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  if (workspaceKind(workspace) === 'team' && String(req.body?.confirmName ?? '') !== workspace.name) {
+    return res.status(400).json({ message: '请输入团队名称确认删除' })
+  }
   const dir = store.workspaceDir(workspace.id)
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
   store.saveWorkspaces(store.loadWorkspaces().filter((item) => item.id !== workspace.id))
   deleteMcpTokensForWorkspace(workspace.id)
+  revokeTargetInvites('team', workspace.id)
+  for (const shareId of deleteWorkspaceShares(workspace.id)) revokeTargetInvites('share', shareId)
   res.status(204).end()
 })
 
@@ -291,7 +326,7 @@ app.post('/api/v1/providers', auth, (_req, res) => {
 })
 
 app.get('/api/v1/workspaces/:workspaceId/sync/manifest', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   const revision = req.query.revision
   if (revision !== undefined && (typeof revision !== 'string' || revision.length > 256)) return res.status(400).json({ message: '同步版本无效' })
@@ -304,15 +339,17 @@ app.get('/api/v1/workspaces/:workspaceId/sync/manifest', auth, (req, res) => {
 })
 
 app.get('/api/v1/workspaces/:workspaceId/pages', auth, async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = store.loadWorkspaces().find((item) => item.id === req.params.workspaceId)
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
-    res.json(await workspaceStorage.listPages(workspace))
+    if (memberRole(workspace, req.user.sub)) return res.json(await workspaceStorage.listPages(workspace))
+    if (!sharedAccess(workspace, req.user.sub) || !hasSharesIn(workspace.id, req.user.sub)) return res.status(404).json({ message: '工作区不存在' })
+    res.json(sharedPagesFor(workspace.id, req.user.sub, await workspaceStorage.listPages(workspace)))
   } catch (error) { handleError(res, error) }
 })
 
 app.get('/api/v1/workspaces/:workspaceId/pages/:pageId', auth, async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     res.json(await workspaceStorage.getPage(workspace, req.params.pageId))
@@ -320,31 +357,55 @@ app.get('/api/v1/workspaces/:workspaceId/pages/:pageId', auth, async (req, res) 
 })
 
 app.put('/api/v1/workspaces/:workspaceId/pages/:pageId', auth, async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = store.loadWorkspaces().find((item) => item.id === req.params.workspaceId)
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  const role = memberRole(workspace, req.user.sub)
+  const shared = sharedAccess(workspace, req.user.sub)
+  if (role && !allows(role, 'editor')) return res.status(403).json({ message: '你的角色没有编辑权限' })
+  if (!role && !shared) return res.status(404).json({ message: '工作区不存在' })
   try {
     const expectedUpdatedAt = req.headers['if-unmodified-since']
+    let existing = null
+    try { existing = getWorkspacePage(workspace.id, req.params.pageId) } catch { existing = null }
+    if (shared) {
+      assertSharedWrite(workspace.id, req.user.sub, req.params.pageId, existing, req.body)
+      if (existing && !expectedUpdatedAt) return res.status(400).json({ message: '保存共享页面需要带上读到的版本' })
+    }
+    if (workspaceKind(workspace) === 'team') {
+      if (existing && !expectedUpdatedAt) return res.status(400).json({ message: '保存团队库页面需要带上读到的版本' })
+      assertTeamWrite(workspace, req.params.pageId, req.user.sub, role)
+    }
+    const context = changeContext(req)
+    if (workspaceKind(workspace) === 'team' || shared) context.origin.actor = req.account.name
     const saved = await workspaceStorage.savePage(
       workspace,
       { ...req.body, id: req.params.pageId },
       expectedUpdatedAt,
-      changeContext(req),
+      context,
     )
     res.json(saved)
   } catch (error) { handleError(res, error) }
 })
 
 app.post('/api/v1/workspaces/:workspaceId/pages', auth, async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = store.loadWorkspaces().find((item) => item.id === req.params.workspaceId)
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  const role = memberRole(workspace, req.user.sub)
+  const shared = sharedAccess(workspace, req.user.sub)
+  if (role && !allows(role, 'editor')) return res.status(403).json({ message: '你的角色没有编辑权限' })
+  if (!role && !shared) return res.status(404).json({ message: '工作区不存在' })
   try {
-    await workspaceStorage.removePages(workspace, req.body.pageIds ?? [], changeContext(req))
+    if (shared) assertSharedDelete(workspace.id, req.user.sub, req.body.pageIds ?? [])
+    assertTeamDelete(workspace, req.body.pageIds ?? [], req.body.expectations)
+    const context = changeContext(req)
+    if (workspaceKind(workspace) === 'team' || shared) context.origin.actor = req.account.name
+    await workspaceStorage.removePages(workspace, req.body.pageIds ?? [], context)
     res.status(204).end()
   } catch (error) { handleError(res, error) }
 })
 
 app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/reviews', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     res.json(readReviews(workspace.id, req.params.pageId))
@@ -352,7 +413,7 @@ app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/reviews', auth, (req, res
 })
 
 app.put('/api/v1/workspaces/:workspaceId/pages/:pageId/reviews', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'editor')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     const incoming = Array.isArray(req.body?.entries) ? req.body.entries : []
@@ -361,21 +422,26 @@ app.put('/api/v1/workspaces/:workspaceId/pages/:pageId/reviews', auth, (req, res
 })
 
 app.post('/api/v1/workspaces/:workspaceId/pages/:pageId/signals', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'commenter')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
-  try { res.json(addPageSignal(workspace.id, req.params.pageId, req.body, changeContext(req).origin)) }
+  try {
+    const origin = changeContext(req).origin
+    const stamp = workspaceKind(workspace) === 'team' || sharedAccess(workspace, req.user.sub)
+    if (stamp) origin.actor = req.account.name
+    res.json(addPageSignal(workspace.id, req.params.pageId, req.body, origin, { stampActor: stamp }))
+  }
   catch (error) { handleError(res, error) }
 })
 
 app.post('/api/v1/workspaces/:workspaceId/pages/:pageId/signals/:signalId/resolve', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'commenter')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try { res.json(resolvePageSignal(workspace.id, req.params.pageId, req.params.signalId, req.body, changeContext(req).origin)) }
   catch (error) { handleError(res, error) }
 })
 
 app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/revisions', auth, async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     res.json(await workspaceStorage.listRevisions(workspace, req.params.pageId))
@@ -384,7 +450,7 @@ app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/revisions', auth, async (
 
 app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/protection', auth, async (req, res) => {
   res.set('Cache-Control', 'no-store')
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try { res.json(await readPageProtection(workspace, req.params.pageId)) }
   catch (error) { handleError(res, error) }
@@ -399,7 +465,7 @@ app.put('/api/v1/workspaces/:workspaceId/pages/:pageId/protection', auth, async 
 })
 
 app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/revisions/:revisionId', auth, async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     res.json(await workspaceStorage.readRevision(workspace, req.params.pageId, req.params.revisionId))
@@ -407,7 +473,7 @@ app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/revisions/:revisionId', a
 })
 
 app.put('/api/v1/workspaces/:workspaceId/pages/:pageId/assets/:assetName', auth, express.raw({ type: 'application/octet-stream', limit: '20mb' }), async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'editor')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     const data = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body ?? [])
@@ -417,7 +483,7 @@ app.put('/api/v1/workspaces/:workspaceId/pages/:pageId/assets/:assetName', auth,
 })
 
 app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/assets/:assetName', auth, async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     const data = await workspaceStorage.readAsset(workspace, req.params.pageId, req.params.assetName)
@@ -427,7 +493,7 @@ app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/assets/:assetName', auth,
 })
 
 app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/assets', auth, async (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findPageWorkspace(req, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     const assets = await workspaceStorage.listAssets(workspace, req.params.pageId)
@@ -436,13 +502,13 @@ app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/assets', auth, async (req
 })
 
 app.get('/api/v1/workspaces/:workspaceId/files', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   res.json({ files: listWorkspaceFiles(workspace.id) })
 })
 
 app.get('/api/v1/workspaces/:workspaceId/files/:fileId', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     res.json(getWorkspaceFile(workspace.id, req.params.fileId))
@@ -450,7 +516,7 @@ app.get('/api/v1/workspaces/:workspaceId/files/:fileId', auth, (req, res) => {
 })
 
 app.put('/api/v1/workspaces/:workspaceId/files/:fileId', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'editor')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     res.json(upsertWorkspaceFileMeta(workspace.id, { ...req.body, id: req.params.fileId }))
@@ -458,7 +524,7 @@ app.put('/api/v1/workspaces/:workspaceId/files/:fileId', auth, (req, res) => {
 })
 
 app.put('/api/v1/workspaces/:workspaceId/files/:fileId/blob/:blobName', auth, express.raw({ type: 'application/octet-stream', limit: '20mb' }), (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'editor')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     const data = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body ?? [])
@@ -468,7 +534,7 @@ app.put('/api/v1/workspaces/:workspaceId/files/:fileId/blob/:blobName', auth, ex
 })
 
 app.get('/api/v1/workspaces/:workspaceId/files/:fileId/blob', auth, (req, res) => {
-  const workspace = findWorkspace(req.params.workspaceId, req.user.sub)
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'reader')
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     const blob = readWorkspaceFileBlob(workspace.id, req.params.fileId)
@@ -476,6 +542,250 @@ app.get('/api/v1/workspaces/:workspaceId/files/:fileId/blob', auth, (req, res) =
     res.setHeader('content-disposition', `attachment; filename="${blob.name}"`)
     res.send(blob.data)
   } catch (error) { handleError(res, error) }
+})
+
+function findTeam(req, minRole = 'reader') {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, minRole)
+  return workspace && workspaceKind(workspace) === 'team' ? workspace : null
+}
+
+function ownedShare(req) {
+  const share = getShare(req.params.shareId)
+  if (share.ownerId !== req.user.sub) throw Object.assign(new Error('只有页面主人可以管理分享'), { status: 403 })
+  return share
+}
+
+function inviteInput(body, invitedBy) {
+  const type = body?.type === 'email' ? 'email' : 'link'
+  return {
+    role: String(body?.role ?? ''),
+    invitedBy,
+    email: type === 'email' ? String(body?.email ?? '') : null,
+    days: body?.days,
+    maxUses: body?.maxUses,
+  }
+}
+
+function inviteForRecipient(invite) {
+  const users = new Map(store.loadUsers().map((user) => [user.id, user]))
+  let name = ''
+  if (invite.kind === 'team') {
+    const workspace = store.loadWorkspaces().find((item) => item.id === invite.targetId && workspaceKind(item) === 'team')
+    if (!workspace) return null
+    name = workspace.name
+  } else {
+    try {
+      const share = getShare(invite.targetId)
+      name = getWorkspacePage(share.workspaceId, share.rootPageId).title || '无标题'
+    } catch { return null }
+  }
+  return { id: invite.id, kind: invite.kind, targetId: invite.targetId, role: invite.role, name,
+    invitedBy: users.get(invite.invitedBy)?.name || '未命名', expiresAt: invite.expiresAt }
+}
+
+function acceptInvite(invite, account) {
+  if (invite.kind === 'team') {
+    const workspace = store.loadWorkspaces().find((item) => item.id === invite.targetId && workspaceKind(item) === 'team')
+    if (!workspace) throw Object.assign(new Error('团队已删除'), { status: 410 })
+    if (addMember(workspace, account.id, invite.role)) consumeInvite(invite.id)
+    return { kind: 'team', workspaceId: workspace.id }
+  }
+  const share = getShare(invite.targetId)
+  if (share.ownerId === account.id) throw Object.assign(new Error('这是你自己的页面'), { status: 400 })
+  if (addShareMember(share.id, account.id, invite.role) && !invite.shareLink) consumeInvite(invite.id)
+  return { kind: 'share', shareId: share.id, workspaceId: share.workspaceId, rootPageId: share.rootPageId }
+}
+
+function inviteByLinkToken(token) {
+  const share = shareByLinkToken(token)
+  if (!share) return inviteByToken(token)
+  return { id: `link_${share.id}`, kind: 'share', targetId: share.id, role: share.link.role, invitedBy: share.ownerId, expiresAt: null, shareLink: true }
+}
+
+app.post('/api/v1/teams', auth, (req, res) => {
+  try { res.status(201).json(presentWorkspace(createTeam(req.user.sub, req.body), req.user.sub)) }
+  catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/teams/:workspaceId/members', auth, (req, res) => {
+  const workspace = findTeam(req)
+  if (!workspace) return res.status(404).json({ message: '团队不存在' })
+  try { res.json(teamMembers(workspace, req.user.sub)) }
+  catch (error) { handleError(res, error) }
+})
+
+app.patch('/api/v1/teams/:workspaceId/members/:accountId', auth, (req, res) => {
+  const workspace = findTeam(req, 'admin')
+  if (!workspace) return res.status(404).json({ message: '团队不存在' })
+  try {
+    setMemberRole(workspace, req.user.sub, req.params.accountId, String(req.body?.role ?? ''))
+    res.json(teamMembers(workspace, req.user.sub))
+  } catch (error) { handleError(res, error) }
+})
+
+app.delete('/api/v1/teams/:workspaceId/members/:accountId', auth, (req, res) => {
+  const workspace = findTeam(req)
+  if (!workspace) return res.status(404).json({ message: '团队不存在' })
+  try {
+    removeMember(workspace, req.user.sub, req.params.accountId)
+    res.status(204).end()
+  } catch (error) { handleError(res, error) }
+})
+
+app.post('/api/v1/teams/:workspaceId/transfer', auth, (req, res) => {
+  const workspace = findTeam(req)
+  if (!workspace) return res.status(404).json({ message: '团队不存在' })
+  try {
+    transferOwnership(workspace, req.user.sub, String(req.body?.accountId ?? ''))
+    res.json(teamMembers(workspace, req.user.sub))
+  } catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/teams/:workspaceId/invites', auth, (req, res) => {
+  const workspace = findTeam(req, 'admin')
+  if (!workspace) return res.status(404).json({ message: '团队不存在' })
+  res.json(listTargetInvites('team', workspace.id))
+})
+
+app.post('/api/v1/teams/:workspaceId/invites', auth, (req, res) => {
+  const workspace = findTeam(req, 'admin')
+  if (!workspace) return res.status(404).json({ message: '团队不存在' })
+  try {
+    const input = inviteInput(req.body, req.user.sub)
+    assertCanGrant(memberRole(workspace, req.user.sub), input.role)
+    res.status(201).json(createInvite({ ...input, kind: 'team', targetId: workspace.id }))
+  } catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/shares', auth, (req, res) => {
+  res.json(listSharesFor(req.user.sub))
+})
+
+app.post('/api/v1/shares', auth, (req, res) => {
+  try {
+    const workspace = findWorkspace(String(req.body?.workspaceId ?? ''), req.user.sub)
+    if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+    const pageId = String(req.body?.pageId ?? '')
+    assertResourceId(pageId)
+    res.status(201).json(shareDetail(shareForPage(req.user.sub, workspace, pageId), req.user.sub))
+  } catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/shares/:shareId', auth, (req, res) => {
+  try {
+    const share = getShare(req.params.shareId)
+    const detail = shareDetail(share, req.user.sub)
+    if (!detail.role) return res.status(404).json({ message: '分享不存在或已收回' })
+    res.json(detail)
+  } catch (error) { handleError(res, error) }
+})
+
+app.delete('/api/v1/shares/:shareId', auth, (req, res) => {
+  try {
+    deleteShare(ownedShare(req).id, req.user.sub)
+    revokeTargetInvites('share', req.params.shareId)
+    res.status(204).end()
+  } catch (error) { handleError(res, error) }
+})
+
+app.patch('/api/v1/shares/:shareId/members/:accountId', auth, (req, res) => {
+  try {
+    setShareMemberRole(req.params.shareId, req.user.sub, req.params.accountId, String(req.body?.role ?? ''))
+    res.json(shareDetail(getShare(req.params.shareId), req.user.sub))
+  } catch (error) { handleError(res, error) }
+})
+
+app.delete('/api/v1/shares/:shareId/members/:accountId', auth, (req, res) => {
+  try {
+    removeShareMember(req.params.shareId, req.user.sub, req.params.accountId)
+    res.status(204).end()
+  } catch (error) { handleError(res, error) }
+})
+
+app.patch('/api/v1/shares/:shareId/link', auth, (req, res) => {
+  try {
+    const body = req.body ?? {}
+    updateShareLink(ownedShare(req).id, req.user.sub, {
+      role: body.role === undefined ? undefined : String(body.role),
+      reset: body.reset === true,
+      enabled: body.enabled !== false,
+    })
+    res.json(shareDetail(getShare(req.params.shareId), req.user.sub))
+  } catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/shares/:shareId/invites', auth, (req, res) => {
+  try { res.json(listTargetInvites('share', ownedShare(req).id)) }
+  catch (error) { handleError(res, error) }
+})
+
+app.post('/api/v1/shares/:shareId/invites', auth, (req, res) => {
+  try {
+    const share = ownedShare(req)
+    const input = inviteInput(req.body, req.user.sub)
+    if (!SHARE_ROLES.includes(input.role)) return res.status(400).json({ message: '权限无效' })
+    res.status(201).json(createInvite({ ...input, kind: 'share', targetId: share.id }))
+  } catch (error) { handleError(res, error) }
+})
+
+app.delete('/api/v1/invites/:inviteId', auth, (req, res) => {
+  try {
+    const invite = findInvite(req.params.inviteId)
+    if (!invite) return res.status(404).json({ message: '邀请不存在' })
+    const allowed = invite.kind === 'team'
+      ? allows(memberRole(store.loadWorkspaces().find((item) => item.id === invite.targetId), req.user.sub), 'admin')
+      : (() => { try { return getShare(invite.targetId).ownerId === req.user.sub } catch { return false } })()
+    if (!allowed) return res.status(404).json({ message: '邀请不存在' })
+    res.json(revokeInvite(invite.id))
+  } catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/invites', auth, (req, res) => {
+  res.json(emailInvitesFor(req.account).map(inviteForRecipient).filter(Boolean))
+})
+
+app.post('/api/v1/invites/:inviteId/accept', auth, (req, res) => {
+  try { res.json(acceptInvite(emailInviteFor(req.account, req.params.inviteId), req.account)) }
+  catch (error) { handleError(res, error) }
+})
+
+app.post('/api/v1/invites/:inviteId/decline', auth, (req, res) => {
+  try { res.json(declineInvite(req.account, req.params.inviteId)) }
+  catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/invite-links/:token', auth, (req, res) => {
+  try {
+    const invite = inviteForRecipient(inviteByLinkToken(req.params.token))
+    if (!invite) return res.status(404).json({ message: '邀请链接无效或已过期' })
+    res.json(invite)
+  } catch (error) { handleError(res, error) }
+})
+
+app.post('/api/v1/invite-links/:token/accept', auth, (req, res) => {
+  try { res.json(acceptInvite(inviteByLinkToken(req.params.token), req.account)) }
+  catch (error) { handleError(res, error) }
+})
+
+app.post('/api/v1/workspaces/:workspaceId/pages/:pageId/lease', auth, (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'editor')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  try { res.json(acquireLease(workspace, req.params.pageId, req.user.sub)) }
+  catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/workspaces/:workspaceId/pages/:pageId/lease', auth, (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'reader')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  const lease = readLease(workspace.id, req.params.pageId)
+  res.json({ lease })
+})
+
+app.delete('/api/v1/workspaces/:workspaceId/pages/:pageId/lease', auth, (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'editor')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  try { res.json(releaseLease(workspace, req.params.pageId, req.user.sub, memberRole(workspace, req.user.sub) === 'owner')) }
+  catch (error) { handleError(res, error) }
 })
 
 app.post('/api/v1/ai/suggest-tags', auth, async (req, res) => {

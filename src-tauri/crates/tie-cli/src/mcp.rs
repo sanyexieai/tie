@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -101,7 +102,7 @@ impl McpRuntime {
                 } else {
                     "有服务器绑定时，内容请求优先使用 HTTP。HTTP 异常不会自动切换本地；调用 tie_connection 查看原因，并先向用户确认，获准后才能 confirm_local。无本地登录会话时请用户提供 MCP token。工具列表成功不代表 HTTP 已连通，请看 tie_doctor.transport。"
                 };
-                result["instructions"] = json!(format!("{connection_instructions} 检索知识先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
+                result["instructions"] = json!(format!("{connection_instructions} 检索知识时，用户在看某个项目或方案就先 tie_view_list，用 tie_tree 和 tie_search 的 view 只看该视图；没有合适视图时用 tie_view_save 按锚点页新建（默认含子树和 1 跳出链），确认后再保存。已有视图用同一个 id 再调用 tie_view_save，可以改名称、锚点或出链跳数；列表会整份替换。否则先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
             }
             return Some(response);
         }
@@ -422,14 +423,16 @@ fn tool_defs() -> Vec<Value> {
             "limit": { "type": "integer", "description": "返回条数，默认 20" },
             "tag": { "type": "string", "description": "按标签精确过滤" },
             "root": { "type": "string", "description": "分类节点 ID 或唯一标题，包含该节点及全部后代；省略时不限定" },
-            "exclude": { "type": "array", "items": { "type": "string" }, "description": "忽略这些节点及各自全部后代；优先使用节点 ID" }
+            "exclude": { "type": "array", "items": { "type": "string" }, "description": "忽略这些节点及各自全部后代；优先使用节点 ID" },
+            "view": { "type": "string", "description": "视图 id。只保留该视图的页面，再应用 root 和 exclude" }
         }))),
-        tool("tie_search", "先用 tie_tree 逐级选择知识分类，再按关键词或标签搜索。root 限定相关子树，exclude 忽略无关分支；结果带分类路径。加密页面默认仅搜索元数据；提供 password 时只在本次查询内尝试解锁相关正文，不保存密码或授权。", obj_props(json!({
+        tool("tie_search", "先用 tie_tree 逐级选择知识分类，再按关键词或标签搜索。做项目或看方案时传 view，只在该视图里搜。root 限定相关子树，exclude 忽略无关分支；结果带分类路径。加密页面默认仅搜索元数据；提供 password 时只在本次查询内尝试解锁相关正文，不保存密码或授权。", obj_props(json!({
             "query": { "type": "string", "description": "多个词需同时出现（没有结果时退为任一出现）；\"短语\" 要求原样连续出现；-词 排除；tag:名称 或 #名称 按标签过滤。中文任意两字以上子串都能命中" },
             "tag": { "type": "string" },
             "limit": { "type": "integer" },
             "root": { "type": "string", "description": "分类节点 ID 或唯一标题，包含该节点及全部后代；省略时搜索全库" },
-            "exclude": { "type": "array", "items": { "type": "string" }, "description": "排除节点及其全部后代；在评分及结果数量限制前裁剪" }
+            "exclude": { "type": "array", "items": { "type": "string" }, "description": "排除节点及其全部后代；在评分及结果数量限制前裁剪" },
+            "view": { "type": "string", "description": "视图 id。只在该视图的页面里搜索，再应用 root 和 exclude" }
         }))),
         tool("tie_get", "按页面 id 或精确标题读取全文；加密页面默认返回 locked: true 和密文，提供 password 后仅本次调用返回解密正文", obj_props(json!({
             "id_or_title": { "type": "string" }
@@ -508,10 +511,29 @@ fn tool_defs() -> Vec<Value> {
             "actor": { "type": "string", "description": "Agent 名。不要写「我」" },
             "encrypted": { "type": "boolean", "description": "新建加密页时设为 true；已有页面改变保护模式请使用 tie_page_protection" }
         }))),
-        tool("tie_tree", "按层浏览知识分类，不返回正文。先 depth=1 看顶层，再用 root 节点 ID、depth=2 逐级展开；childCount 与 childrenTruncated 表示是否还有未展开子节点。", obj_props(json!({
+        tool("tie_tree", "按层浏览知识分类，不返回正文。先 depth=1 看顶层，再用 root 节点 ID、depth=2 逐级展开；childCount 与 childrenTruncated 表示是否还有未展开子节点。传 view 时只浏览该视图里的页面。", obj_props(json!({
             "root": { "type": "string", "description": "分类节点 ID 或唯一标题；该节点计为第一层" },
-            "depth": { "type": "integer", "minimum": 1, "maximum": 8, "default": 2, "description": "返回层数，默认 2；1 只返回当前根级" }
+            "depth": { "type": "integer", "minimum": 1, "maximum": 8, "default": 2, "description": "返回层数，默认 2；1 只返回当前根级" },
+            "view": { "type": "string", "description": "视图 id。只返回这个视图里的页面，父页不在视图中时就挂到顶层" }
         }))),
+        tool("tie_view_list", "列出工作区里的视图。视图是一组相关页面的镜头，不移动页面。做项目或看方案时先找已有视图。", json!({ "type": "object", "properties": {} })),
+        tool("tie_view_resolve", "解析一个视图，返回纳入的页面以及原因：anchor 锚点、subtree 子树、link 出链、pin 固定收入。", json!({
+            "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } }
+        })),
+        tool("tie_view_save", "新建或替换视图。不改页面的父子关系。anchors 至少一页；默认包含锚点子树，并跟随出链 1 跳。pins 固定收入，excludes 去掉该页及其后代。传入的列表会整份替换旧值。", json!({
+            "type": "object", "required": ["title", "anchors"], "properties": {
+                "id": { "type": "string", "description": "已有视图 id；省略则新建" },
+                "title": { "type": "string" },
+                "anchors": { "type": "array", "items": { "type": "string" }, "description": "锚点页面 id" },
+                "includeSubtree": { "type": "boolean", "default": true },
+                "linkDepth": { "type": "integer", "minimum": 0, "maximum": 4, "default": 1 },
+                "pins": { "type": "array", "items": { "type": "string" } },
+                "excludes": { "type": "array", "items": { "type": "string" } }
+            }
+        })),
+        tool("tie_view_delete", "删除视图定义，不删除页面。", json!({
+            "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } }
+        })),
         tool("tie_export", "导出页面闭包到目录", obj_props(json!({
             "page": { "type": "string" },
             "depth": { "type": "integer" },
@@ -569,19 +591,20 @@ fn call_tool(ws: &LocalWorkspace, name: &str, args: &Value) -> Result<Value, Str
         "tie_list_recent" => {
             let limit = int_arg(args, "limit", 20);
             let (root, exclude) = search_scope_args(args)?;
-            let hits = ws.search_scoped_authorized("", str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?)?;
+            let only = view_ids(ws, args)?;
+            let hits = ws.search_scoped_filtered("", str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?, only.as_ref())?;
             Ok(json!(flatten_hits(hits)))
         }
         "tie_search" => {
             let query = str_arg(args, "query").unwrap_or("");
             let limit = int_arg(args, "limit", 12);
             let (root, exclude) = search_scope_args(args)?;
-            let hits =
-                ws.search_scoped_authorized(query, str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?)?;
+            let only = view_ids(ws, args)?;
+            let hits = ws.search_scoped_filtered(query, str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?, only.as_ref())?;
             Ok(json!({
                 "workspace": ws.root().display().to_string(),
                 "backend": "tie",
-                "scope": { "root": root, "exclude": exclude },
+                "scope": { "root": root, "exclude": exclude, "view": optional_string_arg(args, "view")? },
                 "results": flatten_hits(hits)
             }))
         }
@@ -678,7 +701,34 @@ fn call_tool(ws: &LocalWorkspace, name: &str, args: &Value) -> Result<Value, Str
                     .filter(|depth| (1..=8).contains(depth))
                     .ok_or("depth 必须是 1 到 8 的整数")? as usize,
             };
-            Ok(serde_json::to_value(ws.tree_outline(root, depth)?).map_err(|e| e.to_string())?)
+            let only = view_ids(ws, args)?;
+            let outline = match &only {
+                Some(ids) => ws.tree_outline_in(root, depth, ids)?,
+                None => ws.tree_outline(root, depth)?,
+            };
+            Ok(serde_json::to_value(outline).map_err(|e| e.to_string())?)
+        }
+        "tie_view_list" => Ok(serde_json::to_value(ws.list_views()?).map_err(|error| error.to_string())?),
+        "tie_view_resolve" => Ok(serde_json::to_value(ws.resolve_view(required_str(args, "id")?)?).map_err(|error| error.to_string())?),
+        "tie_view_delete" => {
+            let id = required_str(args, "id")?;
+            ws.delete_view(id)?;
+            Ok(json!({ "deleted": id }))
+        }
+        "tie_view_save" => {
+            let view = tie_local::ViewDefinition {
+                id: optional_string_arg(args, "id")?.unwrap_or("").to_owned(),
+                title: required_str(args, "title")?.to_owned(),
+                anchors: string_list(args, "anchors")?,
+                include_subtree: args.get("includeSubtree").and_then(Value::as_bool).unwrap_or(true),
+                link_depth: match args.get("linkDepth") {
+                    None | Some(Value::Null) => 1,
+                    Some(value) => value.as_u64().filter(|depth| *depth <= 4).ok_or("linkDepth 必须是 0 到 4 的整数")? as usize,
+                },
+                pins: string_list(args, "pins")?,
+                excludes: string_list(args, "excludes")?,
+            };
+            Ok(serde_json::to_value(ws.save_view(view)?).map_err(|error| error.to_string())?)
         }
         "tie_export" => {
             let page = required_str(args, "page")?;
@@ -863,6 +913,23 @@ fn optional_string_arg<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str
         Some(Value::String(_)) => Err(format!("{name} 不能为空字符串")),
         Some(_) => Err(format!("{name} 必须是字符串")),
     }
+}
+
+fn string_list(args: &Value, name: &str) -> Result<Vec<String>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(values)) => values.iter().map(|value| {
+            value.as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+                .ok_or_else(|| format!("{name} 的每一项必须是非空字符串"))
+        }).collect(),
+        Some(_) => Err(format!("{name} 必须是字符串数组")),
+    }
+}
+
+fn view_ids(ws: &LocalWorkspace, args: &Value) -> Result<Option<HashSet<String>>, String> {
+    let Some(id) = optional_string_arg(args, "view")? else { return Ok(None) };
+    let resolved = ws.resolve_view(id)?;
+    Ok(Some(resolved.members.into_iter().map(|member| member.id).collect()))
 }
 
 fn search_scope_args(args: &Value) -> Result<(Option<&str>, Vec<String>), String> {

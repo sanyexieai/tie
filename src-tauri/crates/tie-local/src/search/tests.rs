@@ -25,7 +25,7 @@ fn write(ws: &LocalWorkspace, title: &str, markdown: &str, tags: &[&str]) -> Str
 }
 
 fn request(query: &str) -> Request<'_> {
-    Request { query, tag: None, limit: 20, include_deleted: false, root: None, exclude: &[], password: None }
+    Request { query, tag: None, limit: 20, include_deleted: false, root: None, exclude: &[], password: None, only: None }
 }
 
 fn ids(hits: &[SearchHit]) -> Vec<String> {

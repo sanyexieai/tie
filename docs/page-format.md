@@ -15,6 +15,7 @@
     history/<page_id>/<revision_id>.md
     assets/<page_id>/<filename>
     files/                 # 登记文件元数据与 copy 副本
+    views/<id>.json        # 视图：相关页面的镜头，不移动页面
     search-index/          # 本机搜索索引（可随时删除，自动重建）
 ```
 
@@ -24,6 +25,7 @@
 - `.tie/history/`：写入更新前归档的旧版本（每页最多保留 80 个）。
 - `.tie/assets/`：页面图片等附件；正文用 `tie://asset/<page_id>/<filename>` 引用。
 - `.tie/files/`：外部文件/目录登记（`tie://file/…`）与 copy 导入副本（`tie://path/…`）。
+- `.tie/views/<id>.json`：命名视图。字段为 `anchors`（锚点页）、`includeSubtree`（默认 true）、`linkDepth`（出链跳数，默认 1，最大 4）、`pins`、`excludes`（该页及其后代）。用同一个 id 再次保存会整份替换这些字段。解析结果不写回页面树。随工作区目录、`tie pack` 和 Git 同步带走；后台的页面同步协议不包含这份文件。当前打开哪个视图只记在本机。
 - `.tie/search-index/`：CLI / MCP 搜索用的 tantivy 索引，是派生数据。不进 Git 同步、`tie pack` 和导出；删掉后下一次搜索会重建。见 [`search.md`](./search.md)。
 - **`.tiez`**：同一棵树的压缩携带形态（`tie pack` / `tie unpack`）；解压后与磁盘工作区 1:1。
 
@@ -184,6 +186,7 @@ tie --workspace "$OTHER_WORKSPACE" import ./pack --strategy skip
 | `delete` / `restore` / `purge` | 软删 / 恢复 / 彻底删除 |
 | `history` | 版本列表 / 读取 / 恢复 |
 | `files` | `.tie/files` 登记 |
+| `view list` / `show` / `save` / `delete` | 视图：聚焦相关页面，不移动页面 |
 | `search-index status` / `rebuild` | 搜索索引状态 / 重建 |
 | `export` / `import` | 页面闭包（子集分享，不是整树 pack） |
 | `format check` | 格式校验 |

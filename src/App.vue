@@ -24,6 +24,7 @@ import AppUpdateDialog from '@/components/AppUpdateDialog.vue'
 import PheromoneLinks from '@/components/PheromoneLinks.vue'
 import AppIcon from '@/components/AppIcon.vue'
 import WebReadView from '@/components/WebReadView.vue'
+import InviteDialog from '@/components/InviteDialog.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useBackendStore } from '@/stores/backend'
 import { startAutoSync } from '@/services/auto-sync'
@@ -57,12 +58,21 @@ const browserTempOffer = ref(false)
 const storageSettingsOpen = ref(false)
 const updateDialogOpen = ref(false)
 const webReadMode = ref(false)
+const inviteToken = ref<string | null>(null)
 const sidebarWidth = ref(SIDEBAR_DEFAULT)
 const contextWidth = ref(CONTEXT_DEFAULT)
 const resizingPanel = ref<'sidebar' | 'context' | null>(null)
 
 function syncWebReadMode() {
-  webReadMode.value = /#\/read\//.test(window.location.hash) || new URLSearchParams(window.location.search).has('read')
+  const hash = window.location.hash || ''
+  const invite = hash.match(/^#\/invite\/([A-Za-z0-9_-]+)/)
+  inviteToken.value = invite ? invite[1] : null
+  webReadMode.value = /#\/read\//.test(hash) || new URLSearchParams(window.location.search).has('read')
+}
+
+function closeInvite() {
+  inviteToken.value = null
+  if (window.location.hash.startsWith('#/invite/')) history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
 }
 let mobileLayoutQuery: MediaQueryList | null = null
 let contextDrawerQuery: MediaQueryList | null = null
@@ -548,7 +558,7 @@ onBeforeUnmount(() => {
   <template v-else>
     <button v-if="sidebarCollapsed && !focusMode" class="mobile-sidebar-toggle" aria-label="打开侧边栏" @click="toggleSidebar">☰</button>
     <div v-if="isMobileLayout && !sidebarCollapsed && !focusMode" class="mobile-sidebar-scrim" @click="toggleSidebar"></div>
-    <AppSidebar v-if="!focusMode" @close="toggleSidebar" @open-storage-settings="storageSettingsOpen = true" />
+    <AppSidebar v-if="!focusMode" @close="toggleSidebar" @open-storage-settings="storageSettingsOpen = true" @connect-backend="backendDialogOpen = true" />
     <div
       v-if="showSidebarResize"
       class="panel-resize-handle panel-resize-handle-sidebar"
@@ -592,6 +602,7 @@ onBeforeUnmount(() => {
     <CreateEncryptedPageDialog v-if="store.showingEncryptedDraft" @close="store.showingEncryptedDraft = false" />
     <CommandPalette v-if="store.showingCommandPalette" />
     <BackendConnectionDialog v-if="backendDialogOpen || browserTempOffer" :startup-prompt="backend.servers.some((server) => server.defaultPrompt) && !backend.connected" :offer-temporary="browserTempOffer" @close="backendDialogOpen = false; browserTempOffer = false" @temporary-settled="browserTempOffer = false" />
+    <InviteDialog v-if="inviteToken && store.initialized" :token="inviteToken" @close="closeInvite" @connect="backendDialogOpen = true" />
     <StorageSettingsDialog v-if="storageSettingsOpen" @close="storageSettingsOpen = false" @connect-backend="backendDialogOpen = true; storageSettingsOpen = false" />
     <AppUpdateDialog v-if="updateDialogOpen" @close="updateDialogOpen = false" />
     <p v-if="mobileBackHint && usesMobileShell" class="mobile-back-hint" role="status">{{ mobileBackHint }}</p>

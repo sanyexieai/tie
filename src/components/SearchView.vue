@@ -91,7 +91,7 @@ onMounted(() => void nextTick(() => input.value?.focus()))
           </div>
         </div>
       </template>
-      <p v-else class="search-summary">找到 {{ store.searchResults.length }} 个页面</p>
+      <p v-else class="search-summary">找到 {{ store.searchResults.length }} 个页面<button v-if="store.activeView" type="button" @click="store.searchOutsideView = !store.searchOutsideView">{{ store.searchOutsideView ? '只看当前视图' : '搜索全部' }}</button></p>
       <div class="search-results">
         <button v-for="(result, index) in store.searchResults" :key="result.page.id" :class="{ selected: index === selectedIndex }" @click="openResult(index)">
           <div><strong><template v-for="(part, partIndex) in highlightParts(result.page.title, result.titleHighlights)" :key="partIndex"><mark v-if="part.mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></strong><span v-if="result.page.tags.length">{{ result.page.tags.map((tag) => `#${tag}`).join('  ') }}</span><small class="search-source" :class="result.sourceKind">{{ result.sourceName }}</small></div>
@@ -108,6 +108,8 @@ onMounted(() => void nextTick(() => input.value?.focus()))
 .search-protection-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; color: var(--text-faint); font-size: 11px; line-height: 1.6; }
 .search-protection-hint button { border: 0; border-radius: 4px; padding: 3px 6px; color: var(--text-muted); background: transparent; font-size: 11px; }
 .search-protection-hint button:hover { color: var(--accent-strong); background: var(--accent-soft); }
+.search-summary button { margin-left: 8px; border: 0; border-radius: 4px; padding: 2px 6px; color: var(--text-muted); background: transparent; font-size: 11px; }
+.search-summary button:hover { color: var(--accent-strong); background: var(--accent-soft); }
 .search-results mark { border-radius: 2px; padding: 0 1px; color: var(--accent-strong); background: var(--accent-soft); font-weight: 600; }
 .search-history { margin: -6px 0 18px; }
 .search-history-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; color: var(--text-faint); font-size: 11px; }

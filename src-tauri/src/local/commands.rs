@@ -13,8 +13,8 @@ use tie_storage::identity::load_or_create_device_identity;
 // Page load/save goes through `tie_storage::local` (= `tie-local`): same frontmatter /
 // history rules as the headless `tie` CLI (`LocalWorkspace`). Multi-source fan-out stays here.
 use tie_storage::local::{
-    io, register_storage_source, resolve_directory_path, FileRegistry, Page,
-    PageRevision, WorkspaceSettings, WorkspaceSnapshot,
+    io, register_storage_source, resolve_directory_path, FileRegistry, LocalWorkspace, Page,
+    PageRevision, ViewDefinition, WorkspaceSettings, WorkspaceSnapshot,
 };
 
 #[derive(Serialize, Clone)]
@@ -768,6 +768,30 @@ pub(crate) fn page_file_path(
     let path = tie_storage::local::find_page_file(Path::new(&source.path), &page_id)
         .ok_or("页面文件不存在")?;
     Ok(fs_path::for_shell_open(&path).to_string_lossy().into_owned())
+}
+
+fn open_source_workspace(app: &AppHandle, source_id: &str) -> Result<LocalWorkspace, String> {
+    let (sources, _) = workspace_sources(app)?;
+    let source = sources.iter().find(|source| source.id == source_id).ok_or("工作区不存在")?;
+    if source.path.trim().is_empty() {
+        return Err("这个工作区没有本地目录".into());
+    }
+    LocalWorkspace::open(Path::new(&source.path), Some(source_id))
+}
+
+#[tauri::command]
+pub(crate) fn list_workspace_views(app: AppHandle, source_id: String) -> Result<Vec<ViewDefinition>, String> {
+    open_source_workspace(&app, &source_id)?.list_views()
+}
+
+#[tauri::command]
+pub(crate) fn save_workspace_view(app: AppHandle, source_id: String, view: ViewDefinition) -> Result<ViewDefinition, String> {
+    open_source_workspace(&app, &source_id)?.save_view(view)
+}
+
+#[tauri::command]
+pub(crate) fn delete_workspace_view(app: AppHandle, source_id: String, view_id: String) -> Result<(), String> {
+    open_source_workspace(&app, &source_id)?.delete_view(&view_id)
 }
 
 #[tauri::command]

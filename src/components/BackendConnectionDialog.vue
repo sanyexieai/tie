@@ -219,10 +219,12 @@ async function logout() {
         <div class="backend-account"><span>●</span><div><strong>{{ accountName }}</strong><small>{{ backend.profile.endpoint }} · 云同步已开启</small></div><button @click="logout">解除绑定</button></div>
         <p v-if="!isTauriDesktop()" class="backend-notice">网页上的文档以后台为准，不再写在浏览器里。</p>
         <div v-if="!isTauriDesktop() && (offerTemporary || temporaryCount)" class="backend-temp-choice">
-          <strong>浏览器里还有 {{ temporaryCount }} 篇临时页面</strong>
-          <small>它们不会自动混进正文。可以留在浏览器里以后再处理，也可以现在推到后台。</small>
           <div>
-            <button type="button" :disabled="pushingTemporary" @click="keepBackendDocuments">使用后台文档</button>
+            <strong>浏览器里还有 {{ temporaryCount }} 篇临时页面</strong>
+            <p>不会自动混进正文。<br>可以留在浏览器里，也可以现在推到后台。</p>
+          </div>
+          <div class="backend-temp-actions">
+            <button type="button" class="backend-temp-secondary" :disabled="pushingTemporary" @click="keepBackendDocuments">使用后台文档</button>
             <button type="button" class="backend-primary-button" :disabled="pushingTemporary || !temporaryCount" @click="pushTemporaryDocuments">{{ pushingTemporary ? '正在推送…' : '保留并推送到后台' }}</button>
           </div>
         </div>

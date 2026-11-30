@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import type { TagSuggestion } from '@/services/tagging'
 import { DEFAULT_PAGE_ICON } from '@/constants/page'
 
-const props = defineProps<{ title: string; tags: string[]; tagDraft: string; suggestions: TagSuggestion[]; knownTags: string[] }>()
+const props = defineProps<{ title: string; tags: string[]; tagDraft: string; suggestions: TagSuggestion[]; knownTags: string[]; readonly?: boolean }>()
 const emit = defineEmits<{
   'update:title': [value: string]
   'update:tag-draft': [value: string]
@@ -34,9 +34,12 @@ const matchingKnownTags = computed(() => {
   <div class="editor-embedded-meta">
     <div class="document-title-row">
       <span class="document-page-icon" aria-hidden="true">{{ DEFAULT_PAGE_ICON }}</span>
-      <input :value="title" class="document-title" aria-label="页面标题" placeholder="无标题" @input="emit('update:title', ($event.target as HTMLInputElement).value)" />
+      <input :value="title" class="document-title" aria-label="页面标题" placeholder="无标题" :readonly="readonly" @input="emit('update:title', ($event.target as HTMLInputElement).value)" />
     </div>
-    <div class="tag-row">
+    <div v-if="readonly" class="tag-row">
+      <span v-for="tag in tags" :key="tag" class="tag tag-selectable" @click="emit('select-tag', tag)"># {{ tag }}</span>
+    </div>
+    <div v-else class="tag-row">
       <span v-for="tag in tags" :key="tag" class="tag tag-selectable" @click="emit('select-tag', tag)"># {{ tag }} <button :aria-label="`移除标签 ${tag}`" @click.stop="emit('remove-tag', tag)">×</button></span>
       <input :value="tagDraft" class="tag-input" placeholder="添加标签，回车确认" @input="emit('update:tag-draft', ($event.target as HTMLInputElement).value)" @keydown="completeTag" />
       <button v-for="tag in matchingKnownTags" :key="`known-${tag}`" class="tag-known-suggestion" :title="`使用已有标签 # ${tag}`" @click="emit('add-tags', tag)">↳ # {{ tag }}</button>

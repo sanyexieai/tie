@@ -35,6 +35,8 @@ pub(crate) struct Request<'a> {
     pub root: Option<&'a str>,
     pub exclude: &'a [String],
     pub password: Option<&'a str>,
+    /// When set, only these page ids can match. Combined with root and exclude.
+    pub only: Option<&'a HashSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,6 +139,7 @@ fn run(corpus: Corpus, request: &Request) -> Result<Vec<SearchHit>, String> {
     let in_scope = |summary: &PageSummary| {
         included.as_ref().is_none_or(|ids| ids.contains(&summary.id))
             && !excluded.contains(&summary.id)
+            && request.only.is_none_or(|ids| ids.contains(&summary.id))
             && tags.iter().all(|tag| summary.tags.iter().any(|item| tokenizer::normalize(item) == *tag))
     };
     let by_id: HashMap<String, PageSummary> = summaries.iter().map(|summary| (summary.id.clone(), summary.clone())).collect();
@@ -160,7 +163,7 @@ fn run(corpus: Corpus, request: &Request) -> Result<Vec<SearchHit>, String> {
             .collect());
     }
 
-    let scoped = included.is_some() || !excluded.is_empty();
+    let scoped = included.is_some() || !excluded.is_empty() || request.only.is_some();
     let allowed: Vec<Term> = if scoped {
         summaries.iter().filter(|summary| in_scope(summary)).map(|summary| Term::from_field_text(fields.id, &summary.id)).collect()
     } else {
