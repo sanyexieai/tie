@@ -193,6 +193,7 @@ pub fn run() {
             desktop::backend_session::clear_backend_session,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             desktop::backend_sync::backend_sync_cursor,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             desktop::backend_sync::sync_backend_workspace,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             desktop::backend_sync::resolve_backend_sync_conflict,
@@ -214,6 +215,7 @@ pub fn run() {
             codex_mcp::refresh_startup_integrations,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             codex_mcp::locate_tie_cli,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             codex_mcp::agent_mcp_status,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             codex_mcp::configure_agent_mcp,

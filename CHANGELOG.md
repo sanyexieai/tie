@@ -2,6 +2,11 @@
 
 All notable changes to Tie are documented in this file.
 
+## [1.0.73] - 2026-11-30
+
+- 发布包含团队工作区、角色与邀请、实时页面子树分享和自定义视图的安装包。
+- 修复 Android 构建误注册桌面同步与 Agent MCP 命令的问题，恢复移动端打包。
+
 ## [1.0.72] - 2026-11-30
 
 - 新增团队工作区，支持邀请链接、邀请码和邮箱邀请，以及所有者、管理员、可编辑、可评论、只读五种角色。
@@ -353,7 +358,8 @@ All notable changes to Tie are documented in this file.
 - Express backend with JWT auth, workspace pages, S3 providers, and AI tag suggestions.
 - Unit tests for sync merge, attachments, transfer policy, and sync queue.
 
-[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.72...HEAD
+[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.73...HEAD
+[1.0.73]: https://github.com/sanyexieai/tie/releases/tag/v1.0.73
 [1.0.72]: https://github.com/sanyexieai/tie/releases/tag/v1.0.72
 [1.0.71]: https://github.com/sanyexieai/tie/releases/tag/v1.0.71
 [1.0.70]: https://github.com/sanyexieai/tie/releases/tag/v1.0.70
