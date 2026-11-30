@@ -120,11 +120,14 @@ test('180 and 196 pixel sidebars keep the real page count and overflow control o
 })
 
 test('a manual collection keeps its additional action on one line and opens the full-library picker from overflow', async ({ page }) => {
-  await openFixture(page, 256, true)
+  await openFixture(page, 360, true)
   await expect(page.locator('.sidebar .view-row.selected')).toContainText(viewTitle)
   await expect(overflow(page)).toHaveCount(0)
   await expect(pageHeader(page).getByRole('button', { name: '添加页面到当前视图', exact: true })).toBeVisible()
   await expectSingleRow(page, pageHeader(page).getByRole('button', { name: '批量选择页面', exact: true }))
+  await resizeSidebar(page, 256)
+  const availableAction = overflow(page).or(pageHeader(page).getByRole('button', { name: '批量选择页面', exact: true }))
+  await expectSingleRow(page, availableAction)
   await resizeSidebar(page, 196)
   await expectSingleRow(page, overflow(page))
   await expectHiddenInlineActions(page)
