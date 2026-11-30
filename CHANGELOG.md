@@ -2,6 +2,11 @@
 
 All notable changes to Tie are documented in this file.
 
+## [1.0.75] - 2026-11-30
+
+- 修复窄侧栏中“我的页面”、页数和“选择”按钮被挤成竖排的问题；空间不足时操作按钮组整体换行，宽侧栏保持单行。
+- 调整“选择”“添加”文字按钮宽度，保留团队标题的操作空间，临时工作区长名称使用单行省略。
+
 ## [1.0.74] - 2026-11-30
 
 - 支持跨项目多选页面、批量创建或加入视图，也可拖入已有视图；人工整理无需填写理由。
@@ -365,7 +370,8 @@ All notable changes to Tie are documented in this file.
 - Express backend with JWT auth, workspace pages, S3 providers, and AI tag suggestions.
 - Unit tests for sync merge, attachments, transfer policy, and sync queue.
 
-[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.74...HEAD
+[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.75...HEAD
+[1.0.75]: https://github.com/sanyexieai/tie/releases/tag/v1.0.75
 [1.0.74]: https://github.com/sanyexieai/tie/releases/tag/v1.0.74
 [1.0.73]: https://github.com/sanyexieai/tie/releases/tag/v1.0.73
 [1.0.72]: https://github.com/sanyexieai/tie/releases/tag/v1.0.72

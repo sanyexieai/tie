@@ -353,11 +353,14 @@ body.panel-resizing * { cursor: col-resize !important; user-select: none !import
 .sidebar-trash-toast { display: flex; gap: 6px; align-items: center; margin: 4px 8px; padding: 6px 8px; border-radius: 6px; background: var(--bg-muted); color: var(--text-muted); font-size: 12px; }
 .sidebar-trash-toast button { border: 0; background: transparent; color: var(--accent, #0f766e); cursor: pointer; font: inherit; padding: 0; }
 .sidebar-trash-toast button.ghost { color: var(--text-faint); margin-left: auto; }
-.sidebar-section-title { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 6px; padding: 18px 8px 7px; color: var(--text-subtle); font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; }
-.sidebar-page-count { margin-right: auto; color: var(--text-faint); font-size: 10px; font-weight: 500; text-transform: none; letter-spacing: 0; }
+.sidebar-section-title { display: flex; flex-shrink: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 6px; padding: 18px 8px 7px; color: var(--text-subtle); font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; }
+.sidebar-section-title > span { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-section-title > small { flex: none; white-space: nowrap; }
+.sidebar-page-count { flex-shrink: 0; margin-right: auto; color: var(--text-faint); font-size: 10px; font-weight: 500; text-transform: none; letter-spacing: 0; white-space: nowrap; }
 .sidebar-section-title button { border: 0; background: transparent; color: var(--text-subtle); font-size: 16px; }
-.sidebar-section-actions { display: flex; align-items: center; gap: 2px; margin-left: auto; }
-.sidebar-section-actions button { width: 22px; height: 22px; border-radius: 5px; padding: 0; line-height: 20px; }
+.sidebar-section-actions { display: flex; flex-shrink: 0; align-items: center; gap: 2px; margin-left: auto; }
+.sidebar-section-actions button { flex: none; width: 22px; height: 22px; border-radius: 5px; padding: 0; line-height: 20px; white-space: nowrap; }
+.sidebar-section-actions .sidebar-text-action { width: auto; min-width: 22px; padding-inline: 4px; font-size: 11px; }
 .sidebar-section-actions button:hover:not(:disabled) { color: var(--text); background: var(--bg-selected); }
 .sidebar-section-actions button:disabled { opacity: .45; cursor: default; }
 .storage-heading-actions { display: flex; align-items: center; gap: 5px; }.storage-heading-actions button:first-child { font-size: 14px; }
@@ -631,7 +634,8 @@ body.panel-resizing * { cursor: col-resize !important; user-select: none !import
 .skills-section-toggle {
   display: flex;
   min-width: 0;
-  flex: 1;
+  flex: 1 0 auto;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
   border: 0;
@@ -641,6 +645,7 @@ body.panel-resizing * { cursor: col-resize !important; user-select: none !import
   font: inherit;
   text-align: left;
   cursor: pointer;
+  white-space: nowrap;
 }
 .sidebar-section-title .skills-section-toggle { color: inherit; font: inherit; }
 .skills-section-toggle:hover { color: var(--text-muted); }

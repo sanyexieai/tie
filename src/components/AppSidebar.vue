@@ -421,8 +421,8 @@ async function renameWorkspace() {
         <small class="sidebar-page-count">{{ activePageCount }} 页</small>
       </button>
       <div class="sidebar-section-actions">
-        <button type="button" :aria-pressed="store.pageSelectionMode" title="批量选择页面" aria-label="批量选择页面" @click="store.pageSelectionMode ? store.clearPageSelection() : store.pageSelectionMode = true">选择</button>
-        <button v-if="store.activeView && store.canEditView(store.activeView.id)" type="button" title="添加页面到当前视图" aria-label="添加页面到当前视图" @click="store.openViewPagePicker(store.activeView.id)">添加</button>
+        <button type="button" class="sidebar-text-action" :aria-pressed="store.pageSelectionMode" title="批量选择页面" aria-label="批量选择页面" @click="store.pageSelectionMode ? store.clearPageSelection() : store.pageSelectionMode = true">选择</button>
+        <button v-if="store.activeView && store.canEditView(store.activeView.id)" type="button" class="sidebar-text-action" title="添加页面到当前视图" aria-label="添加页面到当前视图" @click="store.openViewPagePicker(store.activeView.id)">添加</button>
         <button
           type="button"
           title="同步并载入工作区"
@@ -645,8 +645,8 @@ async function renameWorkspace() {
 </template>
 
 <style scoped>
-.sidebar-section-title.team-tree-head { margin-top: 0; padding-top: 2px; padding-left: 14px; }
-.team-tree-head .sidebar-page-count { flex: none; white-space: nowrap; }
+.sidebar-section-title.team-tree-head { flex-wrap: nowrap; margin-top: 0; padding-top: 2px; padding-left: 14px; }
+.team-tree-head .sidebar-page-count { flex: none; min-width: 46px; text-align: right; white-space: nowrap; }
 .collab-form { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin: 2px 8px 6px 14px; }
 .collab-form input { flex: 1 1 100%; min-width: 0; padding: 3px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-main); color: var(--text); font: inherit; font-size: 12px; }
 .collab-form button { flex: none; padding: 2px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-muted); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
@@ -662,7 +662,7 @@ async function renameWorkspace() {
 .invite-item div { display: flex; justify-content: flex-end; gap: 6px; }
 .invite-item button { border: 1px solid var(--border-strong); border-radius: 6px; padding: 2px 10px; background: var(--bg-muted); color: var(--text); font: inherit; cursor: pointer; }
 .invite-item .invite-accept { background: var(--accent-soft); }
-.team-tree-toggle { flex: 0 1 auto; min-width: 0; overflow: hidden; border: 0; padding: 0; color: var(--text-primary); background: transparent; font: inherit; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.team-tree-toggle { flex: 1; min-width: 0; overflow: hidden; border: 0; padding: 0; color: var(--text-primary); background: transparent; font: inherit; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .view-list { flex: 0 1 auto; max-height: 168px; margin: 0 6px; overflow: auto; overscroll-behavior: contain; }
 .view-row { display: flex; align-items: center; width: 100%; border: 0; border-radius: 6px; padding: 0; color: var(--text-secondary); background: transparent; text-align: left; }
 button.view-row { padding: 6px 8px; font-size: 12px; }
