@@ -14,6 +14,7 @@ use std::{
 use tie_local::{save_page_to_root, LocalWorkspace, Page};
 
 pub(crate) mod incremental;
+mod views;
 
 const SYNC_FILE: &str = ".tie/sync.json";
 const STATUS_FILE: &str = ".tie/sync-status.json";
@@ -38,6 +39,8 @@ pub struct BackendSyncReport {
     pub review_page_ids: Vec<String>,
     pub asset_page_ids: Vec<String>,
     pub file_ids: Vec<String>,
+    pub view_ids: Vec<String>,
+    pub view_conflicts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_versions: Option<LocalVersions>,
 }
@@ -49,6 +52,7 @@ pub struct LocalVersions {
     pub reviews: BTreeMap<String, String>,
     pub assets: BTreeMap<String, String>,
     pub files: BTreeMap<String, String>,
+    pub views: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -240,6 +244,8 @@ fn sync_workspace_with_progress(
                 review_page_ids: Vec::new(),
                 asset_page_ids: Vec::new(),
                 file_ids: Vec::new(),
+                view_ids: Vec::new(),
+                view_conflicts: Vec::new(),
                 local_versions: None,
             },
         ),
@@ -831,6 +837,8 @@ fn resolve_with(
         review_page_ids: vec![page_id.to_owned()],
         asset_page_ids: Vec::new(),
         file_ids: Vec::new(),
+        view_ids: Vec::new(),
+        view_conflicts: Vec::new(),
         local_versions: None,
     })
 }

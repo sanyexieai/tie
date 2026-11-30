@@ -34,6 +34,11 @@ function groupVersion(dir) {
   return hash(filesIn(dir).map((name) => [name, fileStamp(path.join(dir, name))]))
 }
 
+export function workspaceViewVersion(workspaceId, viewId) {
+  const stamp = fileStamp(path.join(store.workspaceDir(workspaceId), '.tie', 'views', `${viewId}.json`))
+  return stamp ? hash(stamp) : null
+}
+
 export function workspaceAssetVersions(workspaceId, pageId, names) {
   const dir = path.join(store.workspaceDir(workspaceId), '.tie', 'assets', pageId)
   return names.map((name) => ({ name, version: hash(fileStamp(path.join(dir, name))) }))
@@ -56,6 +61,10 @@ export function workspaceSyncManifest(workspaceId) {
   const files = directoriesIn(filesDir).filter((id) => id.startsWith('file_') && fileStamp(path.join(filesDir, id, 'meta.json'))).map((id) => ({
     id, version: groupVersion(path.join(filesDir, id)),
   }))
-  const resources = { pages, reviews, assets, files }
+  const viewDir = path.join(root, '.tie', 'views')
+  const views = filesIn(viewDir).filter((name) => /^view_[a-fA-F0-9]{16}\.json$/.test(name)).map((name) => ({
+    id: name.slice(0, -5), version: workspaceViewVersion(workspaceId, name.slice(0, -5)),
+  }))
+  const resources = { pages, reviews, assets, files, views }
   return { version: 1, revision: hash(resources), ...resources }
 }

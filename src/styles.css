@@ -362,6 +362,9 @@ body.panel-resizing * { cursor: col-resize !important; user-select: none !import
 .sidebar-section-actions button:disabled { opacity: .45; cursor: default; }
 .storage-heading-actions { display: flex; align-items: center; gap: 5px; }.storage-heading-actions button:first-child { font-size: 14px; }
 .page-tree { flex: 1 1 0; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+.view-outside-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 18px; border-bottom: 1px solid var(--border); color: var(--text-muted); background: var(--bg-elevated); font-size: 12px; }
+.view-outside-notice span { flex: 1; }
+.view-outside-notice button { border: 0; background: transparent; color: var(--text); font: inherit; cursor: pointer; }
 .top-level-drop-zone { height: 0; overflow: hidden; margin: 0 4px; border: 1px dashed transparent; border-radius: 6px; color: transparent; font-size: 11px; line-height: 28px; text-align: center; transition: all .14s ease; }
 .top-level-drop-zone.visible { height: 30px; margin-bottom: 5px; border-color: #9cac9b; color: #6c7d6c; background: #e8efe8; }
 .tree-row { display: flex; align-items: center; height: 30px; border-radius: 6px; padding-right: 6px; font-size: 13px; user-select: none; }

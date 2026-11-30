@@ -119,6 +119,7 @@ pub fn run() {
             local::commands::page_file_path,
             local::commands::list_workspace_views,
             local::commands::save_workspace_view,
+            local::commands::update_workspace_view_members,
             local::commands::delete_workspace_view,
             local::commands::export_tie_file,
             local::commands::save_page,

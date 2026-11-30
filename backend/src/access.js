@@ -1,7 +1,7 @@
 const RANK = { reader: 1, commenter: 2, editor: 3, admin: 4, owner: 5 }
 
 const OWNER_TOOLS = new Set(['tie_page_protection'])
-const EDITOR_TOOLS = new Set(['tie_write', 'tie_restore', 'tie_view_save', 'tie_view_delete', 'tie_import'])
+const EDITOR_TOOLS = new Set(['tie_write', 'tie_restore', 'tie_view_save', 'tie_view_update_members', 'tie_view_delete', 'tie_import'])
 const COMMENTER_TOOLS = new Set(['tie_signal_add', 'tie_signal_resolve'])
 
 export const GRANTABLE_ROLES = ['admin', 'editor', 'commenter', 'reader']

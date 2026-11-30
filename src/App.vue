@@ -24,6 +24,7 @@ import AppUpdateDialog from '@/components/AppUpdateDialog.vue'
 import PheromoneLinks from '@/components/PheromoneLinks.vue'
 import AppIcon from '@/components/AppIcon.vue'
 import WebReadView from '@/components/WebReadView.vue'
+import ViewPickerDialog from '@/components/ViewPickerDialog.vue'
 import InviteDialog from '@/components/InviteDialog.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useBackendStore } from '@/stores/backend'
@@ -600,6 +601,12 @@ onBeforeUnmount(() => {
   </template>
 
     <CreateEncryptedPageDialog v-if="store.showingEncryptedDraft" @close="store.showingEncryptedDraft = false" />
+    <ViewPickerDialog v-if="store.viewPickerPageIds.length || store.viewPickerTargetId" />
+    <div v-if="store.viewNotice || (store.viewError && !store.viewPickerPageIds.length && !store.viewPickerTargetId)" class="view-operation-notice" :role="store.viewError ? 'alert' : 'status'">
+      <span>{{ store.viewError || store.viewNotice }}</span>
+      <button v-if="!store.viewError && store.lastViewExclusion" type="button" @click="store.undoViewExclusion()">撤销移出</button>
+      <button type="button" aria-label="关闭视图提示" @click="store.viewNotice = ''; store.viewError = ''; store.lastViewExclusion = null">×</button>
+    </div>
     <CommandPalette v-if="store.showingCommandPalette" />
     <BackendConnectionDialog v-if="backendDialogOpen || browserTempOffer" :startup-prompt="backend.servers.some((server) => server.defaultPrompt) && !backend.connected" :offer-temporary="browserTempOffer" @close="backendDialogOpen = false; browserTempOffer = false" @temporary-settled="browserTempOffer = false" />
     <InviteDialog v-if="inviteToken && store.initialized" :token="inviteToken" @close="closeInvite" @connect="backendDialogOpen = true" />
@@ -615,4 +622,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.view-operation-notice { position: fixed; left: 50%; bottom: 20px; z-index: 60; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 32px); padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-elevated); color: var(--text); font-size: 12px; }
+.view-operation-notice button { flex: none; border: 0; background: transparent; color: var(--text); font: inherit; cursor: pointer; }
 </style>

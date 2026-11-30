@@ -8,7 +8,7 @@ import DocumentMeta from '@/components/DocumentMeta.vue'
 import { aiTaggingReady, loadAiTaggingConfig, suggestTagsWithAi } from '@/services/ai-tagging'
 import { backendService, isBackendRemoteSourceId } from '@/services/backend'
 import { roleLabel } from '@/services/collab'
-import { pageContentEqual, pageSourceIds, sourceShortLabel } from '@/services/page-sources'
+import { pageBoundToSource, pageContentEqual, pageSourceIds, sourceShortLabel } from '@/services/page-sources'
 import { isCloudStorageSourceId } from '@/services/storage-identity'
 import { isS3SourceId } from '@/services/s3'
 import { suggestTags, type TagSuggestion } from '@/services/tagging'
@@ -23,6 +23,9 @@ const props = defineProps<{ mobileLayout?: boolean; session?: DocumentSession }>
 const emit = defineEmits<{ 'toggle-sidebar': []; 'toggle-focus': []; 'toggle-context': []; 'mobile-back': []; 'dirty-change': [dirty: boolean] }>()
 const store = useWorkspaceStore()
 const activePage = computed(() => props.session?.page ?? store.activePage)
+const canIncludeActivePageInView = computed(() => Boolean(activePage.value && store.activeView
+  && store.canEditView(store.activeView.id)
+  && (!store.activeView.sourceId || pageBoundToSource(activePage.value, store.activeView.sourceId))))
 const locked = computed(() => Boolean(props.session?.locked))
 const backend = useBackendStore()
 const isDesktop = '__TAURI_INTERNALS__' in window
@@ -925,32 +928,52 @@ onBeforeUnmount(() => {
   if (autoSaveTimer) window.clearTimeout(autoSaveTimer)
 })
 
+async function createOriginalPageAndIncludeInView(createOriginalPage: () => Promise<Page>) {
+  const view = store.activeView
+  const created = await createOriginalPage()
+  if (view && store.activeView?.id === view.id && store.canEditView(view.id)
+    && (!view.sourceId || pageBoundToSource(created, view.sourceId))) {
+    await store.addPagesToView(view.id, [created.id])
+  }
+  return created
+}
+
 async function expandToChild(title: string) {
   const parent = activePage.value
   if (!parent) throw new Error('没有打开的页面')
   const cleanTitle = title.trim().replace(/\s+/g, ' ').slice(0, 120)
   if (!cleanTitle) throw new Error('请先选中要展开的文字')
-  if (props.session) return props.session.createPage(cleanTitle, parent.id)
-  const created = await workspaceService.createPage(parent.id, parent.storageSourceId)
-  const saved = await workspaceService.savePage({
-    ...created,
-    title: cleanTitle,
-    markdown: `# ${cleanTitle}\n\n`,
-    updatedAt: new Date().toISOString(),
+  return createOriginalPageAndIncludeInView(async () => {
+    if (props.session) return props.session.createPage(cleanTitle, parent.id)
+    const created = await workspaceService.createPage(parent.id, parent.storageSourceId)
+    const saved = await workspaceService.savePage({
+      ...created,
+      title: cleanTitle,
+      markdown: `# ${cleanTitle}\n\n`,
+      updatedAt: new Date().toISOString(),
+    })
+    const index = store.pages.findIndex((page) => page.id === saved.id)
+    if (index === -1) store.pages.push(saved)
+    else store.pages[index] = saved
+    store.expandPage(parent.id)
+    store.showingTrash = false
+    return saved
   })
-  const index = store.pages.findIndex((page) => page.id === saved.id)
-  if (index === -1) store.pages.push(saved)
-  else store.pages[index] = saved
-  store.expandPage(parent.id)
-  store.showingTrash = false
-  return saved
 }
 async function createChild() {
   if (!activePage.value) return
-  if (props.session) { const child = await props.session.createPage('无标题', activePage.value.id); store.openPage(child.id) }
+  if (props.session) {
+    const session = props.session
+    const parentId = activePage.value.id
+    const child = await createOriginalPageAndIncludeInView(() => session.createPage('无标题', parentId))
+    store.openPage(child.id)
+  }
+  else if (store.activeView) await store.createPageInView(activePage.value.id)
   else await store.createChildPage(activePage.value.id)
 }
-async function createLinkedPage(title: string) { return props.session ? props.session.createPage(title, null) : store.createLinkedPage(title) }
+async function createLinkedPage(title: string) {
+  return createOriginalPageAndIncludeInView(() => props.session ? props.session.createPage(title, null) : store.createLinkedPage(title))
+}
 defineExpose({ saveNow })
 </script>
 
@@ -991,6 +1014,11 @@ defineExpose({ saveNow })
         <div class="conflict-version-grid"><section><strong>本地未保存草稿</strong><small>{{ title || '无标题' }}</small><pre><code v-for="(line, index) in conflictDiff.local" :key="`local-${index}`" :class="line.kind">{{ line.text || ' ' }}</code></pre></section><section><strong>{{ remoteConflictLabel }}当前版本</strong><small>{{ conflictRemotePage.updatedAt.slice(0, 19).replace('T', ' ') }}</small><pre><code v-for="(line, index) in conflictDiff.remote" :key="`remote-${index}`" :class="line.kind">{{ line.text || ' ' }}</code></pre></section></div>
         <footer><button @click="copyConflictDraft">复制本地草稿</button><button @click="conflictRemotePage = null">保留草稿</button><button :disabled="store.saving" @click="forceOverwriteRemote">{{ store.saving ? '覆盖中…' : `覆盖${remoteConflictLabel}版本` }}</button><button class="conflict-load-button" @click="reloadRemotePage">载入{{ remoteConflictLabel }}版本</button></footer>
       </section>
+    </div>
+    <div v-if="!session && store.activeView && !store.pageInActiveView(activePage.id)" class="view-outside-notice" role="status">
+      <span>视图外页面 · {{ store.pageOriginPath(activePage.id) }}</span>
+      <button v-if="canIncludeActivePageInView" type="button" @click="store.addPagesToView(store.activeView.id, [activePage.id])">收入当前视图</button>
+      <button type="button" @click="store.locatePageInWorkspace(activePage.id)">定位原页面</button>
     </div>
     <div class="editor-scroll" :inert="protectionBusy" @pointerdown.capture="revealCurrentPage" @click="onEditorSurfaceClick">
       <article ref="documentRoot" class="document" @click="onEditorSurfaceClick">
@@ -1045,7 +1073,7 @@ defineExpose({ saveNow })
     <h1>还没有页面</h1>
     <p>{{ isDesktop ? '从左侧新建页面，或打开 .tie / .tiez / Markdown。' : '从左侧新建页面，或导入 .tiez 压缩包到浏览器工作区。' }}</p>
     <div class="empty-editor-actions">
-      <button type="button" @click="store.createPage(null)">＋ 新建页面</button>
+      <button v-if="!store.activeView || store.canEditView(store.activeView.id)" type="button" @click="store.activeView ? store.createPageInView(null) : store.createPage(null)">＋ 新建页面</button>
       <button v-if="isDesktop" type="button" @click="store.openFromFiles()">📂 从文件打开</button>
       <button v-if="!isDesktop" type="button" @click="store.importTiezBrowser()">导入 .tiez</button>
       <button v-if="!isDesktop && store.pages.length" type="button" @click="store.exportTiezBrowser()">导出 .tiez</button>

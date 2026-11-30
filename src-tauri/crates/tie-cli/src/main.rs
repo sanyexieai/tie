@@ -8,7 +8,7 @@ mod mcp_http;
 mod sync;
 
 use tie_local::{
-    pack_tiez, unpack_tiez, ExportOptions, ImportStrategy, LocalWorkspace, ViewDefinition, WritePageInput,
+    pack_tiez, unpack_tiez, ExportOptions, ImportStrategy, LocalWorkspace, ViewDefinition, ViewMembersPatch, WritePageInput,
     DEFAULT_EXPORT_DEPTH,
 };
 
@@ -47,17 +47,31 @@ enum ViewCmd {
         id: Option<String>,
         #[arg(long)]
         title: String,
-        #[arg(long = "anchor", required = true)]
+        #[arg(long = "anchor")]
         anchors: Vec<String>,
         #[arg(long = "pin")]
         pins: Vec<String>,
         #[arg(long = "exclude")]
         excludes: Vec<String>,
+        #[arg(long = "exclude-page")]
+        excluded_pages: Vec<String>,
+        #[arg(long, default_value = "")]
+        purpose: String,
+        /// Optional page-id to note JSON object
+        #[arg(long)]
+        notes_json: Option<String>,
         #[arg(long, default_value_t = 1)]
         link_depth: usize,
         /// Do not include descendants of the anchors
         #[arg(long)]
         no_subtree: bool,
+    },
+    /// Incrementally update view membership; page content and hierarchy stay unchanged
+    Update {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        patch_json: String,
     },
 }
 
@@ -471,7 +485,7 @@ fn run() -> Result<(), String> {
                         ws.delete_view(&id)?;
                         print_json(&serde_json::json!({ "deleted": id }))
                     }
-                    ViewCmd::Save { id, title, anchors, pins, excludes, link_depth, no_subtree } => {
+                    ViewCmd::Save { id, title, anchors, pins, excludes, excluded_pages, purpose, notes_json, link_depth, no_subtree } => {
                         print_json(&ws.save_view(ViewDefinition {
                             id: id.unwrap_or_default(),
                             title,
@@ -480,7 +494,14 @@ fn run() -> Result<(), String> {
                             link_depth,
                             pins,
                             excludes,
+                            excluded_pages,
+                            purpose,
+                            notes: notes_json.map(|text| serde_json::from_str(&text)).transpose().map_err(|error| format!("notes JSON 无效：{error}"))?.unwrap_or_default(),
                         })?)
+                    }
+                    ViewCmd::Update { id, patch_json } => {
+                        let patch: ViewMembersPatch = serde_json::from_str(&patch_json).map_err(|error| format!("成员更新 JSON 无效：{error}"))?;
+                        print_json(&ws.update_view_members(&id, patch)?)
                     }
                 },
                 Commands::SearchIndex { action } => match action {

@@ -25,7 +25,7 @@
 - `.tie/history/`：写入更新前归档的旧版本（每页最多保留 80 个）。
 - `.tie/assets/`：页面图片等附件；正文用 `tie://asset/<page_id>/<filename>` 引用。
 - `.tie/files/`：外部文件/目录登记（`tie://file/…`）与 copy 导入副本（`tie://path/…`）。
-- `.tie/views/<id>.json`：命名视图。字段为 `anchors`（锚点页）、`includeSubtree`（默认 true）、`linkDepth`（出链跳数，默认 1，最大 4）、`pins`、`excludes`（该页及其后代）。用同一个 id 再次保存会整份替换这些字段。解析结果不写回页面树。随工作区目录、`tie pack` 和 Git 同步带走；后台的页面同步协议不包含这份文件。当前打开哪个视图只记在本机。
+- `.tie/views/<id>.json`：命名视图，是工作区内页面的选集或规则范围，不要求页面之间已有链接。随工作区目录、`tie pack`、Git 和后台同步携带；当前打开哪个视图只记在本机。字段与增量整理语义见下文「视图定义」。
 - `.tie/search-index/`：CLI / MCP 搜索用的 tantivy 索引，是派生数据。不进 Git 同步、`tie pack` 和导出；删掉后下一次搜索会重建。见 [`search.md`](./search.md)。
 - **`.tiez`**：同一棵树的压缩携带形态（`tie pack` / `tie unpack`）；解压后与磁盘工作区 1:1。
 
@@ -94,6 +94,48 @@ deleted_at:
 | `deleted_at` | 否 | 非空即软删 |
 
 `storage_source_id(s)` 放在应用配置里，不写入 sidecar。
+
+### 视图定义（`.tie/views/<id>.json`）
+
+```json
+{
+  "id": "view_0123456789abcdef",
+  "title": "两个项目的参考资料",
+  "anchors": [],
+  "includeSubtree": false,
+  "linkDepth": 0,
+  "pins": ["pg_0123456789abcdef", "pg_fedcba9876543210"],
+  "excludes": [],
+  "purpose": "比较两种方案的取舍",
+  "notes": { "pg_fedcba9876543210": "可参考这个项目的部署方法" }
+}
+```
+
+- `id` 为 `view_` 加 16 位十六进制字符，创建时由核心生成；`title` 去除首尾空白后需要 1 到 80 个字符。
+- `anchors` 是锚点，`includeSubtree` 控制是否带上其 `parent_id` 后代（默认 true），`linkDepth` 控制从规则成员跟随出链的跳数（默认 1，最大 4）。`pins` 按页面 ID 固定收入没有实际链接的页面。列表默认 `[]`，锚点可以为空；空视图和仅有 `pins` 的选集都合法。
+- `excludedPages` 仅排除指定页面，仍可遍历其后代；`excludes` 排除指定页面及其整棵子树，停止遍历该分支。两种排除均优先于锚点、出链和固定收入。
+- `purpose` 是可选的视图用途，缺省为空；`notes` 是可选的页面 ID 到参考说明的映射，缺省为 `{}`。两者都不影响成员解析，人工加入页面无需填写理由。核心保存时去掉说明首尾空白和空说明，空的 `purpose`、`notes`、`excludedPages` 可以不序列化。
+- 解析结果里的 `reason` 是软件计算的首次纳入来源（`anchor`、`subtree`、`link`、`pin`），`note` 才是可选的人工或 Agent 说明。同一页既符合规则又被固定时，`reason` 可能仍是规则来源；判断是否固定应查看定义的 `pins`。
+- 视图只引用页面，不修改正文、父子关系或排序。缺失及已删除页面不显示在解析结果中；既有定义保存的引用继续保留，便于恢复页面或同步后重新生效。新增不存在的锚点会报错，整份保存里的其他新增无效引用会过滤。
+- 前端的 `sourceId` 用于定位定义所属工作区，不是磁盘格式字段。选集内页面来自同一个工作区，不同项目可以组成一个视图。
+
+`save_view`、CLI `view save` 和 MCP `tie_view_save` 都是**整份替换定义**；同一 `id` 的未传列表不会自动沿用。常规批量整理使用 `update_view_members`、CLI `view update --id <id> --patch-json '<JSON>'` 或 MCP `tie_view_update_members`，各项均可省略，只修改本次传入的内容：
+
+- `add`：增加固定收入，不会撤销已有排除；`unpin`：仅取消固定，符合规则的页面仍会出现。
+- `exclude`：增加单页排除；`excludeSubtrees`：增加分支排除。排除不清掉原来的固定选择，恢复后可重新生效。
+- `restore`：显式撤销对应 ID 的单页和分支排除，不撤销其上级页面的分支排除。
+- `notes`：仅更新指定页面的说明；空字符串清除该页说明。说明不必与成员变更一起提供。
+
+新增的固定收入、排除和非空说明须引用当前存在的页面；验证失败时整次增量更新不落盘。取消固定、恢复和清空说明仍可清理已删除页面的旧记录。
+
+例如，无需理由批量加入两页：
+
+```bash
+tie --workspace "$TIE_WORKSPACE" view update --id view_0123456789abcdef \
+  --patch-json '{"add":["pg_0123456789abcdef","pg_fedcba9876543210"]}'
+```
+
+删除视图只删除定义，排除成员只改变视图，两者均不删除原页面。Agent 对页面是否相似、能否互相借鉴的判断由 Agent 完成；软件提供检索、读正文和批量整理接口，不为组成视图而强加正文链接。
 
 ### 旧版 Frontmatter（只读）
 
@@ -186,7 +228,7 @@ tie --workspace "$OTHER_WORKSPACE" import ./pack --strategy skip
 | `delete` / `restore` / `purge` | 软删 / 恢复 / 彻底删除 |
 | `history` | 版本列表 / 读取 / 恢复 |
 | `files` | `.tie/files` 登记 |
-| `view list` / `show` / `save` / `delete` | 视图：聚焦相关页面，不移动页面 |
+| `view list` / `show` / `save` / `update` / `delete` | 视图：聚焦相关页面，支持批量增量整理，不移动页面 |
 | `search-index status` / `rebuild` | 搜索索引状态 / 重建 |
 | `export` / `import` | 页面闭包（子集分享，不是整树 pack） |
 | `format check` | 格式校验 |

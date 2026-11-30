@@ -8,6 +8,7 @@ export interface BackendSyncManifest {
   reviews: SyncManifestEntry[]
   assets: SyncManifestEntry[]
   files: SyncManifestEntry[]
+  views?: SyncManifestEntry[]
 }
 
 export interface LocalSyncVersions {
@@ -15,6 +16,7 @@ export interface LocalSyncVersions {
   reviews: Record<string, string>
   assets: Record<string, string>
   files: Record<string, string>
+  views?: Record<string, string>
 }
 
 export interface SyncedResources {

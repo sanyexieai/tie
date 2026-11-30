@@ -7,6 +7,8 @@ import { callVaultTool, isVaultTool, vaultTools } from './vault-mcp.js'
 import { requestChangeOrigin } from './change-origin.js'
 import { higherRole, mcpToolAllowed, memberRole, workspaceKind } from './access.js'
 import { shareScopeFor } from './shares.js'
+import { notifyWorkspace } from './live.js'
+import { serializeViewWrite } from './view-write-queue.js'
 
 const LOCAL_FILE_TOOLS = new Set(['tie_file_ingest', 'tie_file_open_hint', 'tie_export', 'tie_import'])
 const SHARE_TOOLS = new Set([
@@ -28,7 +30,7 @@ function toolAllowed(caller, name) {
   if (caller.scope && !SHARE_TOOLS.has(name)) return false
   return mcpToolAllowed(caller.role, name)
 }
-const INTERNAL_PROTECTION_TOOLS = new Set(['tie_internal_protection_read', 'tie_internal_protection_replace'])
+const INTERNAL_TOOLS = new Set(['tie_internal_protection_read', 'tie_internal_protection_replace', 'tie_internal_view_replace'])
 
 export function mcpStatus() {
   const settings = loadSettings()
@@ -199,9 +201,11 @@ export async function handleMcpRequest(req, res, jwtSecret) {
     })
     return
   }
-  if (message.method === 'tools/call' && INTERNAL_PROTECTION_TOOLS.has(message.params?.name)) {
+  if (message.method === 'tools/call' && INTERNAL_TOOLS.has(message.params?.name)) {
     res.json({ jsonrpc: '2.0', id: message.id ?? null, result: { isError: true,
-      content: [{ type: 'text', text: '此接口不属于公共 MCP 工具；页面保护转换请使用 tie_page_protection 并提供本次调用的解锁密码。' }] } })
+      content: [{ type: 'text', text: message.params.name === 'tie_internal_view_replace'
+        ? '此接口不属于公共 MCP 工具；视图整理请使用 tie_view_save 或 tie_view_update_members。'
+        : '此接口不属于公共 MCP 工具；页面保护转换请使用 tie_page_protection 并提供本次调用的解锁密码。' }] } })
     return
   }
   if (message.method === 'tools/call' && isVaultTool(message.params?.name)) {
@@ -217,10 +221,13 @@ export async function handleMcpRequest(req, res, jwtSecret) {
     if (collaborative) origin.actor = caller.userName
     const protectionCall = message.method === 'tools/call' && (message.params?.name === 'tie_page_protection' || message.params?.arguments?.password !== undefined)
     const args = ['--workspace', workspaceDir, 'mcp', ...(caller.scope ? ['--scope', JSON.stringify(caller.scope)] : [])]
-    const response = await exchangeWithTie(status.cli, args, message, protectionCall ? 120000 : 20000, {
+    const exchange = () => exchangeWithTie(status.cli, args, message, protectionCall ? 120000 : 20000, {
       TIE_CHANGE_ORIGIN: JSON.stringify(origin),
       ...(collaborative ? { TIE_MCP_REQUIRE_EXPECTED: '1' } : {}),
     })
+    const viewWrite = message.method === 'tools/call' && ['tie_view_save', 'tie_view_update_members', 'tie_view_delete'].includes(message.params?.name)
+    const response = viewWrite ? await serializeViewWrite(workspace.id, message.params?.arguments?.id, exchange) : await exchange()
+    if (viewWrite && !response.error && !response.result?.isError) notifyWorkspace(workspace.id)
     if (message.method === 'tools/list' && Array.isArray(response.result?.tools)) {
       const tools = response.result.tools.filter((tool) => !LOCAL_FILE_TOOLS.has(tool.name) && !isVaultTool(tool.name) && toolAllowed(caller, tool.name))
       response.result.tools = caller.scope ? tools : [...tools, ...vaultTools]

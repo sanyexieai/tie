@@ -33,8 +33,13 @@ const backend = useBackendStore()
 const dragCtx = inject(pageTreeDragKey, null)
 const swipeCtx = inject(mobilePageSwipeKey, null)
 const usesTouchReorder = computed(() => props.touchReorder || Boolean(dragCtx))
-const expanded = computed(() => !store.collapsedPageIds.includes(props.node.id))
+const expanded = computed(() => !store.treeCollapsedPageIds.includes(props.node.id))
 const hasChildren = computed(() => props.node.children.length > 0)
+const hasOriginalChildren = computed(() => store.pages.some((page) => !page.deletedAt && page.parentId === props.node.id))
+const selected = computed(() => store.selectedPageIds.includes(props.node.id))
+const referenceNote = computed(() => store.activeView ? store.viewNote(props.node.id) : '')
+const originPath = computed(() => store.activeView ? store.pageOriginPath(props.node.id) : '')
+const canEditActiveView = computed(() => Boolean(store.activeView && store.canEditView(store.activeView.id)))
 const livePage = computed(() => store.pages.find((page) => page.id === props.node.id) ?? props.node)
 const temporary = computed(() => Boolean(props.sourcesById[livePage.value.storageSourceId]?.temporary))
 const inTeam = computed(() => store.isTeamSourceId(livePage.value.storageSourceId))
@@ -69,6 +74,7 @@ const backendSyncTitle = computed(() => {
 })
 const dropPosition = ref<'before' | 'inside' | 'after' | null>(null)
 const effectiveDropPosition = computed(() => {
+  if (store.activeView || store.pageSelectionMode) return null
   if (!dragCtx || dragCtx.dropTargetId.value !== props.node.id) return dropPosition.value
   return dragCtx.dropPosition.value
 })
@@ -94,7 +100,7 @@ let swipeGesture = false
 let suppressRowClick = false
 
 function startDrag(event: DragEvent) {
-  if (usesTouchReorder.value || temporary.value) { event.preventDefault(); return }
+  if (usesTouchReorder.value || temporary.value || store.activeView || store.pageSelectionMode) { event.preventDefault(); return }
   event.dataTransfer?.setData('text/plain', props.node.id)
   if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
   draggingSelf.value = true
@@ -106,20 +112,20 @@ function endDrag() {
 }
 
 function onDragHandlePointerDown(event: PointerEvent) {
-  if (!dragCtx) return
+  if (!dragCtx || store.activeView || store.pageSelectionMode) return
   closeSwipe()
   dragCtx.startPointerDrag(event, props.node.id)
 }
 
 function updateDropPosition(event: DragEvent) {
-  if (temporary.value) return
+  if (temporary.value || store.activeView || store.pageSelectionMode) return
   const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
   const relativeY = (event.clientY - bounds.top) / bounds.height
   dropPosition.value = relativeY < .27 ? 'before' : relativeY > .73 ? 'after' : 'inside'
 }
 
 function dropOnPage(event: DragEvent) {
-  if (temporary.value) return
+  if (temporary.value || store.activeView || store.pageSelectionMode) return
   const pageId = event.dataTransfer?.getData('text/plain')
   const position = dropPosition.value
   dropPosition.value = null
@@ -141,10 +147,10 @@ function snapSwipe(open: boolean) {
 }
 
 function onSwipePointerDown(event: PointerEvent) {
-  if (!props.compact || event.button !== 0) return
+  if (!props.compact || event.button !== 0 || store.pageSelectionMode) return
   if (dragCtx?.draggingPageId.value) return
   const target = event.target
-  if (target instanceof Element && target.closest('.tree-drag-handle, .disclosure, .tree-row-swipe-actions, .tree-actions')) return
+  if (target instanceof Element && target.closest('.tree-selection, .tree-drag-handle, .disclosure, .tree-row-swipe-actions, .tree-actions')) return
   swipePointerId = event.pointerId
   swipeStartX = event.clientX
   swipeStartY = event.clientY
@@ -180,7 +186,7 @@ function onSwipePointerUp(event: PointerEvent) {
   snapSwipe(open)
 }
 
-function onRowClick() {
+function onRowClick(event?: MouseEvent | KeyboardEvent) {
   if (suppressRowClick) {
     suppressRowClick = false
     return
@@ -188,6 +194,11 @@ function onRowClick() {
   if (props.compact && swipeOffset.value < 0) {
     closeSwipe()
     swipeCtx?.setOpen(null)
+    return
+  }
+  if (store.pageSelectionMode || event?.ctrlKey || event?.metaKey) {
+    event?.preventDefault()
+    store.togglePageSelection(props.node.id)
     return
   }
   selectPage()
@@ -198,11 +209,14 @@ function selectPage() {
   emit('select', props.node.id)
 }
 
-function onSwipeAction(action: 'create' | 'rename' | 'duplicate' | 'remove') {
+function onSwipeAction(action: 'create' | 'rename' | 'duplicate' | 'remove' | 'add-view' | 'locate') {
   closeSwipe()
   swipeCtx?.setOpen(null)
   suppressRowClick = true
-  if (action === 'create') emit('create', props.node.id)
+  if (action === 'add-view') store.openViewPicker([props.node.id])
+  else if (action === 'locate') void store.locatePageInWorkspace(props.node.id)
+  else if (action === 'remove' && store.activeView) void store.excludePagesFromView([props.node.id])
+  else if (action === 'create') emit('create', props.node.id)
   else if (action === 'rename') emit('rename', props.node.id)
   else if (action === 'duplicate') emit('duplicate', props.node.id)
   else emit('remove', props.node.id)
@@ -223,9 +237,18 @@ function moveTreeFocus(event: KeyboardEvent, targetIndex: number) {
 }
 
 function onTreeKeydown(event: KeyboardEvent) {
+  if (event.target !== event.currentTarget) return
   const current = event.currentTarget
   const items = [...document.querySelectorAll<HTMLElement>('.page-tree [role="treeitem"]')]
   const index = current instanceof HTMLElement ? items.indexOf(current) : -1
+  if (event.key === 'Delete') {
+    if (store.activeView) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (canEditActiveView.value) void store.excludePagesFromView(selected.value ? [...store.selectedPageIds] : [props.node.id])
+    }
+    return
+  }
   if (event.key === 'ArrowDown') {
     moveTreeFocus(event, index + 1)
     return
@@ -244,7 +267,7 @@ function onTreeKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'Enter' || event.key === ' ') {
     event.preventDefault()
-    onRowClick()
+    onRowClick(event)
     return
   }
   if (event.key === 'ArrowRight' && hasChildren.value && !expanded.value) {
@@ -262,7 +285,7 @@ function positionActionMenu() {
   const button = moreButton.value
   if (!button) return
   const rect = button.getBoundingClientRect()
-  const menuWidth = 168
+  const menuWidth = referenceNote.value ? 260 : 168
   const pad = 8
   const left = Math.min(
     Math.max(pad, rect.right - menuWidth),
@@ -331,6 +354,13 @@ watch(() => swipeCtx?.openPageId.value, (id) => {
   if (props.compact && id !== props.node.id) closeSwipe()
 })
 
+watch(() => [store.activeView?.id, store.pageSelectionMode, canEditActiveView.value], () => {
+  actionsOpen.value = false
+  closeSwipe()
+  endDrag()
+  void nextTick(measureSwipeActions)
+})
+
 onMounted(() => {
   document.addEventListener('click', closeActionsOnOutside)
   window.addEventListener('resize', onWindowReposition)
@@ -356,16 +386,25 @@ onBeforeUnmount(() => {
         role="group"
         aria-label="页面操作"
       >
-        <button v-if="!temporary" type="button" class="swipe-action" @click.stop="onSwipeAction('create')">子页</button>
-        <button type="button" class="swipe-action" @click.stop="onSwipeAction('rename')">重命名</button>
-        <button v-if="!temporary" type="button" class="swipe-action" @click.stop="onSwipeAction('duplicate')">复制</button>
-        <button type="button" class="swipe-action danger" @click.stop="onSwipeAction('remove')">{{ temporary ? '关闭工作区' : '删除' }}</button>
+        <template v-if="store.activeView">
+          <button v-if="canEditActiveView" type="button" class="swipe-action" @click.stop="onSwipeAction('add-view')">加入视图</button>
+          <button type="button" class="swipe-action" @click.stop="onSwipeAction('locate')">原页面</button>
+          <button v-if="canEditActiveView" type="button" class="swipe-action" @click.stop="onSwipeAction('remove')">移出视图</button>
+        </template>
+        <template v-else>
+          <button v-if="!temporary && editable" type="button" class="swipe-action" @click.stop="onSwipeAction('create')">子页</button>
+          <button v-if="editable" type="button" class="swipe-action" @click.stop="onSwipeAction('rename')">重命名</button>
+          <button v-if="!temporary && editable && !sharedRoot" type="button" class="swipe-action" @click.stop="onSwipeAction('duplicate')">复制</button>
+          <button v-if="editable && !sharedRoot" type="button" class="swipe-action danger" @click.stop="onSwipeAction('remove')">{{ temporary ? '关闭工作区' : '删除' }}</button>
+        </template>
       </div>
       <div
         class="tree-row"
         :class="{
           'tree-row-face': compact,
           active: node.id === activePageId,
+          'selection-active': store.pageSelectionMode && selected,
+          'view-member': Boolean(store.activeView),
           dragging: isDragging,
           'drag-over': effectiveDropPosition === 'inside',
           'drop-before': effectiveDropPosition === 'before',
@@ -376,10 +415,10 @@ onBeforeUnmount(() => {
           paddingLeft: `${12 + (depth ?? 0) * 16}px`,
           transform: compact ? `translateX(${swipeOffset}px)` : undefined,
         }"
-        :draggable="!usesTouchReorder && !temporary"
+        :draggable="!usesTouchReorder && !temporary && !store.activeView && !store.pageSelectionMode"
         :data-page-tree-id="node.id"
         role="treeitem"
-        :aria-selected="node.id === activePageId"
+        :aria-selected="store.pageSelectionMode ? selected : node.id === activePageId"
         :aria-level="(depth ?? 0) + 1"
         :aria-expanded="hasChildren ? expanded : undefined"
         tabindex="0"
@@ -397,8 +436,18 @@ onBeforeUnmount(() => {
         @dragleave="dropPosition = null"
         @drop.prevent="dropOnPage"
       >
+        <input
+          v-if="store.pageSelectionMode"
+          type="checkbox"
+          class="tree-selection"
+          :checked="selected"
+          :aria-label="`选择页面 ${node.title || '无标题'}`"
+          @click.stop
+          @pointerdown.stop
+          @change="store.togglePageSelection(node.id)"
+        />
         <button
-          v-if="usesTouchReorder && !temporary"
+          v-if="usesTouchReorder && !temporary && !store.activeView && !store.pageSelectionMode"
           type="button"
           class="tree-drag-handle"
           aria-label="拖动调整层级"
@@ -409,7 +458,10 @@ onBeforeUnmount(() => {
           {{ expanded ? '▾' : '▸' }}
         </button>
         <span class="page-glyph" :title="isEncryptedMarkdown(node.markdown) ? '加密 Markdown' : undefined">{{ isEncryptedMarkdown(node.markdown) ? '🔒' : DEFAULT_PAGE_ICON }}</span>
-        <span class="tree-title">{{ node.title || '无标题' }}</span>
+        <span class="tree-title">
+          <span class="tree-name">{{ node.title || '无标题' }}</span>
+          <small v-if="originPath" class="tree-origin" :title="originPath">{{ originPath }}</small>
+        </span>
         <small v-if="subtitle" class="tree-subtitle" :title="`${subtitle} 分享给你`">{{ subtitle }}</small>
         <span
           v-if="backendSync"
@@ -432,18 +484,28 @@ onBeforeUnmount(() => {
               :style="menuStyle"
               @click.stop
             >
-              <button v-if="!temporary && editable" type="button" title="新建子页面" @click="actionsOpen = false; emit('create', node.id)">+ 新建子页面</button>
-              <button v-if="editable" type="button" title="重命名页面" @click="actionsOpen = false; emit('rename', node.id)">✎ 重命名</button>
-              <button v-if="!temporary && editable && !sharedRoot" type="button" title="复制页面" @click="actionsOpen = false; emit('duplicate', node.id)">⧉ 复制页面</button>
-              <button type="button" title="用这一页做锚点，带上子树和一层出链" @click="actionsOpen = false; store.createViewFromPage(node.id)">聚焦为视图</button>
-              <button v-for="target in copyTargets" :key="target.id" type="button" title="连同子页面复制一份到团队库，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, target.id)">⇢ 复制到团队「{{ target.name }}」</button>
-              <button v-if="inCollab" type="button" title="连同子页面复制一份到我的页面，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, null)">⇠ 复制到我的页面</button>
-              <button v-if="!temporary && !inCollab" type="button" title="邀请别人查看、评论或编辑这一页和它的子页面" @click="actionsOpen = false; emit('share', node.id)">分享页面</button>
-              <button v-if="store.activeView && !store.activeView.anchors.includes(node.id)" type="button" title="带上子页面，并按当前视图的出链层数展开" @click="actionsOpen = false; store.addViewAnchor(node.id)">设为锚点</button>
-              <button v-if="store.activeView && store.activeView.anchors.includes(node.id) && store.activeView.anchors.length > 1" type="button" title="不再作为锚点；至少保留一个" @click="actionsOpen = false; store.removeViewAnchor(node.id)">取消锚点</button>
-              <button v-if="store.activeView" type="button" :title="store.pageInActiveView(node.id) ? '从当前视图移出这一页；锚点和子树会连同后代一起排除' : '只固定这一页，不带子页面和链接'" @click="actionsOpen = false; store.toggleViewMembership(node.id)">{{ store.pageInActiveView(node.id) ? '移出当前视图' : '收入当前视图' }}</button>
-              <button v-if="!temporary && !inShared && (!inTeam || store.teamRole(livePage.storageSourceId) === 'owner')" type="button" role="menuitem" @click="convertPageProtection">{{ isEncryptedMarkdown(livePage.markdown) ? '转为普通页面' : '转为加密页面' }}</button>
-              <button v-if="editable && !sharedRoot" type="button" class="danger" :title="temporary ? '关闭工作区' : '删除页面'" @click="actionsOpen = false; emit('remove', node.id)">× {{ temporary ? '关闭工作区' : '删除页面' }}</button>
+              <template v-if="store.activeView">
+                <template v-if="canEditActiveView">
+                  <button type="button" title="仅从当前视图排除此页，原页面与子页保留" @click="actionsOpen = false; store.excludePagesFromView([node.id])">移出当前视图</button>
+                  <button v-if="hasOriginalChildren" type="button" title="从当前视图排除此页及其子页，原目录保留" @click="actionsOpen = false; store.excludePagesFromView([node.id], true)">排除此页及其子页</button>
+                  <button v-if="store.activeView.pins.includes(node.id)" type="button" title="取消固定后，页面仍可能由视图规则纳入" @click="actionsOpen = false; store.unpinPagesInView([node.id])">取消固定</button>
+                  <button v-else type="button" title="固定收入此页，不跟随子页或链接" @click="actionsOpen = false; store.pinPagesInView([node.id])">固定在当前视图</button>
+                </template>
+                <button type="button" title="在原目录中定位，后续操作作用于原页面" @click="actionsOpen = false; store.locatePageInWorkspace(node.id)">定位原页面</button>
+                <p v-if="referenceNote" class="view-reference-note"><small>参考说明</small>{{ referenceNote }}</p>
+              </template>
+              <template v-else>
+                <button v-if="!temporary && editable" type="button" title="新建子页面" @click="actionsOpen = false; emit('create', node.id)">+ 新建子页面</button>
+                <button v-if="editable" type="button" title="重命名页面" @click="actionsOpen = false; emit('rename', node.id)">✎ 重命名</button>
+                <button v-if="!temporary && editable && !sharedRoot" type="button" title="复制页面" @click="actionsOpen = false; emit('duplicate', node.id)">⧉ 复制页面</button>
+                <button v-for="target in copyTargets" :key="target.id" type="button" title="连同子页面复制一份到团队库，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, target.id)">⇢ 复制到团队「{{ target.name }}」</button>
+                <button v-if="inCollab" type="button" title="连同子页面复制一份到我的页面，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, null)">⇠ 复制到我的页面</button>
+                <button v-if="!temporary && !inCollab" type="button" title="邀请别人查看、评论或编辑这一页和它的子页面" @click="actionsOpen = false; emit('share', node.id)">分享页面</button>
+                <button v-if="!temporary && !inShared && (!inTeam || store.teamRole(livePage.storageSourceId) === 'owner')" type="button" role="menuitem" @click="convertPageProtection">{{ isEncryptedMarkdown(livePage.markdown) ? '转为普通页面' : '转为加密页面' }}</button>
+                <button v-if="editable && !sharedRoot" type="button" class="danger" :title="temporary ? '关闭工作区' : '删除页面'" @click="actionsOpen = false; emit('remove', node.id)">× {{ temporary ? '关闭工作区' : '删除页面' }}</button>
+              </template>
+              <button v-if="store.canEditSource(livePage.storageSourceId)" type="button" @click="actionsOpen = false; store.openViewPicker([node.id])">加入视图…</button>
+              <button v-if="store.canEditSource(livePage.storageSourceId)" type="button" title="用这一页做锚点，带上子树和一层出链" @click="actionsOpen = false; store.createViewFromPage(node.id)">聚焦为视图</button>
             </div>
           </Teleport>
         </span>
@@ -476,4 +538,11 @@ onBeforeUnmount(() => {
 <style scoped>
 .tree-actions.compact-actions { display: flex; align-items: center; margin-right: 8px; }
 .tree-subtitle { flex: none; max-width: 5em; overflow: hidden; color: var(--text-tertiary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.tree-row.selection-active { background: var(--bg-selected); }
+.tree-row.view-member:not(.tree-row-face) { height: 40px; }
+.tree-selection { flex: 0 0 auto; margin: 0 5px 0 0; accent-color: var(--accent); }
+.tree-name, .tree-origin { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-origin { color: var(--text-tertiary); font-size: 10px; line-height: 1.3; font-weight: 400; }
+.view-reference-note { max-width: 240px; max-height: 160px; margin: 4px 6px; padding-top: 6px; overflow: auto; border-top: 1px solid var(--border); color: var(--text-secondary); font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.view-reference-note small { display: block; margin-bottom: 3px; color: var(--text-tertiary); }
 </style>

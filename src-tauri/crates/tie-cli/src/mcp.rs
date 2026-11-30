@@ -111,7 +111,7 @@ impl McpRuntime {
                     Ok(Some(_)) => " 这次通过分享访问：只能看到别人分享给你的页面及其子页面，按各自权限读写；不能使用视图，新建页面要用 parentId 放在有编辑权限的分享页面下面。",
                     _ => "",
                 };
-                result["instructions"] = json!(format!("{connection_instructions}{access_instructions} 修改已有页面前先 tie_get，把返回的 updatedAt 作为 expectedUpdatedAt 传给 tie_write，团队和分享页面必须这样做。检索知识时，用户在看某个项目或方案就先 tie_view_list，用 tie_tree 和 tie_search 的 view 只看该视图；没有合适视图时用 tie_view_save 按锚点页新建（默认含子树和 1 跳出链），确认后再保存。已有视图用同一个 id 再调用 tie_view_save，可以改名称、锚点或出链跳数；列表会整份替换。否则先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
+                result["instructions"] = json!(format!("{connection_instructions}{access_instructions} 修改已有页面前先 tie_get，把返回的 updatedAt 作为 expectedUpdatedAt 传给 tie_write，团队和分享页面必须这样做。以下视图能力适用于有工作区访问权限的连接。检索知识时，用户在看某个项目或方案就先 tie_view_list；已有合适视图时，用 tie_tree 和 tie_search 的 view 限定范围。用户要求整理或扩充视图、寻找跨项目参考时，可在其指定项目或全库中检索候选，再用 tie_get 阅读判断，不要把检索锁死在当前视图。用户要求创建视图时用 tie_view_save；anchors 可以为空，pins 可收入没有链接的页面，纯选集可设 includeSubtree=false、linkDepth=0。人工加入无需理由；purpose 和 notes 都可省略，Agent 可按用户目的提供参考说明。增补、排除、恢复或更新说明用 tie_view_update_members，保留未涉及的成员；add 不会撤销明确排除，恢复须显式传 restore。tie_view_save 同一 id 会整份替换列表，适用于明确替换定义。不改页面的父子关系。否则先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
             }
             return Some(response);
         }
@@ -327,7 +327,7 @@ fn local_write_request(message: &Value) -> bool {
     message.get("method").and_then(Value::as_str) == Some("tools/call")
         && (matches!(
             message.pointer("/params/name").and_then(Value::as_str),
-            Some("tie_write" | "tie_restore" | "tie_import" | "tie_file_ingest" | "tie_signal_add" | "tie_signal_resolve")
+            Some("tie_write" | "tie_restore" | "tie_import" | "tie_file_ingest" | "tie_signal_add" | "tie_signal_resolve" | "tie_view_save" | "tie_view_update_members" | "tie_view_delete")
         ) || (message.pointer("/params/name").and_then(Value::as_str) == Some("tie_page_protection")
             && message.pointer("/params/arguments/action").and_then(Value::as_str) == Some("convert")))
 }
@@ -527,18 +527,32 @@ fn tool_defs() -> Vec<Value> {
             "view": { "type": "string", "description": "视图 id。只返回这个视图里的页面，父页不在视图中时就挂到顶层" }
         }))),
         tool("tie_view_list", "列出工作区里的视图。视图是一组相关页面的镜头，不移动页面。做项目或看方案时先找已有视图。", json!({ "type": "object", "properties": {} })),
-        tool("tie_view_resolve", "解析一个视图，返回纳入的页面以及原因：anchor 锚点、subtree 子树、link 出链、pin 固定收入。", json!({
+        tool("tie_view_resolve", "解析一个视图，返回纳入的页面以及规则来源：anchor 锚点、subtree 子树、link 出链、pin 固定收入；存在可选参考说明时返回 note。", json!({
             "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } }
         })),
-        tool("tie_view_save", "新建或替换视图。不改页面的父子关系。anchors 至少一页；默认包含锚点子树，并跟随出链 1 跳。pins 固定收入，excludes 去掉该页及其后代。传入的列表会整份替换旧值。", json!({
-            "type": "object", "required": ["title", "anchors"], "properties": {
+        tool("tie_view_save", "新建或整份替换视图，不改原页面。anchors 可为空，pins 可组成没有链接的页面选集；默认含锚点子树和 1 跳出链。excludedPages 只排除该页，excludes 排除该页及其后代。用途 purpose 和每页说明 notes 均可省略。增量整理优先用 tie_view_update_members，避免整份替换人工选择。", json!({
+            "type": "object", "required": ["title"], "properties": {
                 "id": { "type": "string", "description": "已有视图 id；省略则新建" },
                 "title": { "type": "string" },
                 "anchors": { "type": "array", "items": { "type": "string" }, "description": "锚点页面 id" },
                 "includeSubtree": { "type": "boolean", "default": true },
                 "linkDepth": { "type": "integer", "minimum": 0, "maximum": 4, "default": 1 },
                 "pins": { "type": "array", "items": { "type": "string" } },
-                "excludes": { "type": "array", "items": { "type": "string" } }
+                "excludes": { "type": "array", "items": { "type": "string" } },
+                "excludedPages": { "type": "array", "items": { "type": "string" } },
+                "purpose": { "type": "string", "description": "可选的视图用途，不是创建条件" },
+                "notes": { "type": "object", "additionalProperties": { "type": "string" }, "description": "可选的页面ID到参考说明映射；人工整理无需填写" }
+            }
+        })),
+        tool("tie_view_update_members", "增量整理视图，不改原页和未涉及的成员。add 固定收入页面，不会撤销已有排除；unpin 仅取消固定；exclude 仅排除此页，excludeSubtrees 排除此页及其后代；restore 显式恢复对应排除。notes 可省略，空字符串清除该页说明。", json!({
+            "type": "object", "required": ["id"], "properties": {
+                "id": { "type": "string" },
+                "add": { "type": "array", "items": { "type": "string" } },
+                "unpin": { "type": "array", "items": { "type": "string" } },
+                "exclude": { "type": "array", "items": { "type": "string" } },
+                "excludeSubtrees": { "type": "array", "items": { "type": "string" } },
+                "restore": { "type": "array", "items": { "type": "string" } },
+                "notes": { "type": "object", "additionalProperties": { "type": "string" } }
             }
         })),
         tool("tie_view_delete", "删除视图定义，不删除页面。", json!({
@@ -750,15 +764,40 @@ fn call_tool_in(ws: &LocalWorkspace, name: &str, args: &Value, scoped: Option<&H
                 id: optional_string_arg(args, "id")?.unwrap_or("").to_owned(),
                 title: required_str(args, "title")?.to_owned(),
                 anchors: string_list(args, "anchors")?,
-                include_subtree: args.get("includeSubtree").and_then(Value::as_bool).unwrap_or(true),
+                include_subtree: match args.get("includeSubtree") {
+                    None => true,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err("includeSubtree 必须是布尔值".into()),
+                },
                 link_depth: match args.get("linkDepth") {
                     None | Some(Value::Null) => 1,
                     Some(value) => value.as_u64().filter(|depth| *depth <= 4).ok_or("linkDepth 必须是 0 到 4 的整数")? as usize,
                 },
                 pins: string_list(args, "pins")?,
                 excludes: string_list(args, "excludes")?,
+                excluded_pages: string_list(args, "excludedPages")?,
+                purpose: match args.get("purpose") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(value)) => value.trim().to_owned(),
+                    Some(_) => return Err("purpose 必须是字符串".into()),
+                },
+                notes: args.get("notes").filter(|value| !value.is_null()).map(|value| serde_json::from_value(value.clone()))
+                    .transpose().map_err(|error| format!("notes 必须是页面ID到字符串的映射：{error}"))?.unwrap_or_default(),
             };
             Ok(serde_json::to_value(ws.save_view(view)?).map_err(|error| error.to_string())?)
+        }
+        "tie_view_update_members" => {
+            let id = required_str(args, "id")?;
+            let mut patch = args.as_object().ok_or("成员更新必须是对象")?.clone();
+            patch.remove("id");
+            let patch = serde_json::from_value::<tie_local::ViewMembersPatch>(Value::Object(patch))
+                .map_err(|error| format!("成员更新参数无效：{error}"))?;
+            Ok(serde_json::to_value(ws.update_view_members(id, patch)?).map_err(|error| error.to_string())?)
+        }
+        "tie_internal_view_replace" => {
+            let view = serde_json::from_value::<tie_local::ViewDefinition>(args.get("view").cloned().ok_or("缺少 view")?)
+                .map_err(|error| format!("视图定义无效：{error}"))?;
+            Ok(serde_json::to_value(ws.replicate_view(view)?).map_err(|error| error.to_string())?)
         }
         "tie_export" => {
             let page = required_str(args, "page")?;

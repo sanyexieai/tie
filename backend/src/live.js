@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import jwt from 'jsonwebtoken'
 import { WebSocketServer } from 'ws'
 import { store } from './store.js'
+import { memberRole } from './access.js'
 
 const clients = new Set()
 const watchers = new Map()
@@ -43,6 +44,7 @@ function relevantWorkspaceFile(file) {
   return /^pages\/.+\.md$/.test(file)
     || /^\.tie\/meta\/[A-Za-z0-9_-]+$/.test(file)
     || /^\.tie\/reviews\/[A-Za-z0-9_-]+\.json$/.test(file)
+    || /^\.tie\/views\/view_[a-fA-F0-9]{16}\.json$/.test(file)
     || /^\.tie\/assets\/[A-Za-z0-9_-]+(?:\/[^/]+)?$/.test(file)
     || /^\.tie\/files\/(?:index\.json|file_[A-Za-z0-9_-]+(?:\/[^/]+)?)$/.test(file)
 }
@@ -86,7 +88,7 @@ export function attachLive(server, jwtSecret) {
         }
         socket.userId = user.id
         clearTimeout(authTimer)
-        const ids = store.loadWorkspaces().filter((item) => item.ownerId === user.id).map((item) => item.id)
+        const ids = store.loadWorkspaces().filter((item) => memberRole(item, user.id)).map((item) => item.id)
         socket.workspaceIds = new Set(ids)
         for (const id of ids) watchWorkspace(id)
         socket.send(JSON.stringify({ type: 'ready', workspaceIds: ids }))

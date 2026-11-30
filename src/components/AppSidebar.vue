@@ -7,6 +7,7 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { supportsAgentSkills } from '@/services/platform'
 import { useBackendStore } from '@/stores/backend'
 import { backendService, type ReceivedInvite } from '@/services/backend'
+import { pageBoundToSource } from '@/services/page-sources'
 import { parseInviteToken, roleLabel } from '@/services/collab'
 import ShareDialog from '@/components/ShareDialog.vue'
 import TeamDialog from '@/components/TeamDialog.vue'
@@ -69,7 +70,7 @@ function toggleTeam(sourceId: string) {
 }
 async function createTeamTopLevel(sourceId: string) {
   deleteError.value = ''
-  try { await store.createPage(null, sourceId) }
+  try { if (store.activeView) await store.createPageInView(null, sourceId); else await store.createPage(null, sourceId) }
   catch (error) { deleteError.value = error instanceof Error ? error.message : '新建团队页面失败' }
 }
 async function copyTo(pageId: string, targetSourceId: string | null) {
@@ -142,10 +143,16 @@ const menuViewId = ref<string | null>(null)
 const menuStyle = ref<Record<string, string>>({})
 const menuButton = ref<HTMLElement | null>(null)
 const menuView = computed(() => store.views.find((view) => view.id === menuViewId.value) ?? null)
+const viewDropTarget = ref<string | null>(null)
+const anchorQuery = ref('')
 const multipleViewSources = computed(() => new Set(store.views.map((view) => view.sourceId).filter(Boolean)).size > 1)
 const menuAnchorCandidates = computed(() => {
   const anchors = new Set(menuView.value?.anchors ?? [])
-  return store.pages.filter((page) => !page.deletedAt && !anchors.has(page.id)).sort((a, b) => a.title.localeCompare(b.title, 'zh-CN') || a.id.localeCompare(b.id))
+  const text = anchorQuery.value.trim().toLocaleLowerCase()
+  return store.pages.filter((page) => !page.deletedAt && !anchors.has(page.id)
+    && (!menuView.value?.sourceId || pageBoundToSource(page, menuView.value.sourceId))
+    && (!text || page.title.toLocaleLowerCase().includes(text)))
+    .sort((a, b) => a.title.localeCompare(b.title, 'zh-CN') || a.id.localeCompare(b.id))
 })
 function viewSourceName(view: { sourceId?: string }) {
   if (!multipleViewSources.value || !view.sourceId) return ''
@@ -175,6 +182,7 @@ function openViewMenu(viewId: string, event: MouseEvent) {
     return
   }
   menuButton.value = button
+  anchorQuery.value = ''
   menuViewId.value = viewId
   void nextTick(() => positionViewMenu())
 }
@@ -207,6 +215,14 @@ async function deleteMenuView() {
   closeViewMenu()
   await store.deleteViewById(view.id)
 }
+
+async function dropIntoView(event: DragEvent, viewId: string) {
+  viewDropTarget.value = null
+  const pageId = event.dataTransfer?.getData('text/plain')
+  if (!pageId) return
+  const ids = store.selectedPageIds.includes(pageId) ? [...store.selectedPageIds] : [pageId]
+  await store.addPagesToView(viewId, ids)
+}
 onMounted(() => {
   document.addEventListener('click', onViewMenuOutside)
   window.addEventListener('resize', positionViewMenu)
@@ -236,6 +252,7 @@ const syncDetail = computed(() => {
   }
   if (store.backendSyncMode === 'error') return '同步失败'
   if (store.syncConflictsCount) return `${store.syncConflictsCount} 个同步冲突`
+  if (store.viewSyncConflicts.length) return `${store.viewSyncConflicts.length} 个视图待核对`
   return defaultSourceName.value
 })
 const connectionTitle = computed(() => {
@@ -270,7 +287,10 @@ watch(() => store.backgroundStarted, (ready) => {
   }
 }, { immediate: true })
 
-async function createTopLevel() { await store.createPage(null) }
+async function createTopLevel() {
+  if (store.activeView) await store.createPageInView()
+  else await store.createPage(null)
+}
 async function loadCollaboration() {
   if (!backend.connected) {
     invites.value = []
@@ -306,6 +326,7 @@ async function closeTemporaryWorkspace(sourceId: string) {
 async function move(pageId: string, parentId: string) { await store.movePage(pageId, parentId) }
 async function reorder(pageId: string, targetId: string, position: 'before' | 'after') { await store.reorderPage(pageId, targetId, position) }
 async function dropAtTopLevel(event: DragEvent) {
+  if (store.activeView) return
   const pageId = event.dataTransfer?.getData('text/plain')
   topLevelDragOver.value = false
   if (pageId) await store.movePage(pageId, null)
@@ -326,7 +347,7 @@ async function renameWorkspace() {
       <button class="mobile-sidebar-close" aria-label="关闭侧边栏" @click="emit('close')">×</button>
     </div>
 
-    <button class="new-page-button" @click="createTopLevel"><span>+</span> 新建页面</button>
+    <button v-if="!store.activeView || store.canEditView(store.activeView.id)" class="new-page-button" @click="createTopLevel"><span>+</span> 新建页面</button>
 
     <nav class="quick-nav" aria-label="快捷导航">
       <button :class="{ selected: store.showingRecent }" @click="store.openRecent()"><span>◷</span> 最近打开</button>
@@ -358,25 +379,32 @@ async function renameWorkspace() {
       <button v-if="store.views.length" type="button" class="view-row" :class="{ selected: !store.activeViewId }" @click="store.setActiveView(null)">
         <span>全部页面</span>
       </button>
-      <div v-for="view in store.views" :key="view.id" class="view-row" :class="{ selected: view.id === store.activeViewId, open: menuViewId === view.id }" role="listitem">
+      <div v-for="view in store.views" :key="view.id" class="view-row" :class="{ selected: view.id === store.activeViewId, open: menuViewId === view.id, 'view-drop-target': viewDropTarget === view.id }" role="listitem" @dragover.prevent.stop="viewDropTarget = view.id" @dragleave="viewDropTarget = null" @drop.prevent.stop="dropIntoView($event, view.id)">
         <button type="button" :title="viewSourceName(view) || view.title" @click="store.setActiveView(view.id)">
           <strong>{{ view.title }}</strong>
           <small v-if="viewSourceName(view)">{{ viewSourceName(view) }}</small>
         </button>
-        <button type="button" class="view-more" aria-label="调整视图" aria-haspopup="menu" :aria-expanded="menuViewId === view.id" @click.stop="openViewMenu(view.id, $event)">⋯</button>
+        <button v-if="store.canEditView(view.id)" type="button" class="view-more" aria-label="调整视图" aria-haspopup="menu" :aria-expanded="menuViewId === view.id" @click.stop="openViewMenu(view.id, $event)">⋯</button>
       </div>
-      <p v-if="!store.views.length" class="view-empty">在页面菜单里选择「聚焦为视图」</p>
+      <p v-if="!store.views.length" class="view-empty">选择页面后创建视图，或在页面菜单中加入视图</p>
     </div>
     <Teleport to="body">
       <div v-if="menuView" class="tree-action-menu tree-action-menu-portal view-action-menu" role="menu" :style="menuStyle" @click.stop>
         <button type="button" @click="renameMenuView">✎ 重命名</button>
-        <button type="button" :class="{ active: menuView.includeSubtree }" @click="applyMenuView(withScope(menuView, { includeSubtree: !menuView.includeSubtree }))">包含子页面</button>
-        <button v-for="depth in [0, 1, 2, 3, 4]" :key="depth" type="button" :class="{ active: menuView.linkDepth === depth }" @click="applyMenuView(withScope(menuView, { linkDepth: depth }))">{{ depth ? `出链 ${depth} 层` : '不出链' }}</button>
-        <div class="tree-bind-menu">
-          <p class="tree-bind-empty">锚点</p>
-          <button v-for="id in menuView.anchors" :key="id" type="button" class="bound" :disabled="menuView.anchors.length === 1" @click="applyMenuView(withoutAnchor(menuView, id))">{{ pageTitle(id) }}<small>{{ menuView.anchors.length > 1 ? '移除' : '保留' }}</small></button>
-          <button v-for="page in menuAnchorCandidates" :key="page.id" type="button" @click="applyMenuView(withAnchor(menuView, page.id))">+ {{ page.title || '无标题' }}</button>
-        </div>
+        <button type="button" @click="store.openViewPagePicker(menuView.id); closeViewMenu()">添加页面…</button>
+        <details v-if="menuView.excludes.length || menuView.excludedPages?.length" class="view-menu-details">
+          <summary>已排除的页面</summary>
+          <button v-for="id in [...new Set([...menuView.excludes, ...(menuView.excludedPages || [])])]" :key="id" type="button" @click="store.restoreViewPages(menuView.id, [id])">恢复 {{ pageTitle(id) }}{{ menuView.excludes.includes(id) ? '及其子页' : '' }}</button>
+        </details>
+        <details class="view-menu-details">
+          <summary>自动收入规则</summary>
+          <button type="button" :class="{ active: menuView.includeSubtree }" @click="applyMenuView(withScope(menuView, { includeSubtree: !menuView.includeSubtree }))">{{ menuView.includeSubtree ? '✓ ' : '' }}包含子页面</button>
+          <button v-for="depth in [0, 1, 2, 3, 4]" :key="depth" type="button" :class="{ active: menuView.linkDepth === depth }" @click="applyMenuView(withScope(menuView, { linkDepth: depth }))">{{ menuView.linkDepth === depth ? '✓ ' : '' }}{{ depth ? `引用 ${depth} 层` : '不跟随引用' }}</button>
+          <p class="tree-bind-empty">起点页面</p>
+          <button v-for="id in menuView.anchors" :key="id" type="button" @click="applyMenuView(withoutAnchor(menuView, id))">移除起点 {{ pageTitle(id) }}</button>
+          <input v-model="anchorQuery" type="search" placeholder="搜索要加入的起点" aria-label="搜索视图起点" />
+          <div class="view-anchor-candidates"><button v-for="page in menuAnchorCandidates" :key="page.id" type="button" @click="applyMenuView(withAnchor(menuView, page.id))">+ {{ page.title || '无标题' }}</button></div>
+        </details>
         <button type="button" class="danger" @click="deleteMenuView">× 删除视图</button>
       </div>
     </Teleport>
@@ -393,6 +421,8 @@ async function renameWorkspace() {
         <small class="sidebar-page-count">{{ activePageCount }} 页</small>
       </button>
       <div class="sidebar-section-actions">
+        <button type="button" :aria-pressed="store.pageSelectionMode" title="批量选择页面" aria-label="批量选择页面" @click="store.pageSelectionMode ? store.clearPageSelection() : store.pageSelectionMode = true">选择</button>
+        <button v-if="store.activeView && store.canEditView(store.activeView.id)" type="button" title="添加页面到当前视图" aria-label="添加页面到当前视图" @click="store.openViewPagePicker(store.activeView.id)">添加</button>
         <button
           type="button"
           title="同步并载入工作区"
@@ -400,12 +430,21 @@ async function renameWorkspace() {
           :disabled="store.reloading"
           @click="reloadPages"
         >{{ store.reloading ? '…' : '↻' }}</button>
-        <button type="button" title="新建顶层页面" aria-label="新建顶层页面" @click="createTopLevel">+</button>
+        <button v-if="!store.activeView || store.canEditView(store.activeView.id)" type="button" :title="store.activeView ? '新建页面并收入当前视图' : '新建顶层页面'" :aria-label="store.activeView ? '新建页面并收入当前视图' : '新建顶层页面'" @click="createTopLevel">+</button>
       </div>
     </div>
     <p v-if="deleteError" class="backend-error" role="alert">{{ deleteError }}</p>
+    <p v-if="store.viewSyncConflicts.length" class="backend-error" role="alert">部分视图在两端都发生变更，已保留本机版本，请核对后再整理。</p>
+    <div v-if="store.pageSelectionMode" class="view-selection-actions" role="group" aria-label="所选页面操作">
+      <span>已选 {{ store.selectedPageIds.length }} 页</span>
+      <button type="button" :disabled="!store.selectedPageIds.length" @click="store.openViewPicker([...store.selectedPageIds])">加入视图</button>
+      <button type="button" :disabled="!store.selectedPageIds.length" @click="store.createViewFromPages([...store.selectedPageIds])">创建视图</button>
+      <button v-if="store.activeView && store.canEditView(store.activeView.id)" type="button" :disabled="!store.selectedPageIds.length" @click="store.excludePagesFromView([...store.selectedPageIds])">移出视图</button>
+      <button type="button" @click="store.clearPageSelection()">取消</button>
+    </div>
     <div class="page-tree" role="tree" aria-label="我的页面">
       <div
+        v-if="!store.activeView"
         class="top-level-drop-zone"
         :class="{ visible: topLevelDragOver }"
         @dragenter.prevent="topLevelDragOver = true"
@@ -481,7 +520,7 @@ async function renameWorkspace() {
           <small class="sidebar-page-count">{{ item.editable ? '' : `${roleLabel(item.team.role)} · ` }}{{ item.count }} 页</small>
           <div class="sidebar-section-actions">
             <button type="button" :title="`${item.team.name} 的成员与设置`" :aria-label="`${item.team.name} 的成员与设置`" @click="teamDialogId = item.team.id">⋯</button>
-            <button v-if="item.editable" type="button" :title="`在 ${item.team.name} 新建页面`" :aria-label="`在 ${item.team.name} 新建页面`" @click="createTeamTopLevel(item.sourceId)">+</button>
+            <button v-if="item.editable && (!store.activeView || (store.activeView.sourceId === item.sourceId && store.canEditView(store.activeView.id)))" type="button" :title="`在 ${item.team.name} 新建页面`" :aria-label="`在 ${item.team.name} 新建页面`" @click="createTeamTopLevel(item.sourceId)">+</button>
           </div>
         </div>
         <template v-if="!collapsedTeams.includes(item.sourceId)">
@@ -641,4 +680,14 @@ button.view-row span { display: block; overflow: hidden; font-weight: 560; text-
 .view-row:focus-within .view-more { opacity: 1; }
 .view-more:hover { color: var(--text); background: var(--bg-hover); }
 .view-empty { margin: 0; padding: 6px 8px 8px; color: var(--text-faint); font-size: 11px; line-height: 1.45; }
+.view-drop-target { outline: 1px dashed var(--accent); background: var(--bg-selected); }
+.view-selection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 7px 10px; border-block: 1px solid var(--border); font-size: 11px; }
+.view-selection-actions > span { width: 100%; color: var(--text-muted); }
+.view-selection-actions button { border: 1px solid var(--border-strong); border-radius: 4px; padding: 3px 6px; background: var(--bg-elevated); color: var(--text); font: inherit; cursor: pointer; }
+.view-selection-actions button:disabled { opacity: .4; cursor: default; }
+.view-menu-details { font-size: 11px; color: var(--text-muted); }
+.view-menu-details summary { padding: 7px; cursor: pointer; }
+.view-menu-details button { display: block; width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.view-menu-details input { width: 100%; box-sizing: border-box; margin: 5px 0; border: 1px solid var(--border-strong); border-radius: 4px; padding: 6px; background: var(--bg-elevated); color: var(--text); font: inherit; }
+.view-anchor-candidates { max-height: 160px; overflow: auto; }
 </style>

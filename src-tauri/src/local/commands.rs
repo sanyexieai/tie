@@ -14,7 +14,7 @@ use tie_storage::identity::load_or_create_device_identity;
 // history rules as the headless `tie` CLI (`LocalWorkspace`). Multi-source fan-out stays here.
 use tie_storage::local::{
     io, register_storage_source, resolve_directory_path, FileRegistry, LocalWorkspace, Page,
-    PageRevision, ViewDefinition, WorkspaceSettings, WorkspaceSnapshot,
+    PageRevision, ViewDefinition, ViewMembersPatch, WorkspaceSettings, WorkspaceSnapshot,
 };
 
 #[derive(Serialize, Clone)]
@@ -787,6 +787,11 @@ pub(crate) fn list_workspace_views(app: AppHandle, source_id: String) -> Result<
 #[tauri::command]
 pub(crate) fn save_workspace_view(app: AppHandle, source_id: String, view: ViewDefinition) -> Result<ViewDefinition, String> {
     open_source_workspace(&app, &source_id)?.save_view(view)
+}
+
+#[tauri::command]
+pub(crate) fn update_workspace_view_members(app: AppHandle, source_id: String, view_id: String, patch: ViewMembersPatch) -> Result<ViewDefinition, String> {
+    open_source_workspace(&app, &source_id)?.update_view_members(&view_id, patch)
 }
 
 #[tauri::command]

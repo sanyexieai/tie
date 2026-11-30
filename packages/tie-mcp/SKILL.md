@@ -35,6 +35,15 @@ description: "Use Tie MCP for durable project memory: decisions, bugs, preferenc
 4. 新知识尽量选定合适的已有分类，通过 `parentId` 写入；更新已有页使用 `pageId`，不顺便重排分类
 5. 本机桥接用 `tie_file_ingest` 登记外部文件；原生 HTTP 仅用 `tie_file_list` / `tie_file_get` 查看已登记资源。正文与笔记通过 `tie_write` 写入（不要手写 frontmatter）
 
+## 按视图阅读和整理
+
+- 已在看某个项目或方案时，先用 `tie_view_list` 找合适的已有视图，再给 `tie_tree` / `tie_search` 传 `view` 限定阅读范围。
+- 用户要求寻找可借鉴资料、整理或扩充视图时，可在用户指定项目或全库中寻找候选，再用 `tie_get` 读正文判断。发现阶段不要只搜当前视图，否则无法发现未纳入的页面。
+- 用户要求创建视图时，用 `tie_view_save` 保存页面集合。`anchors` 可以为空；没有实际链接的页面也能用 `pins` 组合，纯选集可设 `includeSubtree: false`、`linkDepth: 0`。允许先创建空视图，之后逐步加入。
+- `purpose` 和 `notes` 都可省略。人工加入页面不需要填写理由；Agent 可以根据用户的整理目的附带用途或每页参考说明。规则纳入来源由软件解析，内容关联判断由 Agent 完成，不为组成视图而改写原页面或强加正文链接。
+- 常规增量整理用 `tie_view_update_members({id, add?, unpin?, exclude?, excludeSubtrees?, restore?, notes?})`，仅传本次要改的部分。`add` 固定纳入，`unpin` 只取消固定；`exclude` 仅排除此页，`excludeSubtrees` 排除此页及后代。普通加入不会撤销明确排除，需恢复时显式传 `restore`。`notes` 的空字符串表示清除该页说明。
+- `tie_view_save` 使用同一个 `id` 会整份替换列表，仅在明确需要替换定义时使用；先读 `tie_view_resolve` 保留需要的已有选择。删除视图或排除成员都不删除原页面，也不改变原目录层级。
+
 ## 查看历史、对比与恢复
 
 用户要求查看修改记录或恢复旧内容时，先定位页面，再按以下顺序操作。`id_or_title` 优先使用页面 ID，标题必须精确且唯一。

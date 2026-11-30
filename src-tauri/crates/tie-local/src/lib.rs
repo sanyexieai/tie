@@ -31,7 +31,7 @@ pub use pack::*;
 pub use page::*;
 pub use paths::*;
 pub use search::SearchIndexStatus;
-pub use views::{ResolvedView, ViewDefinition, ViewMember, ViewReason};
+pub use views::{with_view_lock, ResolvedView, ViewDefinition, ViewMember, ViewMembersPatch, ViewReason};
 pub use settings::*;
 pub use solution::*;
 pub use workspace::*;

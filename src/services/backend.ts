@@ -4,6 +4,7 @@ import type { ReviewEntry, ReviewFile } from '@/services/review-service'
 import type { DeviceFileBinding, FileBindingState } from '@/services/storage/file-meta'
 import type { PageProtectionBundle } from '@/services/page-protection-types'
 import type { BackendSyncManifest } from '@/services/backend-sync'
+import type { ViewDefinition, ViewMembersPatch } from '@/services/views'
 
 export interface BackendUser {
   id: string
@@ -593,6 +594,22 @@ export const backendService = {
     await request<null>(profile, `/api/v1/me/mcp-tokens/${encodeURIComponent(tokenId)}`, { method: 'DELETE' })
   },
   async listWorkspaces(profile: BackendProfile) { return request<BackendWorkspace[]>(profile, '/api/v1/workspaces') },
+  async listViews(profile: BackendProfile, workspaceId: string) {
+    return request<ViewDefinition[]>(profile, `/api/v1/workspaces/${workspaceId}/views`, { cache: 'no-store' })
+  },
+  async saveView(profile: BackendProfile, workspaceId: string, view: ViewDefinition) {
+    return request<ViewDefinition>(profile, `/api/v1/workspaces/${workspaceId}/views${view.id ? `/${view.id}` : ''}`, {
+      method: view.id ? 'PUT' : 'POST', body: JSON.stringify(view),
+    })
+  },
+  async updateViewMembers(profile: BackendProfile, workspaceId: string, viewId: string, patch: ViewMembersPatch) {
+    return request<ViewDefinition>(profile, `/api/v1/workspaces/${workspaceId}/views/${viewId}/members`, {
+      method: 'PATCH', body: JSON.stringify(patch),
+    })
+  },
+  async deleteView(profile: BackendProfile, workspaceId: string, viewId: string) {
+    return request<null>(profile, `/api/v1/workspaces/${workspaceId}/views/${viewId}`, { method: 'DELETE' })
+  },
   async createWorkspace(profile: BackendProfile, name: string) {
     return request<BackendWorkspace>(profile, '/api/v1/workspaces', { method: 'POST', body: JSON.stringify({ name }) })
   },
@@ -682,7 +699,7 @@ export const backendService = {
     })
     if (manifest === null) return null
     if (manifest.version !== 1 || typeof manifest.revision !== 'string'
-      || ![manifest.pages, manifest.reviews, manifest.assets, manifest.files].every((entries) => Array.isArray(entries)
+      || ![manifest.pages, manifest.reviews, manifest.assets, manifest.files, ...(manifest.views === undefined ? [] : [manifest.views])].every((entries) => Array.isArray(entries)
         && entries.every((entry) => typeof entry?.id === 'string' && typeof entry?.version === 'string'))) {
       throw new BackendRequestError('服务器返回的增量同步清单无效，请更新后台', 502)
     }

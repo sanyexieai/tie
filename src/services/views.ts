@@ -1,4 +1,4 @@
-// 视图解析。规则与 tie-local `views.rs` 一致：锚点、子树、出链、固定收入，再减去排除页及其后代。
+// 视图解析。规则与 tie-local `views.rs` 一致：锚点、子树、出链、固定收入，再应用单页和分支排除。
 import type { Page, PageId } from '@/types'
 import { isEncryptedMarkdown } from '@/services/encrypted-markdown'
 
@@ -12,6 +12,9 @@ export interface ViewDefinition {
   linkDepth: number
   pins: string[]
   excludes: string[]
+  excludedPages?: string[]
+  purpose?: string
+  notes?: Record<string, string>
   /** 这份定义写在哪个工作区。浏览器演示工作区为空 */
   sourceId?: string
 }
@@ -20,6 +23,33 @@ export interface ViewMember {
   id: string
   title: string
   reason: ViewReason
+  note?: string
+}
+
+export interface ViewMembersPatch {
+  add?: string[]
+  unpin?: string[]
+  exclude?: string[]
+  excludeSubtrees?: string[]
+  restore?: string[]
+  notes?: Record<string, string>
+}
+
+export function patchViewMembers(view: ViewDefinition, patch: ViewMembersPatch): ViewDefinition {
+  const restore = new Set(patch.restore ?? [])
+  const unpin = new Set(patch.unpin ?? [])
+  const notes = { ...view.notes }
+  for (const [id, note] of Object.entries(patch.notes ?? {})) {
+    if (note.trim()) notes[id] = note.trim()
+    else delete notes[id]
+  }
+  return {
+    ...view,
+    pins: [...new Set([...view.pins.filter((id) => !unpin.has(id)), ...(patch.add ?? [])])],
+    excludes: [...new Set([...view.excludes.filter((id) => !restore.has(id)), ...(patch.excludeSubtrees ?? [])])],
+    excludedPages: [...new Set([...(view.excludedPages ?? []).filter((id) => !restore.has(id)), ...(patch.exclude ?? [])])],
+    notes,
+  }
 }
 
 export function emptyView(title: string, anchorId: string): ViewDefinition {
@@ -40,13 +70,13 @@ export function withAnchor(view: ViewDefinition, pageId: string): ViewDefinition
     anchors: [...view.anchors, pageId],
     pins: view.pins.filter((id) => id !== pageId),
     excludes: view.excludes.filter((id) => id !== pageId),
+    excludedPages: view.excludedPages?.filter((id) => id !== pageId),
   }
 }
 
 export function withoutAnchor(view: ViewDefinition, pageId: string): ViewDefinition {
   if (!view.anchors.includes(pageId)) return view
   const anchors = view.anchors.filter((id) => id !== pageId)
-  if (!anchors.length) throw new Error('视图至少需要一个锚点页面')
   return { ...view, anchors }
 }
 
@@ -87,16 +117,17 @@ export function resolveView(pages: readonly Page[], view: ViewDefinition): ViewM
     children.sort((a, b) => a.sortKey - b.sortKey || a.title.localeCompare(b.title) || a.id.localeCompare(b.id))
   }
 
-  const excluded = new Set<string>()
+  const excludedBranches = new Set<string>()
   for (const id of view.excludes) {
     const pending = [id]
     while (pending.length) {
       const current = pending.pop()!
-      if (!byId.has(current) || excluded.has(current)) continue
-      excluded.add(current)
+      if (!byId.has(current) || excludedBranches.has(current)) continue
+      excludedBranches.add(current)
       for (const child of byParent.get(current) ?? []) pending.push(child.id)
     }
   }
+  const excluded = new Set([...excludedBranches, ...(view.excludedPages ?? [])])
 
   const reasons = new Map<string, ViewReason>()
   const order: string[] = []
@@ -107,14 +138,17 @@ export function resolveView(pages: readonly Page[], view: ViewDefinition): ViewM
   }
 
   for (const id of view.anchors) {
-    if (!byId.has(id) || excluded.has(id)) continue
+    if (!byId.has(id) || excludedBranches.has(id)) continue
     add(id, 'anchor')
     if (!view.includeSubtree) continue
     const queue = [id]
+    const visited = new Set<string>()
     while (queue.length) {
       const parent = queue.shift()!
+      if (visited.has(parent)) continue
+      visited.add(parent)
       for (const child of byParent.get(parent) ?? []) {
-        if (excluded.has(child.id)) continue
+        if (excludedBranches.has(child.id)) continue
         add(child.id, 'subtree')
         queue.push(child.id)
       }
@@ -138,7 +172,10 @@ export function resolveView(pages: readonly Page[], view: ViewDefinition): ViewM
   }
 
   for (const id of view.pins) add(id, 'pin')
-  return order.map((id) => ({ id, title: byId.get(id)?.title ?? '', reason: reasons.get(id)! }))
+  return order.map((id) => ({
+    id, title: byId.get(id)?.title ?? '', reason: reasons.get(id)!,
+    ...(view.notes?.[id] ? { note: view.notes[id] } : {}),
+  }))
 }
 
 export function memberIds(members: readonly ViewMember[]) {

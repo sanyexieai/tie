@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import PageTreeItem from '@/components/PageTreeItem.vue'
 import { pageTreeDragKey } from '@/composables/pageTreeDrag'
@@ -28,6 +28,11 @@ function onMobileBack(event: Event) {
   if (openSwipePageId.value) {
     openSwipePageId.value = null
     detail.handled = true
+    return
+  }
+  if (store.pageSelectionMode) {
+    store.clearPageSelection()
+    detail.handled = true
   }
 }
 
@@ -38,7 +43,12 @@ onBeforeUnmount(() => {
   window.removeEventListener('tie:mobile-back', onMobileBack)
 })
 
-const activePageCount = computed(() => store.pages.filter((page) => !page.deletedAt).length)
+const activePageCount = computed(() => store.activeView ? store.viewMembers.length : store.pages.filter((page) => !page.deletedAt).length)
+const canEditActiveView = computed(() => !store.activeView || store.canEditView(store.activeView.id))
+const canCollectSelection = computed(() => canEditActiveView.value && store.selectedPageIds.every((id) => {
+  const page = store.pages.find((item) => item.id === id)
+  return page && store.canEditSource(page.storageSourceId)
+}))
 const sourcesById = computed(() => Object.fromEntries(store.allSources.map((source) => [source.id, source])))
 
 provide(mobilePageSwipeKey, {
@@ -52,8 +62,10 @@ const {
   dropPosition,
   topLevelDragOver,
   startPointerDrag,
+  finishDrag,
 } = usePageTreePointerDrag(treeRoot, {
   onMove(pageId, targetId, position) {
+    if (store.activeView || store.pageSelectionMode) return
     if (position === 'inside') {
       void store.movePage(pageId, targetId)
       return
@@ -61,8 +73,13 @@ const {
     void store.reorderPage(pageId, targetId, position)
   },
   onMoveTopLevel(pageId) {
+    if (store.activeView || store.pageSelectionMode) return
     void store.movePage(pageId, null)
   },
+})
+
+watch(() => [store.activeView?.id, store.pageSelectionMode], () => {
+  if (store.activeView || store.pageSelectionMode) finishDrag()
 })
 
 provide(pageTreeDragKey, {
@@ -77,7 +94,8 @@ async function createPage() {
   creating.value = true
   createError.value = ''
   try {
-    await store.createPage(null)
+    if (store.activeView) await store.createPageInView(null)
+    else await store.createPage(null)
   } catch (error) {
     createError.value = error instanceof Error ? error.message : '无法创建页面'
   } finally {
@@ -128,8 +146,17 @@ async function confirmRename() {
 }
 
 async function remove(pageId: string) {
+  if (store.activeView) {
+    await store.excludePagesFromView([pageId])
+    return
+  }
   if (store.pages.filter((page) => !page.deletedAt).length <= 1) return
   await store.trashPage(pageId)
+}
+
+function toggleSelection() {
+  if (store.pageSelectionMode) store.clearPageSelection()
+  else store.pageSelectionMode = true
 }
 
 </script>
@@ -141,7 +168,7 @@ async function remove(pageId: string) {
       <div class="mobile-home-brand">
         <AppIcon class="mobile-home-mark" :size="28" />
         <div class="mobile-home-brand-text">
-          <strong>{{ store.workspace?.name ?? '我的知识库' }}</strong>
+          <strong>{{ store.activeView?.title ?? store.workspace?.name ?? '我的知识库' }}</strong>
           <small>{{ activePageCount }} 个页面</small>
         </div>
       </div>
@@ -152,6 +179,7 @@ async function remove(pageId: string) {
     </header>
 
     <nav class="mobile-home-nav" aria-label="快捷入口">
+      <button v-if="store.activeView" type="button" @click="store.setActiveView(null)">全部页面</button>
       <button type="button" @click="store.openRecent()">最近</button>
       <button type="button" @click="store.openFavorites()">收藏</button>
       <button type="button" @click="store.openTags()">标签</button>
@@ -159,15 +187,24 @@ async function remove(pageId: string) {
     </nav>
 
     <div class="mobile-home-section-head">
-      <span>页面树</span>
+      <span>{{ store.activeView ? '视图页面' : '页面树' }}</span>
       <div class="mobile-home-section-actions">
+        <button v-if="store.activeView && canEditActiveView" type="button" aria-label="加入已有页面" title="加入已有页面" @click="store.openViewPagePicker(store.activeView.id)">加入</button>
+        <button type="button" :aria-pressed="store.pageSelectionMode" aria-label="选择多个页面" @click="toggleSelection">{{ store.pageSelectionMode ? '完成' : '选择' }}</button>
         <button type="button" :disabled="store.reloading" title="同步" @click="reloadPages">{{ store.reloading ? '…' : '↻' }}</button>
-        <button type="button" aria-label="新建加密页面" title="新建加密 Markdown 页面" @click="store.openEncryptedPage()">🔒</button>
-        <button type="button" title="新建页面" :disabled="creating" @click="createPage">{{ creating ? '…' : '＋' }}</button>
+        <button v-if="canEditActiveView" type="button" aria-label="新建加密页面" title="新建加密 Markdown 页面" @click="store.openEncryptedPage()">🔒</button>
+        <button v-if="canEditActiveView" type="button" :title="store.activeView ? '新建页面并收入视图' : '新建页面'" :disabled="creating" @click="createPage">{{ creating ? '…' : '＋' }}</button>
       </div>
     </div>
 
-    <p class="mobile-home-tree-hint">左滑页面可编辑；按住 ◇ 拖动调整层级</p>
+    <div v-if="store.pageSelectionMode" class="mobile-view-selection" aria-label="已选页面操作">
+      <span>已选 {{ store.selectedPageIds.length }} 页</span>
+      <button type="button" :disabled="!store.selectedPageIds.length || !canCollectSelection" @click="store.openViewPicker([...store.selectedPageIds])">加入视图</button>
+      <button type="button" :disabled="!store.selectedPageIds.length || !canCollectSelection" @click="store.createViewFromPages([...store.selectedPageIds])">创建视图</button>
+      <button v-if="store.activeView && canEditActiveView" type="button" :disabled="!store.selectedPageIds.length" @click="store.excludePagesFromView([...store.selectedPageIds])">移出视图</button>
+      <button type="button" @click="store.clearPageSelection()">取消</button>
+    </div>
+    <p v-else class="mobile-home-tree-hint">{{ store.activeView ? (canEditActiveView ? '左滑可移出视图，原页面仍保留' : '只读视图；左滑可定位原页面') : '左滑页面可编辑；按住 ◇ 拖动调整层级' }}</p>
 
     <p v-if="createError" class="mobile-home-error" role="alert">
       {{ createError }}
@@ -183,6 +220,7 @@ async function remove(pageId: string) {
       aria-label="页面树"
     >
       <div
+        v-if="!store.activeView && !store.pageSelectionMode"
         class="top-level-drop-zone mobile-top-level-drop-zone"
         :class="{ visible: topLevelDragOver }"
       >拖到这里设为顶层页面</div>
@@ -202,11 +240,14 @@ async function remove(pageId: string) {
         @move="move"
         @reorder="reorder"
       />
-      <p v-if="!store.tree.length" class="mobile-home-empty">还没有页面。点右下角 ＋ 新建，或先在设置里添加工作区。</p>
+      <p v-if="!store.tree.length" class="mobile-home-empty">
+        <template v-if="store.activeView">视图里还没有页面。<template v-if="canEditActiveView"><button type="button" @click="store.openViewPagePicker(store.activeView.id)">加入已有页面</button>，或点 ＋ 新建。</template></template>
+        <template v-else>还没有页面。点右下角 ＋ 新建，或先在设置里添加工作区。</template>
+      </p>
     </div>
     </div>
 
-    <button type="button" class="mobile-home-fab" aria-label="新建页面" :disabled="creating" @click="createPage">{{ creating ? '…' : '＋' }}</button>
+    <button v-if="!store.pageSelectionMode && canEditActiveView" type="button" class="mobile-home-fab" :aria-label="store.activeView ? '新建页面并收入视图' : '新建页面'" :disabled="creating" @click="createPage">{{ creating ? '…' : '＋' }}</button>
 
     <div v-if="renamePageId" class="mobile-sheet-backdrop" @click="renamePageId = null">
       <section class="mobile-sheet" role="dialog" aria-modal="true" aria-label="重命名页面" @click.stop>
@@ -229,3 +270,10 @@ async function remove(pageId: string) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.mobile-view-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 16px 8px; color: var(--text-secondary); font-size: 13px; }
+.mobile-view-selection span { margin-right: auto; }
+.mobile-view-selection button, .mobile-home-empty button { border: 1px solid var(--border); border-radius: 5px; padding: 5px 8px; color: var(--text); background: var(--bg-muted); font: inherit; }
+.mobile-view-selection button:disabled { opacity: .45; }
+</style>

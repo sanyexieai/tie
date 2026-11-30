@@ -20,6 +20,7 @@ struct Manifest {
     reviews: Vec<ResourceVersion>,
     assets: Vec<ResourceVersion>,
     files: Vec<ResourceVersion>,
+    #[serde(default)] views: Option<Vec<ResourceVersion>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -31,6 +32,7 @@ struct Versions {
     reviews: BTreeMap<String, String>,
     assets: BTreeMap<String, String>,
     files: BTreeMap<String, String>,
+    #[serde(default)] views: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -46,6 +48,7 @@ struct LocalIndex {
     reviews: BTreeMap<String, String>,
     assets: BTreeMap<String, String>,
     files: BTreeMap<String, String>,
+    #[serde(default)] views: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -56,6 +59,8 @@ struct SyncIndex {
     local: LocalIndex,
     #[serde(default)] remote_asset_files: crate::resources_sync::AssetVersions,
     #[serde(default)] conflicts: BTreeMap<String, Option<PageProtectionConflict>>,
+    #[serde(default)] view_conflicts: BTreeSet<String>,
+    #[serde(default)] views_supported: bool,
 }
 
 fn target_key(target: &BackendTarget) -> String {
@@ -79,7 +84,7 @@ fn save_index(root: &Path, index: &SyncIndex) -> Result<(), String> {
     fs::rename(pending, path).map_err(|error| error.to_string())
 }
 
-fn stamp(path: &Path) -> Result<Option<String>, String> {
+pub(super) fn stamp(path: &Path) -> Result<Option<String>, String> {
     let metadata = match fs::metadata(path) {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -171,6 +176,12 @@ fn scan_local(ws: &LocalWorkspace, previous: &LocalIndex) -> Result<LocalIndex, 
             if let Some(version) = stamp(&path)? { result.reviews.insert(id.to_owned(), version); }
         }
     }
+    for path in entries(&root.join(".tie/views"))? {
+        let Some(id) = path.file_stem().and_then(|name| name.to_str()) else { continue };
+        if path.extension().and_then(|value| value.to_str()) == Some("json") && view_id(id) {
+            if let Some(version) = stamp(&path)? { result.views.insert(id.to_owned(), version); }
+        }
+    }
     for (directory, prefix, target) in [
         (".tie/assets", "pg_", &mut result.assets),
         (".tie/files", "file_", &mut result.files),
@@ -183,8 +194,12 @@ fn scan_local(ws: &LocalWorkspace, previous: &LocalIndex) -> Result<LocalIndex, 
     Ok(result)
 }
 
-fn changed_ids<T: PartialEq>(before: &BTreeMap<String, T>, after: &BTreeMap<String, T>) -> BTreeSet<String> {
+pub(super) fn changed_ids<T: PartialEq>(before: &BTreeMap<String, T>, after: &BTreeMap<String, T>) -> BTreeSet<String> {
     before.keys().chain(after.keys()).filter(|id| before.get(*id) != after.get(*id)).cloned().collect()
+}
+
+fn view_id(id: &str) -> bool {
+    id.strip_prefix("view_").is_some_and(|value| value.len() == 16 && value.chars().all(|character| character.is_ascii_hexdigit()))
 }
 
 fn fetch_manifest(client: &reqwest::blocking::Client, target: &BackendTarget, token: &str, previous: &SyncIndex) -> Result<Option<Manifest>, String> {
@@ -206,13 +221,19 @@ fn fetch_manifest(client: &reqwest::blocking::Client, target: &BackendTarget, to
             return Err("增量同步资源清单无效".into());
         }
     }
+    if let Some(views) = &manifest.views {
+        let mut ids = HashSet::new();
+        if views.iter().any(|item| !view_id(&item.id) || item.version.is_empty() || !ids.insert(&item.id)) {
+            return Err("增量同步视图清单无效".into());
+        }
+    }
     Ok(Some(manifest))
 }
 
 impl Manifest {
     fn versions(&self) -> Versions {
         let map = |entries: &[ResourceVersion]| entries.iter().map(|item| (item.id.clone(), item.version.clone())).collect();
-        Versions { pages: map(&self.pages), reviews: map(&self.reviews), assets: map(&self.assets), files: map(&self.files) }
+        Versions { pages: map(&self.pages), reviews: map(&self.reviews), assets: map(&self.assets), files: map(&self.files), views: self.views.as_ref().map(|views| map(views)).unwrap_or_default() }
     }
 }
 
@@ -244,7 +265,9 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
     let mut local_index = scan_local(ws, &old.local)?;
     let manifest = fetch_manifest(&client, target, token, &old)?;
     let revision = manifest.as_ref().map(|value| value.revision.clone()).unwrap_or_else(|| old.revision.clone());
-    let remote_index = manifest.as_ref().map(Manifest::versions).unwrap_or_else(|| old.remote.clone());
+    let views_supported = manifest.as_ref().map(|value| value.views.is_some()).unwrap_or(old.views_supported);
+    let mut remote_index = manifest.as_ref().map(Manifest::versions).unwrap_or_else(|| old.remote.clone());
+    if !views_supported { remote_index.views = old.remote.views.clone(); }
     let local_page_changes = changed_ids(&old.local.pages, &local_index.pages);
     let mut page_ids = local_page_changes.clone();
     page_ids.extend(changed_ids(&old.remote.pages, &remote_index.pages));
@@ -256,7 +279,7 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
     let remote_file_changes = changed_ids(&old.remote.files, &remote_index.files);
     let mut files = local_file_changes.clone();
     files.extend(remote_file_changes.iter().cloned());
-    let changed = !page_ids.is_empty() || !assets.is_empty() || !reviews.is_empty() || !files.is_empty();
+    let mut changed = !page_ids.is_empty() || !assets.is_empty() || !reviews.is_empty() || !files.is_empty();
     let mut cursor = read_cursor(ws.root())?;
     let mut conflicts = old.conflicts.clone();
     let mut changed_pages = BTreeMap::new();
@@ -356,16 +379,27 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
         if exchange_reviews(&client, target, token, ws.root(), id)? { review_page_ids.push(id.clone()); }
         report_progress(observe, BackendSyncStage::Reviews, index + 1, reviews.len());
     }
+    let view_result = if views_supported {
+        views::sync_views(&client, target, token, ws, views::ViewSyncState {
+            previous_local: &old.local.views, previous_remote: &old.remote.views,
+            local: &mut local_index.views, remote: &mut remote_index.views,
+            conflicts: &old.view_conflicts, first_sync: !old.views_supported,
+        })?
+    } else { views::ViewSyncResult { conflicts: old.view_conflicts.clone(), ..Default::default() } };
+    changed |= !view_result.ids.is_empty();
+    pushed += view_result.pushed;
+    pulled += view_result.pulled;
     let local_versions = LocalVersions {
         pages: local_index.pages.iter().map(|(id, page)| Ok((id.clone(), serde_json::to_string(page).map_err(|error| error.to_string())?))).collect::<Result<_, String>>()?,
-        reviews: local_index.reviews.clone(), assets: local_index.assets.clone(), files: local_index.files.clone(),
+        reviews: local_index.reviews.clone(), assets: local_index.assets.clone(), files: local_index.files.clone(), views: local_index.views.clone(),
     };
     write_cursor(ws.root(), &cursor)?;
-    save_index(ws.root(), &SyncIndex { target: target_key(target), revision, remote: remote_index, local: local_index, remote_asset_files, conflicts: conflicts.clone() })?;
+    save_index(ws.root(), &SyncIndex { target: target_key(target), revision, remote: remote_index, local: local_index, remote_asset_files, conflicts: conflicts.clone(), view_conflicts: view_result.conflicts.clone(), views_supported })?;
     let protection_conflicts: Vec<_> = conflicts.values().filter_map(Clone::clone).collect();
     let message = if !protection_conflicts.is_empty() { "[PROTECTION_REQUIRED] 本地与服务器的页面保护状态不同，请解锁并对齐保护状态后重试同步".to_owned() }
-        else if !conflicts.is_empty() { "本地与服务器内容存在冲突，已保留两边版本".to_owned() } else { String::new() };
-    Ok(BackendSyncReport { mode: if conflicts.is_empty() { "synced" } else { "conflict" }.into(), message, peer: "backend".into(), url: target.url.clone(), workspace_id: target.workspace_id.clone(), pushed, pulled, conflicts: conflicts.keys().cloned().collect(), protection_conflicts, user_email: String::new(), changed, changed_pages: changed_pages.into_values().collect(), removed_page_ids, review_page_ids, asset_page_ids, file_ids, local_versions: Some(local_versions) })
+        else if !conflicts.is_empty() { "本地与服务器内容存在冲突，已保留两边版本".to_owned() }
+        else if !view_result.conflicts.is_empty() { "本地与服务器的视图都已修改，已保留两边版本".to_owned() } else { String::new() };
+    Ok(BackendSyncReport { mode: if conflicts.is_empty() && view_result.conflicts.is_empty() { "synced" } else { "conflict" }.into(), message, peer: "backend".into(), url: target.url.clone(), workspace_id: target.workspace_id.clone(), pushed, pulled, conflicts: conflicts.keys().cloned().collect(), protection_conflicts, user_email: String::new(), changed, changed_pages: changed_pages.into_values().collect(), removed_page_ids, review_page_ids, asset_page_ids, file_ids, view_ids: view_result.ids, view_conflicts: view_result.conflicts.into_iter().collect(), local_versions: Some(local_versions) })
 }
 
 #[cfg(test)]
@@ -378,15 +412,20 @@ pub(crate) fn fixture_response(root: &Path, request: &str) -> Option<(u16, Vec<u
         let local = scan_local(&ws, &LocalIndex::default()).unwrap();
         let page_versions: BTreeMap<_, _> = local.pages.iter().map(|(id, file)| (id.clone(), serde_json::to_string(file).unwrap())).collect();
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_string(&(&page_versions, &local.reviews, &local.assets, &local.files)).unwrap().hash(&mut hash);
+        serde_json::to_string(&(&page_versions, &local.reviews, &local.assets, &local.files, &local.views)).unwrap().hash(&mut hash);
         let revision = format!("{:x}", hash.finish());
         if path.split_once("?revision=").is_some_and(|(_, previous)| previous == revision) { return Some((304, Vec::new())); }
         let entries = |values: &BTreeMap<String, String>| values.iter().map(|(id, version)| json!({ "id": id, "version": version })).collect::<Vec<_>>();
-        return Some((200, serde_json::to_vec(&json!({ "version": 1, "revision": revision, "pages": entries(&page_versions), "reviews": entries(&local.reviews), "assets": entries(&local.assets), "files": entries(&local.files) })).unwrap()));
+        return Some((200, serde_json::to_vec(&json!({ "version": 1, "revision": revision, "pages": entries(&page_versions), "reviews": entries(&local.reviews), "assets": entries(&local.assets), "files": entries(&local.files), "views": entries(&local.views) })).unwrap()));
     }
     let pieces: Vec<_> = path.trim_start_matches('/').split('/').collect();
     if let ["pages", id] = pieces.as_slice() {
         return Some(match ws.get_by_id(id).unwrap() { Some(page) => (200, serde_json::to_vec(&page).unwrap()), None => (404, b"{}".to_vec()) });
+    }
+    if let ["views", id] = pieces.as_slice() {
+        return Some(match ws.list_views().unwrap().into_iter().find(|view| view.id == *id) {
+            Some(view) => (200, serde_json::to_vec(&view).unwrap()), None => (404, b"{}".to_vec()),
+        });
     }
     None
 }
@@ -414,6 +453,11 @@ mod tests {
             let parts: Vec<_> = request.split_whitespace().collect();
             let path: Vec<_> = parts[1].split('?').next().unwrap().trim_start_matches('/').split('/').collect();
             match path.as_slice() {
+                ["views", id] => {
+                    let ws = LocalWorkspace::open(&root, Some("src_test")).unwrap();
+                    if parts[0] == "DELETE" { ws.delete_view(id).unwrap(); (204, Vec::new()) }
+                    else { (200, serde_json::to_vec(&ws.replicate_view(serde_json::from_slice(body).unwrap()).unwrap()).unwrap()) }
+                }
                 ["pages", _id] if parts[0] == "PUT" => {
                     let saved = tie_local::changes::with_change_context(tie_local::changes::current_origin(), None, true,
                         || save_page_to_root(&root, serde_json::from_slice(body).unwrap(), None)).unwrap();
@@ -540,6 +584,67 @@ mod tests {
         assert!(sync(&target, "", &local, "test", &mut |_| {}).unwrap_err().contains("更新后台"));
         assert_eq!(fs::read(local.root().join("pages/pg_local.md")).unwrap(), before);
         assert!(!local.root().join(INDEX_FILE).exists());
+        drop(server); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn views_sync_members_and_deletions_without_changing_pages_or_overwriting_conflicts() {
+        let (dir, local, remote) = setup();
+        for id in ["pg_first", "pg_second"] { write(&local, id, "original page body", "2026-01-01T00:00:00Z"); }
+        let definition: tie_local::ViewDefinition = serde_json::from_value(json!({ "id": "", "title": "Related projects", "anchors": [], "pins": ["pg_first", "pg_second"] })).unwrap();
+        let saved = local.save_view(definition).unwrap();
+        let (server, target, requests) = serve(&remote);
+        settle(&target, &local);
+        let original = serde_json::to_value(local.get_by_id("pg_second").unwrap().unwrap()).unwrap();
+        remote.update_view_members(&saved.id, tie_local::ViewMembersPatch { exclude: vec!["pg_second".into()], ..Default::default() }).unwrap();
+        let pulled = align(&target, &local);
+        assert_eq!(pulled.view_ids, [saved.id.clone()]);
+        assert_eq!(local.list_views().unwrap()[0].excluded_pages, ["pg_second"]);
+        assert_eq!(serde_json::to_value(local.get_by_id("pg_second").unwrap().unwrap()).unwrap(), original);
+        settle(&target, &local);
+        local.update_view_members(&saved.id, tie_local::ViewMembersPatch { add: vec!["pg_second".into()], ..Default::default() }).unwrap();
+        align(&target, &local);
+        assert_eq!(remote.list_views().unwrap()[0].excluded_pages, ["pg_second"]);
+        settle(&target, &local);
+        local.update_view_members(&saved.id, tie_local::ViewMembersPatch { notes: BTreeMap::from([("pg_first".into(), "local note".into())]), ..Default::default() }).unwrap();
+        remote.update_view_members(&saved.id, tie_local::ViewMembersPatch { notes: BTreeMap::from([("pg_second".into(), "remote note".into())]), ..Default::default() }).unwrap();
+        let conflict = align(&target, &local);
+        assert_eq!(conflict.view_conflicts, [saved.id.clone()]);
+        assert!(conflict.conflicts.is_empty());
+        assert_eq!(local.list_views().unwrap()[0].notes.get("pg_first").unwrap(), "local note");
+        assert_eq!(remote.list_views().unwrap()[0].notes.get("pg_second").unwrap(), "remote note");
+        requests.lock().unwrap().clear();
+        let idle = align(&target, &local);
+        assert!(!idle.changed);
+        assert_eq!(idle.view_conflicts, [saved.id.clone()]);
+        assert!(requests.lock().unwrap().iter().all(|request| request.starts_with("GET /sync/manifest")));
+        local.save_view(remote.list_views().unwrap().remove(0)).unwrap();
+        assert!(align(&target, &local).view_conflicts.is_empty());
+        settle(&target, &local);
+        remote.delete_view(&saved.id).unwrap();
+        align(&target, &local);
+        assert!(local.list_views().unwrap().is_empty());
+        let empty: tie_local::ViewDefinition = serde_json::from_value(json!({ "id": "", "title": "Empty view" })).unwrap();
+        let empty = local.save_view(empty).unwrap();
+        settle(&target, &local);
+        local.delete_view(&empty.id).unwrap();
+        align(&target, &local);
+        assert!(remote.list_views().unwrap().is_empty());
+        assert_eq!(serde_json::to_value(local.get_by_id("pg_second").unwrap().unwrap()).unwrap(), original);
+        drop(server); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_without_views_preserves_local_views() {
+        let (dir, local, _) = setup();
+        let saved = local.save_view(serde_json::from_value(json!({ "id": "", "title": "Offline view" })).unwrap()).unwrap();
+        let server = crate::test_http::Server::start(|request, _| {
+            assert!(request.starts_with("GET /api/v1/workspaces/ws_test/sync/manifest"));
+            (200, serde_json::to_vec(&json!({ "version": 1, "revision": "legacy", "pages": [], "reviews": [], "assets": [], "files": [] })).unwrap())
+        });
+        let target = BackendTarget { url: server.url.clone(), workspace_id: "ws_test".into() };
+        for _ in 0..2 { assert!(align(&target, &local).view_ids.is_empty()); }
+        assert_eq!(local.list_views().unwrap(), [saved]);
         drop(server); fs::remove_dir_all(dir).unwrap();
     }
 

@@ -125,6 +125,41 @@ test('real desktop sync reads only changed resources and leaves idle conflicts m
     assert.equal(await (await fetch(`${endpoint}${asset}`, { headers: { authorization: `Bearer ${token}` } })).text(), 'asset-local-update')
     await settle()
 
+    const related = await remoteTool('tie_view_save', { title: 'Related projects', anchors: [], pins: ['pg_incremental_a', 'pg_incremental_b'] })
+    requests.length = 0
+    const viewPull = await sync()
+    assert.deepEqual(viewPull.viewIds, [related.id])
+    assert.deepEqual(viewPull.changedPages, [])
+    const localView = path.join(local, '.tie/views', `${related.id}.json`)
+    assert.equal(JSON.parse(fs.readFileSync(localView, 'utf8')).title, related.title)
+    await settle()
+    await request(`${base}/views/${related.id}/members`, { exclude: ['pg_incremental_b'] }, 'PATCH')
+    await sync()
+    assert.deepEqual(JSON.parse(fs.readFileSync(localView, 'utf8')).excludedPages, ['pg_incremental_b'])
+    await settle()
+    await run(['--workspace', local, 'view', 'update', '--id', related.id, '--patch-json', JSON.stringify({ add: ['pg_incremental_b'], notes: { pg_incremental_a: 'Local optional reference' } })])
+    await sync()
+    const retained = await request(`${base}/views/${related.id}`, undefined, 'GET')
+    assert.deepEqual(retained.excludedPages, ['pg_incremental_b'])
+    assert.equal(retained.notes.pg_incremental_a, 'Local optional reference')
+    await settle()
+    await request(`${base}/views/${related.id}`, undefined, 'DELETE')
+    assert.deepEqual((await sync()).viewIds, [related.id])
+    assert.equal(fs.existsSync(localView), false)
+    assert.ok(!requests.some((entry) => entry.endsWith('/pages')), 'view changes must not enumerate or mutate original pages')
+    await settle()
+
+    const offlineWrite = await run(['--workspace', local, 'write', '--title', 'Removed offline reference', '--markdown', 'Never uploaded'])
+    const offlinePage = offlineWrite.page || offlineWrite
+    const legacyView = await run(['--workspace', local, 'view', 'save', '--title', 'Existing offline view', '--anchor', offlinePage.id,
+      '--pin', offlinePage.id, '--exclude', offlinePage.id, '--exclude-page', offlinePage.id, '--notes-json', JSON.stringify({ [offlinePage.id]: 'Keep the original selection' })])
+    await run(['--workspace', local, 'purge', offlinePage.id, '--force'])
+    const firstUpload = await sync()
+    assert.ok(firstUpload.viewIds.includes(legacyView.id))
+    assert.deepEqual(await request(`${base}/views/${legacyView.id}`, undefined, 'GET'), legacyView,
+      'the first upload of an existing view must preserve missing anchors, pins, exclusions and notes')
+    await settle()
+
     const latest = await request(`${base}/pages/pg_incremental_b`, undefined, 'GET')
     await request(`${base}/pages/pg_incremental_b/signals`, { id: 'op_incremental', opinionKind: 'correction', body: 'fixture-discussion-only', baseUpdatedAt: latest.updatedAt })
     requests.length = 0

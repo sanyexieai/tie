@@ -31,7 +31,8 @@ import { fileURLToPath } from 'node:url'
 import { assertResourceId } from './resource-id.js'
 import { mountVault } from './vault-routes.js'
 import { readPageProtection, replacePageProtection } from './page-protection.js'
-import { workspaceAssetVersions, workspaceSyncManifest } from './sync-manifest.js'
+import { workspaceAssetVersions, workspaceSyncManifest, workspaceViewVersion } from './sync-manifest.js'
+import { deleteWorkspaceView, getWorkspaceView, listWorkspaceViews, saveWorkspaceView, updateWorkspaceViewMembers } from './workspace-views.js'
 import { allows, memberRole, presentWorkspace, workspaceKind } from './access.js'
 import {
   SHARE_ROLES, addShareMember, assertSharedDelete, assertSharedWrite, deleteShare, deleteWorkspaceShares, getShare,
@@ -337,6 +338,68 @@ app.get('/api/v1/workspaces/:workspaceId/sync/manifest', auth, (req, res) => {
     const manifest = workspaceSyncManifest(workspace.id)
     if (revision === manifest.revision) return res.status(304).end()
     res.json(manifest)
+  } catch (error) { handleError(res, error) }
+})
+
+app.param('viewId', (_req, res, next, value) => {
+  if (!/^view_[a-fA-F0-9]{16}$/.test(value)) return res.status(400).json({ message: '视图 id 不合法' })
+  next()
+})
+
+app.get('/api/v1/workspaces/:workspaceId/views', auth, async (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'reader')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  res.set('Cache-Control', 'no-store')
+  try { res.json(await listWorkspaceViews(workspace.id)) }
+  catch (error) { handleError(res, error) }
+})
+
+app.post('/api/v1/workspaces/:workspaceId/views', auth, async (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'editor')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  try {
+    const saved = await saveWorkspaceView(workspace.id, req.body)
+    res.set('ETag', JSON.stringify(workspaceViewVersion(workspace.id, saved.id))).status(201).json(saved)
+  }
+  catch (error) { handleError(res, error) }
+})
+
+app.get('/api/v1/workspaces/:workspaceId/views/:viewId', auth, async (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'reader')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  res.set('Cache-Control', 'no-store')
+  try {
+    const view = await getWorkspaceView(workspace.id, req.params.viewId)
+    res.set('ETag', JSON.stringify(workspaceViewVersion(workspace.id, view.id))).json(view)
+  }
+  catch (error) { handleError(res, error) }
+})
+
+app.put('/api/v1/workspaces/:workspaceId/views/:viewId', auth, async (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'editor')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  try {
+    const saved = await saveWorkspaceView(workspace.id, req.body, req.params.viewId, req.headers['if-match'], req.headers['if-none-match'], req.headers['x-tie-view-replication'] === '1')
+    res.set('ETag', JSON.stringify(workspaceViewVersion(workspace.id, saved.id))).json(saved)
+  } catch (error) { handleError(res, error) }
+})
+
+app.patch('/api/v1/workspaces/:workspaceId/views/:viewId/members', auth, async (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'editor')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  try {
+    const saved = await updateWorkspaceViewMembers(workspace.id, req.params.viewId, req.body)
+    res.set('ETag', JSON.stringify(workspaceViewVersion(workspace.id, saved.id))).json(saved)
+  }
+  catch (error) { handleError(res, error) }
+})
+
+app.delete('/api/v1/workspaces/:workspaceId/views/:viewId', auth, async (req, res) => {
+  const workspace = findWorkspace(req.params.workspaceId, req.user.sub, 'editor')
+  if (!workspace) return res.status(404).json({ message: '工作区不存在' })
+  try {
+    await deleteWorkspaceView(workspace.id, req.params.viewId, req.headers['if-match'])
+    res.status(204).end()
   } catch (error) { handleError(res, error) }
 })
 

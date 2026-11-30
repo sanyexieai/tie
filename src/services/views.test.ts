@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Page } from '@/types'
-import { renamedView, resolveView, withAnchor, withoutAnchor, withScope, type ViewDefinition } from '@/services/views'
+import { patchViewMembers, renamedView, resolveView, withAnchor, withoutAnchor, withScope, type ViewDefinition } from '@/services/views'
 
 function page(id: string, title: string, parentId: string | null, markdown: string): Page {
   return {
@@ -46,7 +46,7 @@ describe('resolveView', () => {
 })
 
 describe('view edits', () => {
-  it('renames, adds an anchor, and keeps one anchor', () => {
+  it('renames, adds an anchor, and permits an empty collection', () => {
     const original = view(['plan'])
     expect(renamedView(original, ' 评审 ').title).toBe('评审')
     expect(() => renamedView(original, '   ')).toThrow(/1 到 80/)
@@ -55,8 +55,37 @@ describe('view edits', () => {
     expect(added.pins).toEqual([])
     expect(added.excludes).toEqual([])
     expect(withoutAnchor(added, 'note').anchors).toEqual(['plan'])
-    expect(() => withoutAnchor(original, 'plan')).toThrow('视图至少需要一个锚点页面')
+    expect(withoutAnchor(original, 'plan').anchors).toEqual([])
     expect(withScope(original, { includeSubtree: false, linkDepth: 9 }).linkDepth).toBe(4)
     expect(withScope(original, { includeSubtree: false, linkDepth: 9 }).includeSubtree).toBe(false)
+  })
+
+  it('collects unrelated pages without anchors or explanations', () => {
+    const collection = patchViewMembers(view([], { includeSubtree: false, linkDepth: 0 }), { add: ['plan', 'pin', 'plan'] })
+    expect(resolveView(pages, collection)).toEqual([
+      { id: 'plan', title: '方案', reason: 'pin' },
+      { id: 'pin', title: '固定', reason: 'pin' },
+    ])
+    expect(resolveView(pages, view([]))).toEqual([])
+  })
+
+  it('excludes only a page while its children remain, and restores the original pin', () => {
+    const original = view(['plan'], { pins: ['plan'] })
+    const excluded = patchViewMembers(original, { exclude: ['plan'] })
+    expect(resolveView(pages, excluded).map((item) => item.id)).not.toContain('plan')
+    expect(resolveView(pages, excluded).map((item) => item.id)).toContain('child')
+    expect(excluded.pins).toEqual(['plan'])
+    expect(resolveView(pages, patchViewMembers(excluded, { add: ['plan'] })).some((item) => item.id === 'plan')).toBe(false)
+    expect(resolveView(pages, patchViewMembers(excluded, { restore: ['plan'] })).some((item) => item.id === 'plan')).toBe(true)
+    expect(resolveView(pages, patchViewMembers(original, { excludeSubtrees: ['plan'] })).map((item) => item.id)).not.toContain('child')
+  })
+
+  it('keeps rule members after unpinning, and stores notes only when supplied', () => {
+    const original = view(['plan'], { pins: ['child', 'pin'] })
+    const updated = patchViewMembers(original, { unpin: ['child'], notes: { child: '可参考冲突处理', pin: '' } })
+    expect(updated.pins).toEqual(['pin'])
+    expect(resolveView(pages, updated).find((item) => item.id === 'child')).toEqual({ id: 'child', title: '子页', reason: 'subtree', note: '可参考冲突处理' })
+    expect(updated.notes).not.toHaveProperty('pin')
+    expect(original.pins).toEqual(['child', 'pin'])
   })
 })
