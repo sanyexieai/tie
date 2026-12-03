@@ -11,6 +11,8 @@ mod ai_cli;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod codex_mcp;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod agent_mcp_probe;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod credentials;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop;
@@ -220,6 +222,8 @@ pub fn run() {
             codex_mcp::agent_mcp_status,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             codex_mcp::configure_agent_mcp,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            codex_mcp::verify_agent_mcp,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             codex_mcp::set_mcp_source_path,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

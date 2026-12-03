@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import type { McpVerification } from '@/services/mcp-connection'
 
 export type AgentClientId = 'codex' | 'cursor' | 'claude'
 
@@ -10,6 +11,11 @@ export interface AgentClientStatus {
   workspacePath: string | null
   configPath: string
   error: string | null
+  mode?: 'http' | 'local' | null
+  backupAvailable?: boolean
+  detected?: boolean
+  restartRequired?: boolean
+  fallbackRequired?: boolean
 }
 
 export interface AgentMcpStatus {
@@ -17,6 +23,7 @@ export interface AgentMcpStatus {
   serverPath: string | null
   mcpError: string | null
   clients: AgentClientStatus[]
+  verification?: McpVerification | null
 }
 
 export interface SkillConnection {
@@ -92,9 +99,27 @@ export async function fetchAgentMcpStatus(): Promise<AgentMcpStatus | null> {
   return invoke<AgentMcpStatus>('agent_mcp_status')
 }
 
-export async function configureAgentMcp(workspacePath: string, clients: AgentClientId[], mcpUrl?: string | null): Promise<AgentMcpStatus> {
+export interface AgentMcpConnectionInput {
+  mode: 'http' | 'local'
+  workspacePath?: string | null
+  mcpUrl?: string | null
+  token?: string | null
+  workspaceId?: string | null
+  fallbackConfirmed?: boolean
+}
+
+export async function configureAgentMcp(
+  workspacePath: string | null, clients: AgentClientId[], mcpUrl?: string | null,
+  options?: Omit<AgentMcpConnectionInput, 'workspacePath' | 'mcpUrl'>,
+): Promise<AgentMcpStatus> {
   const url = mcpUrl?.trim()
-  return invoke<AgentMcpStatus>('configure_agent_mcp', { workspacePath, clients, mcpUrl: url || null })
+  return invoke<AgentMcpStatus>('configure_agent_mcp', {
+    workspacePath, clients, mcpUrl: url || null, ...options,
+  })
+}
+
+export async function verifyAgentMcp(input: AgentMcpConnectionInput): Promise<McpVerification> {
+  return invoke<McpVerification>('verify_agent_mcp', { ...input })
 }
 
 export async function setMcpSourcePath(path: string): Promise<AgentMcpStatus> {

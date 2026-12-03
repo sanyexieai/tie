@@ -8,7 +8,7 @@ fn request(ws: &LocalWorkspace, name: &str, args: Value) -> Value {
     command.args(["--workspace", ws.root().to_str().unwrap(), "mcp"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .env("TIE_APP_DATA", ws.root().join("app-data"));
-    for name in ["TIE_SOURCE_ID", "TIE_MCP_URL", "TIE_MCP_TOKEN", "TIE_MCP_TOKEN_FILE", "TIE_MCP_WORKSPACE", "TIE_MCP_VIA", "TIE_PAGE_PROTECTION_INTERNAL"] { command.env_remove(name); }
+    for name in ["TIE_SOURCE_ID", "TIE_MCP_URL", "TIE_MCP_TOKEN", "TIE_MCP_TOKEN_FILE", "TIE_MCP_WORKSPACE", "TIE_MCP_VIA", "TIE_MCP_LOCAL_ONLY", "TIE_PAGE_PROTECTION_INTERNAL"] { command.env_remove(name); }
     let mut child = command.spawn().unwrap();
     writeln!(child.stdin.take().unwrap(), "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } })).unwrap();
     let output = child.wait_with_output().unwrap();

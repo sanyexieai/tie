@@ -11,7 +11,7 @@ fn tool_result(response: &Value) -> Value {
 fn mcp_process(directory: &Path, workspace: &Path) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tie-cli"));
     command.arg("mcp").current_dir(directory).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    for key in ["TIE_SOURCE_ID", "TIE_MCP_URL", "TIE_MCP_TOKEN", "TIE_MCP_TOKEN_FILE", "TIE_MCP_WORKSPACE", "TIE_MCP_VIA"] {
+    for key in ["TIE_SOURCE_ID", "TIE_MCP_URL", "TIE_MCP_TOKEN", "TIE_MCP_TOKEN_FILE", "TIE_MCP_WORKSPACE", "TIE_MCP_VIA", "TIE_MCP_LOCAL_ONLY"] {
         command.env_remove(key);
     }
     command.env("TIE_WORKSPACE", workspace).env("TIE_APP_DATA", directory.join("app-data"));

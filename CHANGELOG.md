@@ -2,6 +2,13 @@
 
 All notable changes to Tie are documented in this file.
 
+## [1.0.77] - 2026-12-03
+
+- Agent 接入按云端已登录、本地使用、未安装 Tie 三种状态生成配置，支持 Codex、Cursor 和 Claude Code 的一键检查配置及复制接入提示词。
+- 云端正常时直接使用 HTTP MCP，并按设备、客户端和工作区维护独立授权；保留同工作区本地备用，云端异常切换本地前必须确认，恢复云端前先同步本地修改并处理冲突。
+- 配置后实际验证 MCP 握手、工具、通道、工作区和页面读取；区分配置写入、服务验证与 Agent 当前会话验收，纯 HTTP 接入无需本机 CLI，令牌不进入提示词。
+- Codex 配置改为语义更新 TOML，保留其他 MCP 与注释；配置失败恢复原文件并清理新签发授权。
+
 ## [1.0.76] - 2026-11-30
 
 - 侧栏分组标题、页数和操作保持单行；空间不足时将操作收入“⋯”菜单，拉宽后自动恢复按钮显示。
@@ -375,7 +382,8 @@ All notable changes to Tie are documented in this file.
 - Express backend with JWT auth, workspace pages, S3 providers, and AI tag suggestions.
 - Unit tests for sync merge, attachments, transfer policy, and sync queue.
 
-[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.76...HEAD
+[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.77...HEAD
+[1.0.77]: https://github.com/sanyexieai/tie/releases/tag/v1.0.77
 [1.0.76]: https://github.com/sanyexieai/tie/releases/tag/v1.0.76
 [1.0.75]: https://github.com/sanyexieai/tie/releases/tag/v1.0.75
 [1.0.74]: https://github.com/sanyexieai/tie/releases/tag/v1.0.74

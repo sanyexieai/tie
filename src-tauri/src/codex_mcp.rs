@@ -1,4 +1,5 @@
 use serde::Serialize;
+use crate::agent_mcp_probe::{self, McpVerification};
 use serde_json::{json, Map, Value};
 use std::{
     fs,
@@ -58,6 +59,11 @@ pub struct AgentClientStatus {
     pub workspace_path: Option<String>,
     pub config_path: String,
     pub error: Option<String>,
+    pub mode: Option<String>,
+    pub backup_available: bool,
+    pub detected: bool,
+    pub restart_required: bool,
+    pub fallback_required: bool,
 }
 
 #[derive(Serialize)]
@@ -67,6 +73,7 @@ pub struct AgentMcpStatus {
     pub server_path: Option<String>,
     pub mcp_error: Option<String>,
     pub clients: Vec<AgentClientStatus>,
+    pub verification: Option<McpVerification>,
 }
 
 fn home_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -229,28 +236,14 @@ fn path_for_external_config(path: &Path) -> PathBuf {
     tie_storage::fs_path::for_external_config(path)
 }
 
+fn codex_tie_entry(config: &str) -> Option<toml_edit::Item> {
+    let document = config.parse::<toml_edit::DocumentMut>().ok()?;
+    document.get("mcp_servers")?.get("tie").cloned()
+}
+
 fn parse_configured_workspace_toml(config: &str) -> Option<String> {
-    let mut in_env = false;
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[mcp_servers.tie.env]" {
-            in_env = true;
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_env = false;
-            continue;
-        }
-        if in_env && trimmed.starts_with("TIE_WORKSPACE") {
-            if let Some((_, value)) = trimmed.split_once('=') {
-                let raw = value.trim().trim_matches('"');
-                if !raw.is_empty() {
-                    return Some(raw.to_owned());
-                }
-            }
-        }
-    }
-    None
+    codex_tie_entry(config)?.get("env")?.get("TIE_WORKSPACE")?.as_str()
+        .filter(|value| !value.is_empty()).map(str::to_owned)
 }
 
 fn parse_configured_workspace_json(config: &str) -> Option<String> {
@@ -263,25 +256,8 @@ fn parse_configured_workspace_json(config: &str) -> Option<String> {
 }
 
 fn parse_mcp_url_toml(config: &str) -> Option<String> {
-    let mut in_server = false;
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[mcp_servers.tie]" {
-            in_server = true;
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_server = false;
-            continue;
-        }
-        if in_server && trimmed.starts_with("url") {
-            let raw = trimmed.split_once('=')?.1.trim().trim_matches('"');
-            if raw.starts_with("http://") || raw.starts_with("https://") {
-                return Some(raw.to_owned());
-            }
-        }
-    }
-    None
+    codex_tie_entry(config)?.get("url")?.as_str()
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://")).map(str::to_owned)
 }
 
 fn parse_mcp_url_json(config: &str) -> Option<String> {
@@ -301,54 +277,15 @@ fn parse_mcp_url_json(config: &str) -> Option<String> {
 }
 
 fn tie_entry_uses_command_toml(config: &str) -> bool {
-    let mut in_server = false;
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[mcp_servers.tie]" || trimmed.starts_with("[mcp_servers.tie.") {
-            in_server = true;
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_server = false;
-            continue;
-        }
-        if in_server && (trimmed.starts_with("command") || trimmed.starts_with("args")) {
-            return true;
-        }
-    }
-    false
+    codex_tie_entry(config).is_some_and(|entry| entry.get("command").is_some() || entry.get("args").is_some())
 }
 
 fn tie_entry_is_local_mcp_toml(config: &str) -> bool {
-    let mut in_server = false;
-    let mut command = String::new();
-    let mut args = String::new();
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[mcp_servers.tie]" {
-            in_server = true;
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_server {
-                break;
-            }
-            continue;
-        }
-        if !in_server {
-            continue;
-        }
-        if let Some((_, value)) = trimmed.split_once('=') {
-            let key = trimmed.split_once('=').map(|(key, _)| key.trim()).unwrap_or("");
-            if key == "command" {
-                command = value.trim().trim_matches('"').to_lowercase();
-            }
-            if key == "args" {
-                args = value.to_lowercase();
-            }
-        }
-    }
-    !command.contains("node") && command.contains("tie") && args.contains("mcp")
+    let Some(entry) = codex_tie_entry(config) else { return false; };
+    let command = entry.get("command").and_then(toml_edit::Item::as_str).unwrap_or("").to_lowercase();
+    let mcp = entry.get("args").and_then(toml_edit::Item::as_array)
+        .is_some_and(|args| args.iter().any(|argument| argument.as_str() == Some("mcp")));
+    !command.contains("node") && command.contains("tie") && mcp
 }
 
 fn tie_entry_is_local_mcp_json(config: &str) -> bool {
@@ -373,40 +310,6 @@ fn tie_entry_uses_command_json(config: &str) -> bool {
     entry.get("command").is_some() || entry.get("args").is_some()
 }
 
-fn strip_mcp_server_block(config: &str) -> String {
-    let normalized = config.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let is_own = |line: &str| {
-        let trimmed = line.trim();
-        trimmed == "[mcp_servers.tie]" || trimmed.starts_with("[mcp_servers.tie.")
-    };
-    while i < lines.len() {
-        if is_own(lines[i]) {
-            i += 1;
-            while i < lines.len() {
-                let trimmed = lines[i].trim();
-                if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                    if is_own(lines[i]) {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        out.push(lines[i]);
-        i += 1;
-    }
-    let mut text = out.join("\n");
-    while text.contains("\n\n\n") {
-        text = text.replace("\n\n\n", "\n\n");
-    }
-    text.trim().to_owned()
-}
 
 fn change_actor_label(agent: &str) -> String {
     let host = std::env::var("COMPUTERNAME")
@@ -425,6 +328,7 @@ fn local_mcp_env(workspace: &Path, actor: &str) -> Vec<(String, String)> {
         "TIE_WORKSPACE".to_owned(),
         path_for_external_config(workspace).to_string_lossy().into_owned(),
     )];
+    env.push(("TIE_MCP_LOCAL_ONLY".into(), "1".into()));
     let actor = actor.trim();
     if !actor.is_empty() {
         env.push(("TIE_ACTOR".to_owned(), actor.to_owned()));
@@ -589,13 +493,14 @@ fn backup_file(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
-    let stamp = chrono_like_stamp();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("config");
     let backup = path.with_file_name(format!("{file_name}.bak-tie-{stamp}"));
-    fs::copy(path, backup).map_err(|error| error.to_string())?;
+    fs::copy(path, &backup).map_err(|error| error.to_string())?;
+    private_file(&backup)?;
     Ok(())
 }
 
@@ -605,10 +510,15 @@ enum TieMcpLaunch<'a> {
         workspace: &'a Path,
         actor: &'a str,
     },
+    Http { url: &'a str, token: &'a str },
 }
 
 fn write_codex_config(app: &AppHandle, launch: TieMcpLaunch<'_>) -> Result<(), String> {
     let config_path = codex_config_path(app)?;
+    write_codex_config_at(&config_path, launch)
+}
+
+fn write_codex_config_at(config_path: &Path, launch: TieMcpLaunch<'_>) -> Result<(), String> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -617,16 +527,22 @@ fn write_codex_config(app: &AppHandle, launch: TieMcpLaunch<'_>) -> Result<(), S
     } else {
         String::new()
     };
-    backup_file(&config_path)?;
-    let cleaned = strip_mcp_server_block(&existing);
-    let TieMcpLaunch::Local { command, workspace, actor } = launch;
-    let block = local_mcp_block(command, workspace, actor);
-    let next = if cleaned.is_empty() {
-        block
-    } else {
-        format!("{cleaned}\n\n{block}")
+    let mut document = existing.parse::<toml_edit::DocumentMut>().map_err(|_| "Codex 配置不是有效 TOML，未覆盖原文件".to_owned())?;
+    let block = match launch {
+        TieMcpLaunch::Local { command, workspace, actor } => local_mcp_block(command, workspace, actor),
+        TieMcpLaunch::Http { url, token } => format!("[mcp_servers.tie]\nurl = {}\nenabled = true\n\n[mcp_servers.tie.http_headers]\nAuthorization = {}", escape_toml_string(url), escape_toml_string(&format!("Bearer {token}"))),
     };
-    fs::write(&config_path, format!("{}\n", next.trim_end())).map_err(|error| error.to_string())
+    let generated = block.parse::<toml_edit::DocumentMut>().map_err(|_| "无法生成 Codex MCP 配置".to_owned())?;
+    let servers = document.entry("mcp_servers").or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let mut table = std::mem::take(servers).into_table().map_err(|_| "Codex mcp_servers 必须是表，未覆盖原文件".to_owned())?;
+    let mut tie = generated["mcp_servers"]["tie"].clone();
+    if let (Some(previous), Some(next)) = (table.get("tie").and_then(toml_edit::Item::as_table), tie.as_table_mut()) {
+        *next.decor_mut() = previous.decor().clone();
+    }
+    table.insert("tie", tie);
+    *servers = toml_edit::Item::Table(table);
+    backup_file(config_path)?;
+    write_private(config_path, document.to_string().as_bytes())
 }
 
 fn upsert_json_mcp_config(
@@ -666,16 +582,43 @@ fn upsert_json_mcp_config(
         .or_insert_with(|| json!({}));
 
     if !servers.is_object() {
-        *servers = json!({});
+        return Err("mcpServers 必须是 JSON 对象，未覆盖原配置".into());
     }
 
     let servers = servers.as_object_mut().unwrap();
-    let TieMcpLaunch::Local { command, workspace, actor } = launch;
-    let entry = local_mcp_json(command, workspace, actor, with_type);
+    let entry = match launch {
+        TieMcpLaunch::Local { command, workspace, actor } => local_mcp_json(command, workspace, actor, with_type),
+        TieMcpLaunch::Http { url, token } => {
+            let mut entry = json!({ "url": url, "headers": { "Authorization": format!("Bearer {token}") } });
+            if with_type { entry["type"] = json!("http"); }
+            entry
+        }
+    };
     servers.insert(SERVER_NAME.to_owned(), entry);
 
     let pretty = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;
-    fs::write(config_path, format!("{pretty}\n")).map_err(|error| error.to_string())
+    write_private(config_path, format!("{pretty}\n").as_bytes())
+}
+
+fn private_file(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let mut file = options.open(path).map_err(|error| error.to_string())?;
+    private_file(path)?;
+    file.set_len(0).map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())
 }
 
 fn copy_dir_recursive(from: &Path, to: &Path) -> Result<(), String> {
@@ -1026,6 +969,22 @@ fn client_status(app: &AppHandle, client: AgentClient) -> Result<AgentClientStat
         (false, None, None)
     };
 
+    let mode = if configured {
+        let text = fs::read_to_string(&config_path).unwrap_or_default();
+        Some(if configured_url(client, &text).is_some() { "http" } else { "local" }.to_owned())
+    } else { None };
+    let backup_available = read_local_backup(app, client)?.is_some_and(|value| {
+        let text = fs::read_to_string(&config_path).unwrap_or_default();
+        value.get("workspacePath").and_then(Value::as_str).is_some_and(|path| Path::new(path).join("pages").is_dir())
+            && (mode.as_deref() != Some("http") || configured_url(client, &text).is_some_and(|url| {
+                value["workspacePath"].as_str().is_some_and(|path| validate_local_switch(&url, Path::new(path), Some(&value), true).is_ok())
+            }))
+    });
+    let text = fs::read_to_string(&config_path).unwrap_or_default();
+    let bridge_workspace = cloud_bridge_workspace(client, &text);
+    let backup_available = backup_available || bridge_workspace.as_ref().is_some_and(|root| root.join("pages").is_dir());
+    let fallback_required = configured_url(client, &text).is_some() || bridge_workspace.is_some();
+    let detected = config_path.is_file() || agent_executable_exists(client);
     Ok(AgentClientStatus {
         id: client.id().to_owned(),
         label: client.label().to_owned(),
@@ -1033,6 +992,11 @@ fn client_status(app: &AppHandle, client: AgentClient) -> Result<AgentClientStat
         workspace_path,
         config_path: config_path.to_string_lossy().into_owned(),
         error,
+        mode,
+        backup_available,
+        detected,
+        restart_required: false,
+        fallback_required,
     })
 }
 
@@ -1058,7 +1022,89 @@ fn status_for(app: &AppHandle) -> Result<AgentMcpStatus, String> {
         server_path: server,
         mcp_error,
         clients,
+        verification: None,
     })
+}
+
+fn configured_url(client: AgentClient, content: &str) -> Option<String> {
+    match client { AgentClient::Codex => parse_mcp_url_toml(content), _ => parse_mcp_url_json(content) }
+}
+
+fn local_only_configured(client: AgentClient, content: &str) -> bool {
+    if client == AgentClient::Codex {
+        return codex_tie_entry(content).and_then(|entry| entry.get("env")?.get("TIE_MCP_LOCAL_ONLY")?.as_str().map(str::to_owned)).as_deref() == Some("1");
+    }
+    serde_json::from_str::<Value>(content).ok().and_then(|value| value.pointer("/mcpServers/tie/env/TIE_MCP_LOCAL_ONLY").and_then(Value::as_str).map(str::to_owned)).as_deref() == Some("1")
+}
+
+fn cloud_bridge_workspace(client: AgentClient, content: &str) -> Option<PathBuf> {
+    if local_only_configured(client, content) { return None; }
+    let (bridge, workspace) = match client {
+        AgentClient::Codex => (tie_entry_is_local_mcp_toml(content), parse_configured_workspace_toml(content)),
+        _ => (tie_entry_is_local_mcp_json(content), parse_configured_workspace_json(content)),
+    };
+    if !bridge { return None; }
+    let workspace = PathBuf::from(workspace?);
+    let binding: Value = serde_json::from_slice(&fs::read(workspace.join(".tie/sync.json")).ok()?).ok()?;
+    if binding["engine"] != "backend" || binding["workspaceId"].as_str().is_none_or(str::is_empty)
+        || binding["url"].as_str().is_none_or(|url| agent_mcp_probe::endpoint(url).is_err()) { return None; }
+    Some(workspace)
+}
+
+fn agent_executable_exists(client: AgentClient) -> bool {
+    let name = match client { AgentClient::Codex => "codex", AgentClient::Cursor => "cursor", AgentClient::Claude => "claude" };
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|directory| {
+        if cfg!(windows) { ["exe", "cmd", "bat"].iter().any(|extension| directory.join(format!("{name}.{extension}")).is_file()) }
+        else { directory.join(name).is_file() }
+    })
+}
+
+fn local_backup_path(app: &AppHandle, client: AgentClient) -> Result<PathBuf, String> {
+    let directory = crate::common::app_data_dir(app)?.join("mcp").join("local-backups");
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    Ok(directory.join(format!("{}.json", client.id())))
+}
+
+fn read_local_backup(app: &AppHandle, client: AgentClient) -> Result<Option<Value>, String> {
+    let path = local_backup_path(app, client)?;
+    if !path.is_file() { return Ok(None); }
+    serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
+        .map(Some).map_err(|_| "本地备用配置损坏，请重新检查接入".into())
+}
+
+fn workspace_matches_server(workspace: &Path, url: &reqwest::Url, workspace_id: &str) -> bool {
+    let Ok(bytes) = fs::read(workspace.join(".tie/sync.json")) else { return false; };
+    let Ok(binding) = serde_json::from_slice::<Value>(&bytes) else { return false; };
+    binding["engine"] == "backend" && binding["workspaceId"] == workspace_id
+        && binding["url"].as_str().is_some_and(|value| {
+            tie_cli::backend_sync::same_backend_endpoint(value, backend_base(url).as_str())
+        })
+}
+
+fn backend_base(url: &reqwest::Url) -> reqwest::Url {
+    let mut base = url.clone();
+    let path = url.path().trim_end_matches('/');
+    let path = path.strip_suffix("/mcp").unwrap_or(path);
+    base.set_path(&format!("{}/", path.trim_end_matches('/')));
+    base
+}
+
+fn authenticated_session(url: &reqwest::Url) -> Result<tie_storage::local::backend_session::BackendSession, String> {
+    let saved = tie_storage::local::backend_session::read_session()
+        .map_err(|_| "无法读取本机登录授权".to_owned())?.ok_or("请先登录此服务器，或提供 MCP token")?;
+    if !tie_cli::backend_sync::same_backend_endpoint(&saved.endpoint, backend_base(url).as_str()) {
+        return Err("当前登录不属于此服务器，请提供该服务器的 MCP token".into());
+    }
+    tie_cli::backend_sync::ensure_session(false).map_err(|_| "当前登录授权不可用，请重新登录或提供 MCP token".into())
+}
+
+fn stored_http_token(client: AgentClient, text: &str) -> Option<String> {
+    let header = if client == AgentClient::Codex {
+        codex_tie_entry(text)?.get("http_headers")?.get("Authorization")?.as_str().map(str::to_owned)
+    } else {
+        serde_json::from_str::<Value>(text).ok()?.pointer("/mcpServers/tie/headers/Authorization")?.as_str().map(str::to_owned)
+    }?;
+    header.strip_prefix("Bearer ").map(str::to_owned)
 }
 
 fn parse_clients(clients: &[String]) -> Result<Vec<AgentClient>, String> {
@@ -1270,35 +1316,232 @@ fn sync_workspace_skills(
     }
 }
 
-fn configure_for_clients(
-    app: &AppHandle,
-    workspace_path: &str,
-    clients: &[String],
-    mcp_url: Option<&str>,
-) -> Result<AgentMcpStatus, String> {
-    let selected = parse_clients(clients)?;
-    let workspace = validate_workspace(Path::new(workspace_path.trim()))?;
-    let _ = mcp_url;
-    let cli = resolve_tie_cli_binary(Some(app)).ok_or_else(|| "未找到 tie CLI，无法提供本地 MCP".to_owned())?;
-    let cli_command = path_for_external_config(&cli).to_string_lossy().into_owned();
+struct AgentToken {
+    client: AgentClient,
+    value: String,
+    created: Option<(reqwest::Url, String, String)>,
+}
 
-    for client in &selected {
-        let actor = change_actor_label(client.label());
-        let launch = TieMcpLaunch::Local {
-            command: &cli_command,
-            workspace: &workspace,
-            actor: &actor,
-        };
-        match client {
-            AgentClient::Codex => write_codex_config(app, launch)?,
-            AgentClient::Cursor => upsert_json_mcp_config(&cursor_config_path(app)?, launch, false)?,
-            AgentClient::Claude => upsert_json_mcp_config(&claude_config_path(app)?, launch, true)?,
+fn api_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15)).build().map_err(|_| "无法创建服务器授权连接".into())
+}
+
+fn agent_token(app: &AppHandle, client: AgentClient, url: &reqwest::Url, workspace_id: &str) -> Result<AgentToken, String> {
+    let session = authenticated_session(url)?;
+    let identity = crate::common::settings::app_change_origin(app)?;
+    let name = format!("Tie Agent · {} · {} · {}", client.id(), identity.device_id, workspace_id);
+    provision_agent_token(client, url, workspace_id, &name, &session.access_token)
+}
+
+fn provision_agent_token(client: AgentClient, url: &reqwest::Url, workspace_id: &str, name: &str, access_token: &str) -> Result<AgentToken, String> {
+    let endpoint = backend_base(url).join("api/v1/me/mcp-tokens").map_err(|_| "服务器授权地址无效".to_owned())?;
+    let http = api_client()?;
+    let response = http.get(endpoint.clone()).bearer_auth(access_token).send()
+        .map_err(|_| "无法读取服务器 MCP 授权".to_owned())?;
+    if !response.status().is_success() { return Err("无法读取服务器 MCP 授权，请重新登录".into()); }
+    let tokens: Value = response.json().map_err(|_| "服务器授权列表格式无效".to_owned())?;
+    if let Some(id) = tokens.as_array().and_then(|tokens| tokens.iter().rev().find(|item| item["name"] == name && item["workspaceId"] == workspace_id && item["canReveal"] == true)).and_then(|item| item["id"].as_str()) {
+        let mut secret_url = endpoint.clone();
+        secret_url.path_segments_mut().map_err(|_| "服务器授权地址无效".to_owned())?.push(id).push("secret");
+        if let Ok(response) = http.get(secret_url).bearer_auth(access_token).send() {
+            if response.status().is_success() {
+                if let Ok(body) = response.json::<Value>() {
+                    if let Some(value) = body["token"].as_str().filter(|value| !value.is_empty()) {
+                        return Ok(AgentToken { client, value: value.to_owned(), created: None });
+                    }
+                }
+            }
         }
     }
+    let response = http.post(endpoint.clone()).bearer_auth(access_token)
+        .json(&json!({"name":name,"workspaceId":workspace_id,"reveal":true})).send()
+        .map_err(|_| "无法为 Agent 签发 MCP 授权".to_owned())?;
+    if !response.status().is_success() { return Err("无法为 Agent 签发此工作区的 MCP 授权".into()); }
+    let body: Value = response.json().map_err(|_| "服务器 MCP 授权响应无效".to_owned())?;
+    let value = body["token"].as_str().filter(|value| !value.is_empty()).ok_or("服务器没有返回 MCP 授权")?.to_owned();
+    let id = body.pointer("/record/id").and_then(Value::as_str).ok_or("服务器没有返回授权标识")?.to_owned();
+    Ok(AgentToken { client, value, created: Some((endpoint, access_token.to_owned(), id)) })
+}
 
-    ensure_workspace_packaged_skills(app, &workspace)?;
-    sync_workspace_skills(app, &workspace, &selected)?;
-    status_for(app)
+fn revoke_new_tokens(tokens: &[AgentToken]) {
+    let Ok(http) = api_client() else { return; };
+    for token in tokens {
+        if let Some((endpoint, access, id)) = &token.created {
+            let mut url = endpoint.clone();
+            if let Ok(mut segments) = url.path_segments_mut() { segments.push(id); }
+            let _ = http.delete(url).bearer_auth(access).send();
+        }
+    }
+}
+
+fn write_client(app: &AppHandle, client: AgentClient, launch: TieMcpLaunch<'_>) -> Result<(), String> {
+    match client {
+        AgentClient::Codex => write_codex_config(app, launch),
+        AgentClient::Cursor => upsert_json_mcp_config(&cursor_config_path(app)?, launch, false),
+        AgentClient::Claude => upsert_json_mcp_config(&claude_config_path(app)?, launch, true),
+    }
+}
+
+fn configure_for_clients(
+    app: &AppHandle,
+    workspace_path: Option<&str>,
+    clients: &[String],
+    mode: &str,
+    mcp_url: Option<&str>,
+    token: Option<&str>,
+    workspace_id: Option<&str>,
+    fallback_confirmed: bool,
+) -> Result<AgentMcpStatus, String> {
+    let selected = parse_clients(clients)?;
+    if !matches!(mode, "local" | "http") { return Err("接入方式只能是 local 或 http".into()); }
+    let mut unavailable_backup = false;
+    let workspace = match workspace_path.filter(|path| !path.trim().is_empty()) {
+        Some(path) => match validate_workspace(Path::new(path.trim())) {
+            Ok(workspace) => Some(workspace),
+            Err(_) if mode == "http" => { unavailable_backup = true; None }
+            Err(error) => return Err(error),
+        },
+        None => None,
+    };
+    let url = if mode == "http" { Some(agent_mcp_probe::endpoint(mcp_url.ok_or("请提供 HTTP MCP 地址")?)?) } else { None };
+    if mode == "local" && workspace.is_none() { return Err("请先选择可用的本地工作区".into()); }
+    let cli = resolve_tie_cli_binary(Some(app));
+    if mode == "local" && cli.is_none() { return Err("未找到 tie CLI，无法提供本地 MCP".into()); }
+    let mut previous = Vec::new();
+    for client in &selected {
+        let path = config_path_for(app, *client)?;
+        let bytes = if path.is_file() { Some(fs::read(&path).map_err(|error| error.to_string())?) } else { None };
+        if mode == "local" {
+            if let Some(text) = bytes.as_ref().and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+                if let Some(current_url) = configured_url(*client, text) {
+                    validate_local_switch(&current_url, workspace.as_ref().expect("validated local workspace"), read_local_backup(app, *client)?.as_ref(), fallback_confirmed)?;
+                } else if let Some(previous_workspace) = cloud_bridge_workspace(*client, text) {
+                    validate_bridge_switch(&previous_workspace, workspace.as_ref().expect("validated local workspace"), fallback_confirmed)?;
+                }
+            }
+        }
+        previous.push((path, bytes));
+        let backup = local_backup_path(app, *client)?;
+        previous.push((backup.clone(), if backup.is_file() { Some(fs::read(backup).map_err(|error| error.to_string())?) } else { None }));
+    }
+    let mut tokens = Vec::new();
+    let operation = config_transaction(&previous, || {
+        let mut verification = if let (Some(cli), Some(workspace)) = (&cli, &workspace) {
+            if mode == "local" { Some(agent_mcp_probe::local(cli, workspace)) } else { None }
+        } else { None };
+        if let Some(result) = &verification {
+            if !result.ok { return Err(result.error.clone().unwrap_or_else(|| "本地 MCP 验证失败".into())); }
+        }
+        if let Some(url) = &url {
+            for client in &selected {
+                let credential = if let Some(value) = token.filter(|value| !value.trim().is_empty()) {
+                    AgentToken { client: *client, value: value.trim().to_owned(), created: None }
+                } else {
+                    agent_token(app, *client, url, workspace_id.filter(|id| !id.trim().is_empty()).ok_or("请先选择 Agent 授权的云端工作区")?)?
+                };
+                tokens.push(credential);
+                let result = verify_workspace(agent_mcp_probe::http(url, &tokens.last().expect("created credential").value), workspace_id);
+                if !result.ok { return Err(result.error.clone().unwrap_or_else(|| "HTTP MCP 验证失败".into())); }
+                verification = Some(result);
+            }
+        }
+        for client in &selected {
+            if let Some(url) = &url {
+                let credential = tokens.iter().find(|token| token.client == *client).expect("verified credential");
+                write_client(app, *client, TieMcpLaunch::Http { url: url.as_str(), token: &credential.value })?;
+                if let (Some(workspace), Some(cli), Some(workspace_id)) = (&workspace, &cli, workspace_id) {
+                    if workspace_matches_server(workspace, url, workspace_id) {
+                        let backup = json!({"workspacePath":workspace,"command":cli,"mcpUrl":url.as_str(),"workspaceId":workspace_id});
+                        write_private(&local_backup_path(app, *client)?, serde_json::to_string_pretty(&backup).map_err(|_| "无法生成本地备用配置".to_owned())?.as_bytes())?;
+                        if let Some(result) = &mut verification { result.checks.push(format!("{} 的同工作区本地备用已保留", client.label())); }
+                    } else {
+                        let path = local_backup_path(app, *client)?;
+                        if path.is_file() { fs::remove_file(path).map_err(|error| error.to_string())?; }
+                        if let Some(result) = &mut verification { result.checks.push("所选本地目录未绑定此云端工作区，未将它作为备用".into()); }
+                    }
+                } else {
+                    let path = local_backup_path(app, *client)?;
+                    if path.is_file() { fs::remove_file(path).map_err(|error| error.to_string())?; }
+                }
+                let text = fs::read_to_string(config_path_for(app, *client)?).map_err(|_| "无法回读 Agent 配置".to_owned())?;
+                let written_url = configured_url(*client, &text).ok_or("Agent HTTP 配置回读失败")?;
+                let written_token = stored_http_token(*client, &text).ok_or("Agent 授权配置回读失败")?;
+                if written_url != url.as_str() || written_token != credential.value { return Err("Agent 配置与已验证连接不一致".into()); }
+                let mut checked = verify_workspace(agent_mcp_probe::http(&agent_mcp_probe::endpoint(&written_url)?, &written_token), workspace_id);
+                if !checked.ok { return Err(checked.error.clone().unwrap_or_else(|| "配置后的 HTTP MCP 未通过验证".into())); }
+                if let Some(previous) = verification.take() {
+                    checked.checks.extend(previous.checks.into_iter().filter(|check| check.contains("备用")));
+                }
+                verification = Some(checked);
+            } else {
+                let workspace = workspace.as_ref().expect("validated local workspace");
+                let cli = cli.as_ref().expect("validated CLI");
+                let actor = change_actor_label(client.label());
+                write_client(app, *client, TieMcpLaunch::Local { command: &path_for_external_config(cli).to_string_lossy(), workspace, actor: &actor })?;
+                let text = fs::read_to_string(config_path_for(app, *client)?).map_err(|_| "无法回读 Agent 配置".to_owned())?;
+                let valid = match client {
+                    AgentClient::Codex => tie_entry_is_local_mcp_toml(&text),
+                    _ => tie_entry_is_local_mcp_json(&text),
+                };
+                if !valid || !text.contains("TIE_MCP_LOCAL_ONLY") { return Err("Agent 本地模式配置回读失败".into()); }
+            }
+        }
+        if mode == "local" {
+            let workspace = workspace.as_ref().expect("validated local workspace");
+            ensure_workspace_packaged_skills(app, workspace)?;
+            sync_workspace_skills(app, workspace, &selected)?;
+            let checked = agent_mcp_probe::local(cli.as_ref().expect("validated CLI"), workspace);
+            if !checked.ok { return Err(checked.error.clone().unwrap_or_else(|| "配置后的本地 MCP 未通过验证".into())); }
+            verification = Some(checked);
+        }
+        if unavailable_backup {
+            if let Some(result) = &mut verification { result.checks.push("本地目录当前不可用，仅配置已验证的云端连接，未启用本地备用".into()); }
+        }
+        let mut status = status_for(app)?;
+        for client in &mut status.clients {
+            if selected.iter().any(|selected| selected.id() == client.id) { client.restart_required = true; }
+        }
+        status.verification = verification;
+        Ok(status)
+    });
+    if operation.is_err() {
+        revoke_new_tokens(&tokens);
+    }
+    operation
+}
+
+fn config_transaction<T>(previous: &[(PathBuf, Option<Vec<u8>>)], operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let outcome = operation();
+    if outcome.is_err() {
+        let mut failed = false;
+        for (path, bytes) in previous {
+            let restored = if let Some(bytes) = bytes { write_private(path, bytes) }
+                else if path.is_file() { fs::remove_file(path).map_err(|error| error.to_string()) } else { Ok(()) };
+            failed |= restored.is_err();
+        }
+        if failed { return Err("接入未完成，恢复原配置失败；请使用 .bak-tie 备份恢复".into()); }
+    }
+    outcome
+}
+
+fn validate_local_switch(current_url: &str, workspace: &Path, backup: Option<&Value>, confirmed: bool) -> Result<(), String> {
+    if !confirmed { return Err("LOCAL_FALLBACK_CONFIRMATION_REQUIRED: 当前使用云端 MCP，切到本地前需要用户确认".into()); }
+    let backup = backup.ok_or("没有与云端工作区对应的本地备用配置")?;
+    let matches = backup["workspacePath"].as_str().is_some_and(|path| workspace == Path::new(path))
+        && backup["mcpUrl"].as_str() == Some(current_url)
+        && backup["workspaceId"].as_str().is_some_and(|id| {
+            agent_mcp_probe::endpoint(current_url).is_ok_and(|url| workspace_matches_server(workspace, &url, id))
+        });
+    if !matches { return Err("所选本地工作区与原云端备用或当前绑定不一致，未切换".into()); }
+    Ok(())
+}
+
+fn validate_bridge_switch(previous: &Path, selected: &Path, confirmed: bool) -> Result<(), String> {
+    if !confirmed { return Err("LOCAL_FALLBACK_CONFIRMATION_REQUIRED: 现有本机桥接使用云端优先策略，切到纯本地前需要用户确认".into()); }
+    let previous = validate_workspace(previous)?;
+    if previous != selected { return Err("所选目录与现有云端优先桥接的本地工作区不一致，未切换".into()); }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1326,13 +1569,57 @@ async fn run_mcp_scan<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub fn configure_agent_mcp(
+pub async fn configure_agent_mcp(
     app: AppHandle,
-    workspace_path: String,
+    workspace_path: Option<String>,
     clients: Vec<String>,
     mcp_url: Option<String>,
+    mode: Option<String>,
+    token: Option<String>,
+    workspace_id: Option<String>,
+    fallback_confirmed: Option<bool>,
 ) -> Result<AgentMcpStatus, String> {
-    configure_for_clients(&app, &workspace_path, &clients, mcp_url.as_deref())
+    run_mcp_scan(move || configure_for_clients(&app, workspace_path.as_deref(), &clients,
+        mode.as_deref().unwrap_or("local"), mcp_url.as_deref(), token.as_deref(), workspace_id.as_deref(),
+        fallback_confirmed.unwrap_or(false))).await?
+}
+
+#[tauri::command]
+pub async fn verify_agent_mcp(
+    app: AppHandle,
+    mode: String,
+    workspace_path: Option<String>,
+    mcp_url: Option<String>,
+    token: Option<String>,
+    workspace_id: Option<String>,
+) -> Result<McpVerification, String> {
+    run_mcp_scan(move || {
+        match mode.as_str() {
+            "local" => {
+                let workspace = validate_workspace(Path::new(workspace_path.as_deref().ok_or("请选择本地工作区")?))?;
+                let cli = resolve_tie_cli_binary(Some(&app)).ok_or("未找到 tie CLI")?;
+                Ok(agent_mcp_probe::local(&cli, &workspace))
+            }
+            "http" => {
+                let url = agent_mcp_probe::endpoint(mcp_url.as_deref().ok_or("请提供 HTTP MCP 地址")?)?;
+                if let Some(token) = token.as_deref().filter(|value| !value.trim().is_empty()) {
+                    return Ok(verify_workspace(agent_mcp_probe::http(&url, token.trim()), workspace_id.as_deref()));
+                }
+                let session = authenticated_session(&url)?;
+                let workspace_id = workspace_id.as_deref().filter(|value| !value.trim().is_empty()).ok_or("请选择授权工作区")?;
+                Ok(verify_workspace(agent_mcp_probe::http_with_workspace(&url, &session.access_token, Some(workspace_id)), Some(workspace_id)))
+            }
+            _ => Err("接入方式只能是 local 或 http".into()),
+        }
+    }).await?
+}
+
+fn verify_workspace(mut result: McpVerification, expected: Option<&str>) -> McpVerification {
+    if result.ok && expected.is_some_and(|expected| result.workspace_id.as_deref() != Some(expected)) {
+        result.ok = false;
+        result.error = Some("实际授权工作区与所选工作区不一致，未配置 Agent 或本地备用".into());
+    }
+    result
 }
 
 #[tauri::command]
@@ -1346,15 +1633,6 @@ pub fn set_mcp_source_path(app: AppHandle, path: String) -> Result<AgentMcpStatu
     }
     save_mcp_source_override(&app, &p)?;
     status_for(&app)
-}
-
-fn chrono_like_stamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
 }
 
 #[cfg(all(test, unix))]
@@ -1414,5 +1692,197 @@ mod tests {
         let started = Instant::now();
         assert!(!binary_serves_mcp(&fixture.0.join("tie-cli")));
         assert!(started.elapsed() < MCP_PROBE_TIMEOUT + Duration::from_secs(3));
+    }
+
+    #[test]
+    fn http_and_local_configs_preserve_other_servers_and_keep_credentials_private() {
+        let fixture = CliFixture::new("exit 0");
+        let workspace = fixture.0.join("notes with spaces");
+        fs::create_dir_all(workspace.join("pages")).unwrap();
+        let config = fixture.0.join("config.toml");
+        fs::write(&config, "model = \"fixture\"\n[mcp_servers.other]\ncommand = \"keep-me\"\n[mcp_servers.tie]\ncommand = \"node\"\nargs = [\"old.js\"]\n").unwrap();
+        write_codex_config_at(&config, TieMcpLaunch::Http { url: "https://example.test/mcp", token: "fixture-private-token" }).unwrap();
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.contains("command = \"keep-me\""));
+        assert!(!text.contains("old.js"));
+        assert_eq!(parse_mcp_url_toml(&text).as_deref(), Some("https://example.test/mcp"));
+        assert_eq!(stored_http_token(AgentClient::Codex, &text).as_deref(), Some("fixture-private-token"));
+        write_codex_config_at(&config, TieMcpLaunch::Local { command: "/opt/Tie CLI/tie-cli", workspace: &workspace, actor: "Codex" }).unwrap();
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.contains("TIE_MCP_LOCAL_ONLY = \"1\""));
+        assert!(!text.contains("fixture-private-token"));
+        assert!(text.contains("command = \"keep-me\""));
+        for (name, with_type) in [("cursor.json", false), ("claude.json", true)] {
+            let path = fixture.0.join(name);
+            fs::write(&path, r#"{"mcpServers":{"other":{"command":"keep-me"},"tie":{"command":"node","args":["old.js"]}},"font":14}"#).unwrap();
+            upsert_json_mcp_config(&path, TieMcpLaunch::Http { url: "https://example.test/mcp", token: "fixture-private-token" }, with_type).unwrap();
+            let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(value.pointer("/mcpServers/other/command"), Some(&json!("keep-me")));
+            assert_eq!(value["font"], 14);
+            assert!(value.pointer("/mcpServers/tie/command").is_none());
+            assert_eq!(value.pointer("/mcpServers/tie/type").and_then(Value::as_str), with_type.then_some("http"));
+            upsert_json_mcp_config(&path, TieMcpLaunch::Local { command: "/opt/tie-cli", workspace: &workspace, actor: "Fixture" }, with_type).unwrap();
+            let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(value.pointer("/mcpServers/tie/env/TIE_MCP_LOCAL_ONLY"), Some(&json!("1")));
+            assert!(value.pointer("/mcpServers/tie/headers").is_none());
+        }
+        for path in fs::read_dir(&fixture.0).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_file() && path.file_name().unwrap() != "tie-cli") {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn failed_multi_client_configuration_restores_previous_files_and_removes_new_files() {
+        let fixture = CliFixture::new("exit 0");
+        let original = fixture.0.join("original.json");
+        let invalid = fixture.0.join("invalid.json");
+        let created = fixture.0.join("new.json");
+        let original_bytes = br#"{"mcpServers":{"other":{"command":"keep-me"}}}"#.to_vec();
+        let invalid_bytes = br#"{"mcpServers":false}"#.to_vec();
+        fs::write(&original, &original_bytes).unwrap();
+        fs::write(&invalid, &invalid_bytes).unwrap();
+        let snapshots = vec![(original.clone(), Some(original_bytes.clone())), (created.clone(), None), (invalid.clone(), Some(invalid_bytes.clone()))];
+        let result = config_transaction(&snapshots, || {
+            upsert_json_mcp_config(&original, TieMcpLaunch::Http { url: "https://example.test/mcp", token: "fixture-private-token" }, false)?;
+            upsert_json_mcp_config(&created, TieMcpLaunch::Http { url: "https://example.test/mcp", token: "fixture-private-token" }, false)?;
+            upsert_json_mcp_config(&invalid, TieMcpLaunch::Http { url: "https://example.test/mcp", token: "fixture-private-token" }, false)
+        });
+        assert!(result.is_err());
+        assert!(!result.unwrap_err().contains("fixture-private-token"));
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        assert_eq!(fs::read(&invalid).unwrap(), invalid_bytes);
+        assert!(!created.exists());
+    }
+
+    #[test]
+    fn local_fallback_requires_confirmation_and_the_same_current_workspace_binding() {
+        let fixture = CliFixture::new("exit 0");
+        let workspace = fixture.0.join("notes");
+        fs::create_dir_all(workspace.join(".tie")).unwrap();
+        let url = "https://example.test/mcp";
+        let backup = json!({"workspacePath":workspace,"mcpUrl":url,"workspaceId":"ws_fixture"});
+        fs::write(workspace.join(".tie/sync.json"), r#"{"engine":"backend","url":"https://example.test","workspaceId":"ws_fixture"}"#).unwrap();
+        assert!(validate_local_switch(url, &workspace, Some(&backup), false).unwrap_err().contains("CONFIRMATION_REQUIRED"));
+        assert!(validate_local_switch(url, &workspace, Some(&backup), true).is_ok());
+        assert!(validate_local_switch("https://another.test/mcp", &workspace, Some(&backup), true).is_err());
+        fs::write(workspace.join(".tie/sync.json"), r#"{"engine":"backend","url":"https://example.test","workspaceId":"ws_another"}"#).unwrap();
+        assert!(validate_local_switch(url, &workspace, Some(&backup), true).is_err());
+    }
+
+    #[test]
+    fn verification_rejects_a_different_authorized_workspace() {
+        let value = McpVerification { ok: true, transport: "http".into(), checks: vec![], error: None, page_read: true, agent_session_verified: false, workspace_id: Some("ws_a".into()) };
+        assert!(!verify_workspace(value.clone(), Some("ws_b")).ok);
+        assert!(verify_workspace(value, Some("ws_a")).ok);
+    }
+
+    #[test]
+    fn old_cloud_priority_bridge_requires_confirmation_before_local_only_upgrade() {
+        let fixture = CliFixture::new("exit 0");
+        let workspace = fixture.0.join("old notes");
+        fs::create_dir_all(workspace.join("pages")).unwrap();
+        fs::create_dir_all(workspace.join(".tie")).unwrap();
+        fs::write(workspace.join(".tie/sync.json"), r#"{"engine":"backend","url":"https://example.test","workspaceId":"ws_fixture"}"#).unwrap();
+        let mut old = local_mcp_json("/opt/tie-cli", &workspace, "Cursor", false);
+        old["env"].as_object_mut().unwrap().remove("TIE_MCP_LOCAL_ONLY");
+        let text = json!({"mcpServers":{"tie":old}}).to_string();
+        let old_root = cloud_bridge_workspace(AgentClient::Cursor, &text).unwrap();
+        assert!(validate_bridge_switch(&old_root, &workspace, false).unwrap_err().contains("CONFIRMATION_REQUIRED"));
+        assert!(validate_bridge_switch(&old_root, &workspace, true).is_ok());
+        assert!(validate_bridge_switch(&old_root, &fixture.0, true).is_err());
+        let local = json!({"mcpServers":{"tie":local_mcp_json("/opt/tie-cli", &workspace, "Cursor", false)}}).to_string();
+        assert!(cloud_bridge_workspace(AgentClient::Cursor, &local).is_none());
+        let old_toml = local_mcp_block("/opt/tie-cli", &workspace, "Codex").replace("TIE_MCP_LOCAL_ONLY = \"1\"\n", "");
+        assert!(cloud_bridge_workspace(AgentClient::Codex, &old_toml).is_some());
+        assert!(cloud_bridge_workspace(AgentClient::Codex, &local_mcp_block("/opt/tie-cli", &workspace, "Codex")).is_none());
+    }
+
+    #[test]
+    fn codex_updates_quoted_commented_and_inline_tables_as_valid_toml() {
+        let fixture = CliFixture::new("exit 0");
+        for (index, original) in [
+            "# keep this note\n[mcp_servers.other] # other note\ncommand = 'keep-me'\n[mcp_servers.tie] # owned header comment\ncommand = '/opt/tie-cli'\nargs = ['mcp']\n",
+            "# keep this note\n[mcp_servers.other]\ncommand = 'keep-me'\n[mcp_servers.\"tie\"]\ncommand = '/opt/tie-cli'\nargs = ['mcp']\n[mcp_servers.\"tie\".env]\nTIE_WORKSPACE = 'C:\\notes'\n",
+            "# keep this note\nmcp_servers = { other = { command = 'keep-me' }, tie = { command = '/opt/tie-cli', args = ['mcp'] } }\n",
+        ].iter().enumerate() {
+            let path = fixture.0.join(format!("quoted-{index}.toml"));
+            fs::write(&path, original).unwrap();
+            assert!(tie_entry_is_local_mcp_toml(original));
+            write_codex_config_at(&path, TieMcpLaunch::Http { url: "https://example.test/mcp", token: "fixture-private-token" }).unwrap();
+            let written = fs::read_to_string(&path).unwrap();
+            let document = written.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(document["mcp_servers"]["other"]["command"].as_str(), Some("keep-me"));
+            assert_eq!(document["mcp_servers"]["tie"]["url"].as_str(), Some("https://example.test/mcp"));
+            assert!(document["mcp_servers"]["tie"].get("command").is_none());
+            assert!(written.contains("# keep this note"));
+            if index == 0 { assert!(written.contains("# owned header comment")); assert!(written.contains("# other note")); }
+            assert_eq!(stored_http_token(AgentClient::Codex, &written).as_deref(), Some("fixture-private-token"));
+        }
+        let invalid = fixture.0.join("invalid.toml");
+        let original = "[mcp_servers.tie] = invalid # fixture-private-token";
+        fs::write(&invalid, original).unwrap();
+        let error = write_codex_config_at(&invalid, TieMcpLaunch::Http { url: "https://example.test/mcp", token: "new-fixture-token" }).unwrap_err();
+        assert!(!error.contains("fixture-private-token"));
+        assert_eq!(fs::read_to_string(invalid).unwrap(), original);
+    }
+
+    #[test]
+    fn agent_tokens_reuse_device_scoped_authorization_and_revoke_only_new_issuance() {
+        use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, sync::{Arc, Mutex, atomic::AtomicBool}, thread};
+        for reuse in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = reqwest::Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stopping = stop.clone();
+            let received = requests.clone();
+            let name = "Tie Agent · codex · fixture-device · ws_fixture";
+            let handle = thread::spawn(move || {
+                while !stopping.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else { thread::sleep(Duration::from_millis(2)); continue; };
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut first = String::new(); reader.read_line(&mut first).unwrap();
+                    let mut headers = String::new(); let mut length = 0;
+                    loop {
+                        let mut line = String::new(); reader.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() { break; }
+                        if let Some((key, value)) = line.split_once(':') { if key.eq_ignore_ascii_case("content-length") { length = value.trim().parse().unwrap(); } }
+                        headers.push_str(&line);
+                    }
+                    assert!(headers.to_lowercase().contains("authorization: bearer fixture-login-access"));
+                    let mut body = vec![0; length]; reader.read_exact(&mut body).unwrap();
+                    drop(reader);
+                    received.lock().unwrap().push(first.trim().to_owned());
+                    let response = if first.starts_with("GET /api/v1/me/mcp-tokens ") {
+                        if reuse { json!([
+                            {"id":"mtok_other","name":name,"workspaceId":"ws_wrong","canReveal":true},
+                            {"id":"mtok_fixture","name":name,"workspaceId":"ws_fixture","canReveal":true}
+                        ]) } else { json!([]) }
+                    } else if first.starts_with("GET /api/v1/me/mcp-tokens/mtok_fixture/secret ") {
+                        assert!(reuse); json!({"token":"fixture-agent-token"})
+                    } else if first.starts_with("POST /api/v1/me/mcp-tokens ") {
+                        assert!(!reuse);
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["name"], name); assert_eq!(body["workspaceId"], "ws_fixture");
+                        json!({"record":{"id":"mtok_fixture"},"token":"fixture-agent-token"})
+                    } else {
+                        assert!(first.starts_with("DELETE /api/v1/me/mcp-tokens/mtok_fixture "));
+                        assert!(!reuse); json!({})
+                    };
+                    let response = response.to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                }
+            });
+            let token = provision_agent_token(AgentClient::Codex, &url, "ws_fixture", name, "fixture-login-access").unwrap();
+            assert_eq!(token.value, "fixture-agent-token");
+            assert_eq!(token.created.is_none(), reuse);
+            revoke_new_tokens(&[token]);
+            stop.store(true, Ordering::Relaxed); handle.join().unwrap();
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if reuse { 2 } else { 3 });
+            assert_eq!(requests.iter().filter(|request| request.starts_with("DELETE ")).count(), usize::from(!reuse));
+        }
     }
 }

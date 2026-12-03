@@ -261,6 +261,7 @@ enum Commands {
         strategy: String,
     },
     /// Speak MCP on stdin/stdout. Agents launch: tie mcp
+    /// Set TIE_MCP_LOCAL_ONLY=1 only when Tie or the user explicitly selects local mode.
     Mcp {
         /// Limit tools to shared page subtrees, e.g. {"roots":{"pg_x":"editor"}} (used by the HTTP server)
         #[arg(long)]

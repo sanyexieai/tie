@@ -3,7 +3,7 @@
 - 桌面端 / 本地优先知识库。Agent 的本机 MCP 是 `tie mcp`。后台 HTTP MCP 也调用这个 Rust CLI。`packages/tie-mcp` 只留 Skill 模板
 - **连接状态**：只有「本地」和「本地 + 服务器」。本地是工作区，可绑定多个；服务器只绑定一台，绑定后云同步。S3 是服务器存储能力，不是用户可见源。同步见 `docs/sync.md`（用户只感知保存）
 - **无 UI 本地读写**：Rust CLI `tie`（`src-tauri/crates/tie-cli`，`npm run tie -- …`）；页面格式见 `docs/page-format.md`；核心 API 在 `tie-local`。工作区入口为文本 **`.tie` 解决方案**；整树携带为 **`.tiez`**（`tie pack` / `tie unpack`）
-- **MCP**：页面读写只经 Rust `tie` CLI（无 JS 回退）。已有本地工作区的 Agent 保留 `tie mcp`（stdio），绑定服务器后先检查健康状态，正常走 HTTP；异常需用户明确确认后通过 `tie_connection` 许可当前故障期的本地降级，HTTP 成功即撤销。优先用同源登录会话，无会话时由用户提供 MCP token；无应用的原生 HTTP Agent 可直接连接 `/mcp`。本地 MCP 写入后尽力同步一次，检查 `sync.state`，不混淆落盘与同步完成。不要在本机再起 HTTP，也不要用 `node` 启动 `server.js`。缺 CLI 时用 Skill `tie-upgrade-cli` + `tie_doctor`
+- **MCP**：页面读写只经 Rust `tie` CLI（无 JS 回退）。桌面新接入按三态配置：已登录且云端可用时 Agent 直接 HTTP，保留同工作区本地备用；没有可用云端登录时明确配置 `tie mcp` + `TIE_MCP_LOCAL_ONLY=1`；无应用时原生 HTTP + 用户提供的 MCP token。HTTP 配置或旧云端优先桥接切本地必须由用户确认，不能让 Agent 自行选两套工具；恢复 HTTP 前先同步原本地修改并处理冲突。旧 stdio 桥接仍按服务器绑定优先 HTTP，异常经 `tie_connection` 确认当前故障期降级，HTTP 成功即撤销。配置和探测必须在后台执行，实际检查握手、工具、doctor 通道、树与普通页读取，不把配置存在当成 Agent 会话连通。接入见 `docs/agent-mcp.md`。本地写入后尽力同步一次，检查 `sync.state`，区分落盘与同步完成。不要本机另起 HTTP 或用 `node server.js`；缺 CLI 时用 `tie-upgrade-cli` + `tie_doctor`
 - **格式校验**：`tie format check` / MCP `tie_doctor`
 - **文件登记**：桌面与 CLI/MCP 共用 `tie-local::FileRegistry`；Android `content://` 仍走 SAF
 - **Git**：安装包不自带；桌面按需下载到应用数据目录或使用系统 `git`（`TIE_GIT` 可覆盖）。逻辑在 `desktop/git_sync.rs`。同步进程 `tie sync` 对接的是后台 API，不是 Git remote

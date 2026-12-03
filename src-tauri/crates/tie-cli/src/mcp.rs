@@ -35,6 +35,7 @@ struct McpRuntime {
     workspace: Option<LocalWorkspace>,
     http: Result<Option<crate::mcp_http::HttpTransport>, String>,
     server: bool,
+    local_only: bool,
     fallback_confirmed: bool,
     pending: Option<(String, String)>,
     confirmation_number: u64,
@@ -43,6 +44,12 @@ struct McpRuntime {
 
 impl McpRuntime {
     fn new(root: Option<&Path>, source_id: Option<&str>) -> Result<Self, String> {
+        let local_only = match std::env::var("TIE_MCP_LOCAL_ONLY") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(value) if value.is_empty() || value == "0" => false,
+            Ok(value) if value == "1" => true,
+            _ => return Err("TIE_MCP_LOCAL_ONLY 只能设为 0 或 1".to_owned()),
+        };
         let (root, source_id) = if let Some(entry) = root {
             let (root, solution) = tie_local::resolve_workspace_entry(entry)?;
             let source_id = source_id
@@ -57,8 +64,17 @@ impl McpRuntime {
         } else {
             (None, source_id.map(str::to_owned))
         };
-        let server = std::env::var("TIE_MCP_VIA").ok().as_deref() == Some("http");
-        let http = if server {
+        let server = transport_name() == "http";
+        if local_only && server {
+            return Err("本地 MCP 模式不能与服务器 HTTP 模式同时启用".to_owned());
+        }
+        let workspace = if local_only {
+            let root = root.as_ref().ok_or("本地 MCP 模式需要通过 TIE_WORKSPACE 或 --workspace 指定已有工作区")?;
+            Some(LocalWorkspace::open(root, source_id.as_deref())?)
+        } else {
+            None
+        };
+        let http = if server || local_only {
             Ok(None)
         } else {
             crate::mcp_http::HttpTransport::from_workspace(root.as_deref())
@@ -66,9 +82,10 @@ impl McpRuntime {
         Ok(Self {
             root,
             source_id,
-            workspace: None,
+            workspace,
             http,
             server,
+            local_only,
             fallback_confirmed: false,
             pending: None,
             confirmation_number: 0,
@@ -104,6 +121,8 @@ impl McpRuntime {
             if let Some(result) = response.get_mut("result") {
                 let connection_instructions = if self.server {
                     "当前由服务器 HTTP MCP 提供服务。客户端只需连接 HTTP MCP，无需安装本机 Tie 或 CLI；请用 tie_doctor 确认 transport=http。HTTP 异常只报告故障，不降级到本地。本机文件登记、打开提示及导入导出不在此 HTTP 连接的能力范围内。"
+                } else if self.local_only {
+                    "本次接入已由 Tie 明确配置为本地 MCP，内容请求只在所选本地工作区处理。已有服务器绑定不会改变本次连接方式；本地写入后仍会尽力同步，请检查 sync.state。请用 tie_doctor 确认 transport=local。"
                 } else {
                     "有服务器绑定时，内容请求优先使用 HTTP。HTTP 异常不会自动切换本地；调用 tie_connection 查看原因，并先向用户确认，获准后才能 confirm_local。无本地登录会话时请用户提供 MCP token。工具列表成功不代表 HTTP 已连通，请看 tie_doctor.transport。"
                 };
@@ -181,6 +200,9 @@ impl McpRuntime {
     }
 
     fn remote(&mut self, message: &Value) -> Result<Option<Value>, String> {
+        if self.local_only {
+            return Ok(None);
+        }
         if !self.server {
             let updated = crate::mcp_http::HttpTransport::from_workspace(self.root.as_deref());
             let endpoint = |http: &Result<Option<crate::mcp_http::HttpTransport>, String>| {
@@ -611,7 +633,7 @@ fn call_tool(ws: &LocalWorkspace, name: &str, args: &Value) -> Result<Value, Str
         return Ok(json!({
             "ok": true,
             "backend": "tie",
-            "transport": std::env::var("TIE_MCP_VIA").unwrap_or_else(|_| "local".to_owned()),
+            "transport": transport_name(),
             "access": "share",
             "next": "这次通过分享访问：只能看到分享给你的页面和它们的子页面，按各自权限读写",
         }));
@@ -868,22 +890,33 @@ fn doctor(ws: &LocalWorkspace) -> Result<Value, String> {
         "ok": ok,
         "workspace": ws.root().display().to_string(),
         "backend": "tie",
-        "transport": std::env::var("TIE_MCP_VIA").unwrap_or_else(|_| "local".to_owned()),
+        "transport": transport_name(),
         "tieCli": exe,
         "env": {
             "TIE_WORKSPACE": std::env::var("TIE_WORKSPACE").ok(),
             "TIE_ACTOR": std::env::var("TIE_ACTOR").ok(),
+            "TIE_MCP_LOCAL_ONLY": std::env::var("TIE_MCP_LOCAL_ONLY").ok(),
         },
         "formatCheck": report,
         "searchIndex": ws.search_index_status(),
         "next": if !ok {
             "format check 失败：用 tie_get / tie_write 修，不要手写 frontmatter"
-        } else if std::env::var("TIE_MCP_VIA").ok().as_deref() == Some("http") {
+        } else if transport_name() == "http" {
             "这次请求由后台 HTTP MCP 处理"
+        } else if std::env::var("TIE_MCP_LOCAL_ONLY").ok().as_deref() == Some("1") {
+            "本次连接已明确使用本地工作区；本地写入后仍会尽力同步，请检查 sync.state"
         } else {
             "本机 tie 在提供 MCP。绑定服务器时优先 HTTP，异常需用户明确确认后才使用本地工作区"
         }
     }))
+}
+
+fn transport_name() -> &'static str {
+    if std::env::var("TIE_MCP_VIA").ok().as_deref() == Some("http") {
+        "http"
+    } else {
+        "local"
+    }
 }
 
 fn write_page(ws: &LocalWorkspace, args: &Value) -> Result<Value, String> {
@@ -1559,7 +1592,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tie-mcp-change-{}", tie_local::revision_id()));
         let ws = LocalWorkspace::init(&dir, "src_test").unwrap();
         let origin = tie_local::identity::ChangeOrigin { device_id: "device-test".into(), device_name: "Test Device".into(), ..Default::default() };
-        let mut runtime = McpRuntime { root: Some(dir.clone()), source_id: Some("src_test".into()), workspace: Some(ws.clone()), http: Ok(None), server: false, fallback_confirmed: false, pending: None, confirmation_number: 0, origin };
+        let mut runtime = McpRuntime { root: Some(dir.clone()), source_id: Some("src_test".into()), workspace: Some(ws.clone()), http: Ok(None), server: false, local_only: false, fallback_confirmed: false, pending: None, confirmation_number: 0, origin };
         runtime.handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Test Agent","version":"42"}}})).unwrap();
         fn request(runtime: &mut McpRuntime, name: &str, args: Value) -> Value {
             let response = runtime.handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();

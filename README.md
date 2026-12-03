@@ -167,7 +167,7 @@ Tie 内的页面 ID 与跨源链接写在 Markdown Frontmatter 中；迁移目�
 - 浏览器模式不支持 `tie://asset/` 真实附件存储
 - Linux AppImage 安装包尚未提供（当前 Release 为 deb/rpm；Windows 为 msi/nsis）
 - 桌面版支持应用内自动更新（默认 PackHub，GitHub 为回退；需 Release 已签名）；浏览器演示模式与 Android 精简版不支持
-- Agent 知识库：已有本地工作区的 Agent 使用 `tie mcp`。绑定服务器后先检查健康状态，正常走 HTTP；异常需用户确认才降级本地。无应用的远程 Agent 可用用户提供的 MCP token 直接连接 HTTP。`packages/tie-mcp` 只放 Skill 模板
+- Agent 知识库：在设置里按客户端一键检查、配置和验证。云端可用且已登录时直接配置 HTTP；未配置云端或未登录时使用明确本地模式，云端降级需要确认。无应用的远程 Agent 使用 HTTP 和 MCP token。详见 [Agent 接入](docs/agent-mcp.md)。`packages/tie-mcp` 只放 Skill 模板
 
 ## 运行
 
@@ -329,8 +329,10 @@ npm run tauri:android:build
 
 ### 可选：Agent 知识库（Codex / Cursor / Claude Code）
 
-- **已有本地工作区**：存储设置 →「Agent 知识库」→「接入所选客户端」，配置本机 `tie mcp`。绑定后台时健康检查通过后走 HTTP，否则需用户确认降级；纯本地工作区直接在本地处理
-- **没有本地应用**：用户提供服务器签发的 MCP token，原生 HTTP Agent 直接连接 `/mcp`；也可只安装 CLI，通过 `TIE_MCP_URL` 和私有 `TIE_MCP_TOKEN_FILE` 桥接
+- **已安装 Tie**：设置 →「Agent 知识库」→「一键检查并配置」。云端正常且已登录时，直接配置 HTTP 和每个 Agent 的独立授权；只有绑定同一云端工作区的本地目录才能保留为备用。没有可用云端登录时，选择本地工作区，以 `TIE_MCP_LOCAL_ONLY=1` 明确使用本地。
+- **已有云端配置故障**：不会自动覆盖成本地；确认所用副本后再切换。旧版云端优先的 stdio 桥接同样需要确认。切回 HTTP 前必须完成原本地工作区的同步并处理冲突。
+- **没有本地应用**：网页中填写 MCP 地址和令牌可验证真实 HTTP 连接，按 Codex/Cursor/Claude Code 复制接入提示词。令牌不进入提示词，客户端通过凭据设置或私有环境变量取得。已有有效配置时提示词只要求重连验收，不覆盖授权。
+- **验收**：配置写入、Tie 服务验证和 Agent 当前会话验收分别显示。检查实际握手、工具、`tie_doctor.transport`、分类树及可读普通页；空库或只有加密页时说明未验收正文。Tie 内检查不代表其他 Agent 的当前会话已经加载工具。
 - **命令行**：
 
 ```bash
@@ -338,7 +340,7 @@ npm run mcp:setup -- --workspace /path/to/workspace --url http://后台主机:87
 # --url 保留为桥接的 TIE_MCP_URL；不传时从工作区绑定读取
 ```
 
-配置与 Skill 见 [`packages/tie-mcp/README.md`](packages/tie-mcp/README.md)。
+接入规则见 [Agent 接入](docs/agent-mcp.md)；兼容桥接与 Skill 见 [`packages/tie-mcp/README.md`](packages/tie-mcp/README.md)。
 
 ## 桌面 / 移动端代码结构（Rust）
 

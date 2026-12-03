@@ -179,7 +179,7 @@ struct Agent {
 }
 
 impl Agent {
-    fn start(directory: &TestDirectory, workspace: Option<&Path>, env: &[(&str, &str)]) -> Self {
+    fn command(directory: &TestDirectory, workspace: Option<&Path>, env: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tie-cli"));
         command
             .arg("mcp")
@@ -196,6 +196,7 @@ impl Agent {
             "TIE_MCP_TOKEN_FILE",
             "TIE_MCP_WORKSPACE",
             "TIE_MCP_VIA",
+            "TIE_MCP_LOCAL_ONLY",
         ] {
             command.env_remove(key);
         }
@@ -208,7 +209,11 @@ impl Agent {
         for (key, value) in env {
             command.env(key, value);
         }
-        let mut child = command.spawn().unwrap();
+        command
+    }
+
+    fn start(directory: &TestDirectory, workspace: Option<&Path>, env: &[(&str, &str)]) -> Self {
+        let mut child = Self::command(directory, workspace, env).spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (sender, output) = mpsc::channel();
@@ -272,6 +277,115 @@ fn bind(workspace: &LocalWorkspace, server: &HttpServer) {
         .to_string(),
     )
     .unwrap();
+}
+
+#[test]
+fn explicit_local_mode_never_probes_or_reads_the_bound_http_server() {
+    let directory = TestDirectory::new();
+    let workspace = directory.workspace();
+    let original = workspace.write_page(WritePageInput {
+        title: Some("Explicit local page".into()),
+        markdown: Some("Only read from this device".into()),
+        ..Default::default()
+    }).unwrap();
+    let server = HttpServer::start(true);
+    bind(&workspace, &server);
+    let mut agent = Agent::start(&directory, Some(workspace.root()), &[
+        ("TIE_MCP_LOCAL_ONLY", "1"),
+        ("TIE_MCP_URL", &server.endpoint),
+        ("TIE_MCP_TOKEN", "test-user-token"),
+    ]);
+    let initialized = agent.request("initialize", json!({"clientInfo":{"name":"Local fixture","version":"1"}}));
+    assert!(initialized["result"]["instructions"].as_str().unwrap().contains("明确配置为本地 MCP"));
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "tie");
+    let tools = agent.request("tools/list", json!({}));
+    assert!(!tools["result"]["tools"].as_array().unwrap().is_empty());
+    let status = tool_value(&agent.call("tie_connection", json!({"action":"status"})));
+    assert_eq!(status["mode"], "local_only");
+    assert_eq!(status["transport"], "local");
+    let doctor = tool_value(&agent.call("tie_doctor", json!({})));
+    assert_eq!(doctor["ok"], true);
+    assert_eq!(doctor["transport"], "local");
+    assert_eq!(doctor["env"]["TIE_MCP_LOCAL_ONLY"], "1");
+    assert!(doctor["next"].as_str().unwrap().contains("明确使用本地"));
+    assert_eq!(tool_value(&agent.call("tie_get", json!({"id_or_title":original.page.id})))["id"], original.page.id);
+    assert_eq!(agent.call("tie_secret_search", json!({}))["result"]["isError"], true);
+    assert!(server.received.lock().unwrap().is_empty());
+
+    let saved = agent.call("tie_write", json!({"title":"Local edit","markdown":"Saved while logged out"}));
+    assert_eq!(saved["result"]["isError"], false);
+    let saved = tool_value(&saved);
+    assert_eq!(saved["sync"]["state"], "pending");
+    assert!(workspace.get_by_id(saved["page"]["id"].as_str().unwrap()).unwrap().is_some());
+    assert!(server.received.lock().unwrap().is_empty());
+}
+
+#[test]
+fn explicit_zero_keeps_the_normal_http_route_and_confirmation_gate() {
+    let directory = TestDirectory::new();
+    let workspace = directory.workspace();
+    let server = HttpServer::start(true);
+    bind(&workspace, &server);
+    let mut agent = Agent::start(&directory, Some(workspace.root()), &[
+        ("TIE_MCP_LOCAL_ONLY", "0"), ("TIE_MCP_TOKEN", "test-user-token"),
+    ]);
+    assert_eq!(tool_value(&agent.call("tie_doctor", json!({})))["transport"], "http");
+    server.healthy.store(false, Ordering::Relaxed);
+    let blocked = agent.call("tie_doctor", json!({}));
+    assert_eq!(blocked["result"]["isError"], true);
+    assert_eq!(tool_value(&blocked)["code"], "HTTP_FALLBACK_CONFIRMATION_REQUIRED");
+}
+
+#[test]
+fn bound_workspace_without_login_still_requires_confirmation_by_default() {
+    let directory = TestDirectory::new();
+    let workspace = directory.workspace();
+    let server = HttpServer::start(true);
+    bind(&workspace, &server);
+    let mut agent = Agent::start(&directory, Some(workspace.root()), &[]);
+    let blocked = agent.call("tie_doctor", json!({}));
+    assert_eq!(blocked["result"]["isError"], true);
+    let details = tool_value(&blocked);
+    assert_eq!(details["code"], "HTTP_FALLBACK_CONFIRMATION_REQUIRED");
+    assert_eq!(details["authorizationRequired"], true);
+    assert_eq!(details["localFallbackAllowed"], false);
+    assert!(details["reason"].as_str().unwrap().starts_with("MCP_AUTH_REQUIRED"));
+    assert!(server.received.lock().unwrap().iter().all(|request| request.start.starts_with("GET /health ")));
+    assert!(!directory.0.join("app-data/backend-session.json").exists());
+}
+
+#[test]
+fn invalid_local_mode_and_missing_workspace_fail_before_network_access() {
+    let directory = TestDirectory::new();
+    let workspace = directory.workspace();
+    let server = HttpServer::start(true);
+    bind(&workspace, &server);
+    for invalid in ["true", "yes", " 1", "invalid"] {
+        let output = Agent::command(&directory, Some(workspace.root()), &[
+            ("TIE_MCP_LOCAL_ONLY", invalid), ("TIE_MCP_URL", &server.endpoint),
+        ]).stderr(Stdio::piped()).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("TIE_MCP_LOCAL_ONLY 只能设为 0 或 1"));
+    }
+    let output = Agent::command(&directory, None, &[
+        ("TIE_MCP_LOCAL_ONLY", "1"), ("TIE_MCP_URL", &server.endpoint),
+        ("TIE_MCP_TOKEN", "test-user-token"),
+    ]).stderr(Stdio::piped()).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("本地 MCP 模式需要"));
+    for invalid_workspace in [directory.0.join("missing"), directory.0.clone()] {
+        let output = Agent::command(&directory, Some(&invalid_workspace), &[
+            ("TIE_MCP_LOCAL_ONLY", "1"), ("TIE_MCP_URL", &server.endpoint),
+        ]).stderr(Stdio::piped()).output().unwrap();
+        assert!(!output.status.success());
+        assert!(!invalid_workspace.join("pages").exists());
+    }
+    let output = Agent::command(&directory, Some(workspace.root()), &[
+        ("TIE_MCP_LOCAL_ONLY", "1"), ("TIE_MCP_VIA", "http"),
+    ]).stderr(Stdio::piped()).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("不能与服务器 HTTP 模式同时启用"));
+    assert!(server.received.lock().unwrap().is_empty());
 }
 
 #[test]

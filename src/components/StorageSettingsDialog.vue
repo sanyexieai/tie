@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { openPath } from '@tauri-apps/plugin-opener'
 import { getVersion } from '@tauri-apps/api/app'
-import TieSelect from '@/components/TieSelect.vue'
+import AgentMcpSettings from '@/components/AgentMcpSettings.vue'
 import type { StorageSource } from '@/types'
 import { DEFAULT_PAGE_ICON } from '@/constants/page'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -18,16 +18,6 @@ import {
   type AiTaggingConfig,
   type AiTaggingMode,
 } from '@/services/ai-tagging'
-import {
-  AGENT_CLIENT_OPTIONS,
-  configureAgentMcp,
-  fetchAgentMcpStatus,
-  loadCodexMcpPreference,
-  saveCodexMcpPreference,
-  type AgentClientId,
-  type AgentMcpStatus,
-} from '@/services/codex-mcp'
-import { buildMcpHandoffPrompt } from '@/services/mcp-handoff'
 import { pageBoundToSource } from '@/services/page-sources'
 import { isBackendSourceId, isBackendManagedS3SourceId, defaultBackendEndpoint } from '@/services/backend'
 import { isS3SourceId, providerForS3Source } from '@/services/s3'
@@ -112,37 +102,6 @@ const aiCliStatus = ref<AiCliStatus | null>(null)
 const aiCliScanning = ref(false)
 const aiCliClientOptions = AI_CLI_CLIENT_OPTIONS
 const codexFormOpen = ref(false)
-const agentMcpStatus = ref<AgentMcpStatus | null>(null)
-const codexScanning = ref(false)
-const initialPref = loadCodexMcpPreference()
-const codexSourceId = ref<string | null>(initialPref.sourceId)
-const selectedClients = ref<AgentClientId[]>(initialPref.clients ?? ['codex', 'cursor', 'claude'])
-const codexBusy = ref(false)
-const codexError = ref('')
-const codexNotice = ref('')
-const mcpMode = ref<'http' | 'local'>(supportsAgentSkills.value ? 'local' : 'http')
-const mcpModeOptions: { value: 'http' | 'local'; label: string }[] = [
-  { value: 'local', label: '本机桥接' },
-  { value: 'http', label: 'HTTP 直连' },
-]
-const mcpHandoffCopied = ref(false)
-const mcpCopying = ref(false)
-const tieCliPath = ref<string | null>(null)
-let mcpHandoffTimer = 0
-
-const remoteMcpUrl = computed(() => (
-  backend.connected && backend.mcp?.enabled && backend.mcp.running && backend.mcp.url ? backend.mcp.url : ''
-))
-const mcpStatusText = computed(() => {
-  if (backend.connected) {
-    if (remoteMcpUrl.value) return `HTTP 直连可用 · ${remoteMcpUrl.value}`
-    if (!backend.mcp) return '无法确认服务器 MCP 状态，请检查服务器连接后重试'
-    if (backend.mcp?.enabled) return `后台 HTTP 未启动${backend.mcp.error ? ` · ${backend.mcp.error}` : ''}`
-    return '后台 MCP HTTP · 未开启。请管理员在后台「服务」里打开'
-  }
-  return 'HTTP 直连需要先绑定服务器并开启 MCP'
-})
-const agentClientOptions = AGENT_CLIENT_OPTIONS
 const appVersion = ref('—')
 const checkingAppUpdate = computed(() => appUpdateState.phase === 'checking')
 const updateConfigVisible = ref(false)
@@ -280,192 +239,11 @@ const settingsOrderedSources = computed(() => {
   return visible.filter((source) => source.kind === 'local' || source.kind === 'smb' || (source.kind === 's3' && !isBackendManagedS3SourceId(source.id)))
 })
 const defaultSourceId = computed(() => store.defaultStorageSourceId)
-const fileMcpSources = computed(() => orderedSources.value.filter((source) => (
-  (source.kind === 'local' || source.kind === 'smb')
-  && !source.temporary
-  && source.available !== false
-  && Boolean(source.path)
-)))
-const defaultMcpSourceId = computed(() => {
-  if (defaultSourceId.value && fileMcpSources.value.some((source) => source.id === defaultSourceId.value)) {
-    return defaultSourceId.value
-  }
-  return fileMcpSources.value[0]?.id ?? null
-})
-const selectedMcpSource = computed(() => fileMcpSources.value.find((source) => source.id === codexSourceId.value) ?? null)
-const codexSourceOptions = computed(() => {
-  if (!fileMcpSources.value.length) {
-    return [{ value: null as string | null, label: '暂无工作区', disabled: true }]
-  }
-  return fileMcpSources.value.map((source) => ({
-    value: source.id as string | null,
-    label: source.id === defaultMcpSourceId.value ? `默认 · ${source.name}` : source.name,
-  }))
-})
-const codexStatusSummary = computed(() => {
-  if (remoteMcpUrl.value) return `HTTP 直连可用 · ${remoteMcpUrl.value}`
-  if (!isDesktop) return 'HTTP 直连需要后台开启 MCP'
-  if (codexScanning.value) return '正在检测本机桥接…'
-  const stale = agentMcpStatus.value?.clients.find((item) => item.error)
-  if (stale?.error) return stale.error
-  if (tieCliPath.value) return '本地 MCP · tie mcp'
-  return agentMcpStatus.value?.mcpError ?? '本机桥接 · 点击配置'
-})
-
-const anySelectedConfigured = computed(() => {
-  const selected = new Set(selectedClients.value)
-  return (agentMcpStatus.value?.clients ?? []).some((item) => selected.has(item.id as AgentClientId) && item.configured)
-})
-
-function persistAgentPreference() {
-  saveCodexMcpPreference({ sourceId: codexSourceId.value, clients: selectedClients.value })
-}
-
-function ensureCodexSourceSelection() {
-  if (codexSourceId.value && fileMcpSources.value.some((source) => source.id === codexSourceId.value)) return
-  codexSourceId.value = defaultMcpSourceId.value
-  persistAgentPreference()
-}
-
-async function refreshCodexStatus() {
-  if (!isDesktop || codexScanning.value) return
-  codexScanning.value = true
-  try {
-    agentMcpStatus.value = await fetchAgentMcpStatus()
-    tieCliPath.value = agentMcpStatus.value?.serverPath ?? null
-  } catch {
-    agentMcpStatus.value = null
-    tieCliPath.value = null
-  } finally {
-    codexScanning.value = false
-  }
-}
-
-function toggleCodexForm() {
-  codexFormOpen.value = !codexFormOpen.value
-  if (codexFormOpen.value) {
-    if (supportsAgentSkills.value) {
-      ensureCodexSourceSelection()
-      void refreshCodexStatus()
-    }
-    if (backend.connected) void backend.refreshMcp()
-  }
-}
-
-function onCodexSourceChange() {
-  persistAgentPreference()
-  codexError.value = ''
-  codexNotice.value = ''
-}
-
-const mcpHandoff = computed(() => {
-  if (mcpMode.value === 'http') {
-    return {
-      prompt: remoteMcpUrl.value ? buildMcpHandoffPrompt({ mode: 'http', mcpUrl: remoteMcpUrl.value }) : '',
-      message: mcpStatusText.value,
-    }
-  }
-  if (codexScanning.value) return { prompt: '', message: '正在检测本机桥接…' }
-  const source = selectedMcpSource.value
-  if (!source?.path) return { prompt: '', message: '请选择一个可用的本地工作区' }
-  if (!tieCliPath.value) return { prompt: '', message: '未找到 tie CLI，本机桥接暂不可用' }
-  const selected = new Set(selectedClients.value)
-  const known = agentMcpStatus.value?.clients ?? []
-  const clients = AGENT_CLIENT_OPTIONS.filter((item) => selected.has(item.id)).map((item) => ({
-    id: item.id,
-    label: item.label,
-    configPath: known.find((status) => status.id === item.id)?.configPath,
-  }))
-  return { prompt: buildMcpHandoffPrompt({
-    mode: 'local',
-    workspaceName: source.name,
-    workspacePath: source.path,
-    cliPath: tieCliPath.value,
-    clients,
-  }), message: '本机桥接已就绪，服务器连接和授权由 MCP 进程处理' }
-})
-
-async function copyMcpHandoff() {
-  if (mcpCopying.value) return
-  mcpCopying.value = true
-  mcpHandoffCopied.value = false
-  codexError.value = ''
-  try {
-    if (mcpMode.value === 'http') await backend.refreshMcp()
-    const { prompt, message } = mcpHandoff.value
-    if (!prompt) { codexError.value = message; return }
-    try {
-      await navigator.clipboard.writeText(prompt)
-    } catch {
-      const area = document.createElement('textarea')
-      area.value = prompt
-      area.setAttribute('readonly', '')
-      area.style.position = 'fixed'
-      area.style.left = '-9999px'
-      document.body.appendChild(area)
-      area.select()
-      document.execCommand('copy')
-      area.remove()
-    }
-    mcpHandoffCopied.value = true
-    window.clearTimeout(mcpHandoffTimer)
-    mcpHandoffTimer = window.setTimeout(() => { mcpHandoffCopied.value = false }, 2000)
-  } finally {
-    mcpCopying.value = false
-  }
-}
-
-function toggleAgentClient(id: AgentClientId) {
-  const set = new Set(selectedClients.value)
-  if (set.has(id)) {
-    if (set.size === 1) return
-    set.delete(id)
-  } else {
-    set.add(id)
-  }
-  selectedClients.value = AGENT_CLIENT_OPTIONS.map((item) => item.id).filter((item) => set.has(item))
-  persistAgentPreference()
-  codexError.value = ''
-  codexNotice.value = ''
-}
-
-function clientConfigured(id: AgentClientId) {
-  return agentMcpStatus.value?.clients.some((item) => item.id === id && item.configured) ?? false
-}
+function toggleCodexForm() { codexFormOpen.value = !codexFormOpen.value }
 
 function openSkillsWorkspace() {
   emit('close')
   void store.openSkillManager()
-}
-
-async function applyCodexMcp() {
-  ensureCodexSourceSelection()
-  const source = selectedMcpSource.value
-  if (!source?.path) {
-    codexError.value = '请选择一个可用的工作区'
-    return
-  }
-  if (!selectedClients.value.length) {
-    codexError.value = '请至少选择一个客户端'
-    return
-  }
-  codexBusy.value = true
-  codexError.value = ''
-  codexNotice.value = ''
-  try {
-    persistAgentPreference()
-    agentMcpStatus.value = await configureAgentMcp(source.path, selectedClients.value, remoteMcpUrl.value || null)
-    await store.refreshSkills()
-    const labels = selectedClients.value
-      .map((id) => AGENT_CLIENT_OPTIONS.find((item) => item.id === id)?.label ?? id)
-      .join('、')
-    codexNotice.value = `已为 ${labels} 写入本机 tie mcp。后台正常时优先使用 HTTP，异常降级须用户明确确认。请新开一个对话。`
-    window.setTimeout(() => { codexNotice.value = '' }, 8000)
-  } catch (error) {
-    codexError.value = error instanceof Error ? error.message : String(error)
-  } finally {
-    codexBusy.value = false
-  }
 }
 
 const sourcePageStats = computed(() => new Map(orderedSources.value.map((source) => {
@@ -718,7 +496,6 @@ onBeforeUnmount(() => {
   document.removeEventListener('click', closeAiModeMenu)
   finishSourceDrag()
   if (updateTitleTapTimer) clearTimeout(updateTitleTapTimer)
-  window.clearTimeout(mcpHandoffTimer)
 })
 
 async function openGitSync(sourceId: string) {
@@ -1107,11 +884,11 @@ function restoreDefaultUpdateEndpoints() {
           @click="toggleAiForm"
         >AI 标签提取</button>
         <button
-          v-if="supportsAgentSkills || backend.connected"
+          v-if="supportsAgentSkills || !isDesktop || backend.connected"
           type="button"
           :class="{ active: codexFormOpen }"
           :aria-expanded="codexFormOpen"
-          :title="codexStatusSummary"
+          title="检查和配置 Agent 知识库连接"
           @click="toggleCodexForm"
         >Agent 知识库</button>
         <button v-if="store.syncConflictsCount > 0" class="storage-conflict-notice" type="button" disabled>{{ store.syncConflictsCount }} 个同步冲突 · 见下方列表</button>
@@ -1277,63 +1054,7 @@ function restoreDefaultUpdateEndpoints() {
       </form>
       <p v-if="!aiFormOpen && aiNotice" class="minio-config-notice">{{ aiNotice }}</p>
 
-      <form v-if="(supportsAgentSkills || backend.connected) && codexFormOpen" class="minio-config-form codex-mcp-form" @submit.prevent="applyCodexMcp">
-        <strong>Agent 知识库</strong>
-        <label v-if="supportsAgentSkills">
-          <span>接入方式</span>
-          <TieSelect v-model="mcpMode" :options="mcpModeOptions" aria-label="MCP 接入方式" :disabled="mcpCopying || codexBusy" @change="mcpHandoffCopied = false; codexError = ''; codexNotice = ''" />
-        </label>
-        <small v-if="mcpMode === 'http'">HTTP 直连只需要服务器地址和 MCP 令牌，令牌在服务器「我的账号」页签发。</small>
-        <small v-else>使用本机桥接接入本地工作区并同步 Skills，服务器连接和授权由 MCP 进程处理。</small>
-        <template v-if="mcpMode === 'local'">
-        <label>
-          <span>工作区</span>
-          <TieSelect
-            v-model="codexSourceId"
-            :options="codexSourceOptions"
-            :disabled="!fileMcpSources.length || codexBusy"
-            @change="onCodexSourceChange"
-          />
-        </label>
-        <small v-if="selectedMcpSource" class="codex-mcp-path">{{ selectedMcpSource.path }}</small>
-        <div class="codex-mcp-clients" role="group" aria-label="接入客户端">
-          <label
-            v-for="client in agentClientOptions"
-            :key="client.id"
-            class="minio-config-checkbox"
-          >
-            <input
-              type="checkbox"
-              :checked="selectedClients.includes(client.id)"
-              :disabled="codexBusy"
-              @change="toggleAgentClient(client.id)"
-            />
-            <span>
-              {{ client.label }}
-              <em v-if="clientConfigured(client.id)">已接入</em>
-              <em v-else-if="agentMcpStatus?.clients.find((item) => item.id === client.id)?.workspacePath">未连接</em>
-              <small>{{ client.hint }}</small>
-            </span>
-          </label>
-        </div>
-        </template>
-        <div class="mcp-handoff">
-          <div>
-            <strong>{{ mcpMode === 'http' ? 'HTTP 直连' : '本机桥接' }}</strong>
-            <small>{{ mcpHandoff.message }}</small>
-          </div>
-          <button type="button" :disabled="mcpCopying || !mcpHandoff.prompt" @click="copyMcpHandoff">{{ mcpCopying ? '正在检查…' : mcpHandoffCopied ? '已复制' : '复制接入提示词' }}</button>
-        </div>
-        <p v-if="codexError" class="backend-error">{{ codexError }}</p>
-        <div>
-          <button type="button" :disabled="codexBusy" @click="codexFormOpen = false">取消</button>
-          <button v-if="mcpMode === 'local'" type="button" :disabled="!selectedMcpSource" @click="openSkillsWorkspace">管理 Skills</button>
-          <button v-if="mcpMode === 'local'" type="submit" :disabled="codexBusy || !selectedMcpSource || !selectedClients.length || !tieCliPath">
-            {{ codexBusy ? '正在接入…' : (anySelectedConfigured ? '更新本机桥接' : '接入本机桥接') }}
-          </button>
-        </div>
-        <p v-if="codexNotice" class="minio-config-notice">{{ codexNotice }}</p>
-      </form>
+      <AgentMcpSettings v-if="codexFormOpen" @close="codexFormOpen = false" />
 
       <div v-if="settingsOrderedSources.length || supportsAgentSkills" ref="storageListEl" class="storage-settings-list">
         <div
