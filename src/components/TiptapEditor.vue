@@ -4,7 +4,7 @@ import { EditorContent, useEditor } from '@tiptap/vue-3'
 import type { Editor } from '@tiptap/core'
 import { Extension, mergeAttributes } from '@tiptap/core'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
-import { AllSelection, Selection, TextSelection, type SelectionBookmark } from '@tiptap/pm/state'
+import { AllSelection, Selection, TextSelection, type SelectionBookmark, type Transaction } from '@tiptap/pm/state'
 import { closeHistory } from '@tiptap/pm/history'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
@@ -12,6 +12,7 @@ import StarterKit from '@tiptap/starter-kit'
 import Link from '@tiptap/extension-link'
 import { TieCodeBlock } from '@/extensions/code-block'
 import { WikiLink, wikiPageHref } from '@/extensions/wiki-link'
+import { parseLinkMarkdown } from '@/extensions/link-markdown'
 import EditorContextMenu from '@/components/EditorContextMenu.vue'
 import BlockSourceEditor from '@/components/BlockSourceEditor.vue'
 import { applyBlockSource, mapBlockSource, startBlockSource, type BlockSourceSession } from '@/services/block-source'
@@ -38,6 +39,7 @@ import { isProtectedImageDataUrl, protectedImageDataUrl } from '@/services/prote
 import { cachedFileResource, canRebindRegisteredFile, listRegisteredFiles, probeRelativePath, resolveRegisteredFile } from '@/services/files'
 import { fileIdFromFilesRelative } from '@/services/storage/blobs-path'
 import type { SyncedResources } from '@/services/backend-sync'
+import type { UploadedPageFile } from '@/services/page-file-upload'
 import { pickLinkedResource, linkableSources, rebindLinkedResource, sourceChipLabel } from '@/services/link-actions'
 import {
   applyLocalLinkClasses,
@@ -56,8 +58,8 @@ import {
   sourceById,
 } from '@/services/link-runtime'
 
-const props = defineProps<{ modelValue: string; pages: Page[]; sources: StorageSource[]; pageId: string; spellcheck: boolean; createLinkedPage?: (title: string) => Promise<Page>; expandToChild?: (title: string) => Promise<Page>; enablePheromone?: boolean; enableBlockSource?: boolean; liveMarkdown?: boolean; backgroundStarted?: boolean; privateDocument?: boolean; protectedPageActions?: boolean; readonly?: boolean }>()
-const emit = defineEmits<{ 'update:modelValue': [markdown: string]; navigate: [pageId: string]; 'create-child': []; 'source-dirty': [dirty: boolean] }>()
+const props = defineProps<{ modelValue: string; pages: Page[]; sources: StorageSource[]; pageId: string; spellcheck: boolean; createLinkedPage?: (title: string) => Promise<Page>; expandToChild?: (title: string) => Promise<Page>; enablePheromone?: boolean; enableBlockSource?: boolean; liveMarkdown?: boolean; backgroundStarted?: boolean; privateDocument?: boolean; protectedPageActions?: boolean; readonly?: boolean; fileUpload?: boolean }>()
+const emit = defineEmits<{ 'update:modelValue': [markdown: string]; navigate: [pageId: string]; 'create-child': []; 'source-dirty': [dirty: boolean]; 'upload-files': [] }>()
 const lowlight = createLowlight(common)
 const assetRefreshers = new Map<HTMLImageElement, () => void>()
 const pheromoneEnabled = computed(() => Boolean(props.enablePheromone && (!props.privateDocument || props.protectedPageActions)))
@@ -536,6 +538,7 @@ function createTieImagePasteExtension() {
               return runImagePaste(event, tiptapEditor)
             },
             handleDrop(view, event) {
+              if (!tiptapEditor.isEditable) return false
               if (!(event instanceof DragEvent)) return false
               const image = [...(event.dataTransfer?.files ?? [])].find((file) => isImageFile(file))
               if (!image) return false
@@ -758,6 +761,7 @@ const slashCommands: SlashCommand[] = [
     if (src) editor.chain().focus().setImage({ src }).run()
   } },
   { id: 'image-upload', label: '上传图片', hint: '从设备选择图片', keywords: ['image', '图片', 'upload', '上传', '本地图片'], run: (editor) => pickLocalImage(editor) },
+  { id: 'file-upload', label: '上传文件', hint: '保存文件副本，也可直接拖入正文', keywords: ['file', 'attachment', 'upload', '文件', '附件', '上传'], run: () => emit('upload-files') },
   { id: 'table', label: '表格', hint: '插入 3 × 3 表格', keywords: ['table', '表格'], run: (editor) => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run() },
   { id: 'divider', label: '分割线', hint: '分隔内容区域', keywords: ['divider', '分割', 'horizontal'], run: (editor) => editor.chain().focus().setHorizontalRule().run() },
   { id: 'page-link', label: '链接页面', hint: '关联知识库中的页面', keywords: ['link', 'page', '链接', '关联', '页面'], run: () => openSlashPagePicker() },
@@ -768,9 +772,10 @@ const slashCommands: SlashCommand[] = [
   { id: 'expand-child', label: '展开为子页面', hint: '用当前这句话做标题，并留在父页面', keywords: ['expand', 'turn', '展开', '子页面', '句子'], run: (editor) => { void expandParagraphToChild(editor) } },
 ]
 
-const availableCommands = computed(() => props.privateDocument
-    ? slashCommands.filter((command) => !['image', 'local-file', 'local-directory', 'relative-path', ...(!props.protectedPageActions ? ['child-page', 'expand-child'] : [])].includes(command.id))
-    : slashCommands)
+const availableCommands = computed(() => slashCommands.filter((command) => {
+  if (command.id === 'file-upload' && !props.fileUpload) return false
+  return !props.privateDocument || !['image', 'local-file', 'local-directory', 'relative-path', ...(!props.protectedPageActions ? ['child-page', 'expand-child'] : [])].includes(command.id)
+}))
 
 const filteredCommands = computed(() => {
   const commands = availableCommands.value
@@ -1097,6 +1102,7 @@ const tieLinkOptions = {
 
 /** Bake relative/absolute chip classes into <a> so ProseMirror re-renders keep ADR styles. */
 const TieLink = Link.extend({
+  parseMarkdown: parseLinkMarkdown,
   renderHTML({ HTMLAttributes }) {
     const href = String(HTMLAttributes.href || '')
     const allowed = this.options.isAllowedUri(href, {
@@ -2161,7 +2167,30 @@ onBeforeUnmount(() => {
   editor.value?.destroy()
 })
 
-defineExpose({ undo, redo, findText, focusBlank: focusNextWritingLine, flushSource, discardSource })
+function createFileInsertionTarget(coords?: { left: number; top: number }) {
+  const current = editor.value
+  if (!current?.isEditable || !flushSource({ close: true })) return null
+  const pageId = props.pageId
+  const position = coords ? current.view.posAtCoords(coords)?.pos : undefined
+  let bookmark = (position === undefined ? current.state.selection : Selection.near(current.state.doc.resolve(position))).getBookmark()
+  const mapTarget = ({ transaction }: { transaction: Transaction }) => { bookmark = bookmark.map(transaction.mapping) }
+  current.on('transaction', mapTarget)
+  return {
+    insert(file: UploadedPageFile) {
+      if (current.isDestroyed || !current.isEditable || props.pageId !== pageId) return
+      if (!flushSource({ close: true })) throw new Error('局部源码尚未完成，请应用或取消后重新插入文件')
+      const selection = bookmark.resolve(current.state.doc)
+      const content = file.image
+        ? { type: 'image', attrs: { src: file.href, alt: file.title } }
+        : { type: 'text', text: file.title, marks: [{ type: 'link', attrs: { href: file.href } }] }
+      current.chain().focus().insertContentAt({ from: selection.from, to: selection.to }, { type: 'paragraph', content: [content] }).command(({ tr }) => { tr.setStoredMarks([]); return true }).run()
+      scheduleDecorateFileLinks()
+    },
+    dispose() { current.off('transaction', mapTarget) },
+  }
+}
+
+defineExpose({ undo, redo, findText, focusBlank: focusNextWritingLine, flushSource, discardSource, createFileInsertionTarget })
 </script>
 
 <template>

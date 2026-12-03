@@ -11,7 +11,7 @@ import { isMobileClient } from '@/services/platform'
 const emit = defineEmits<{ close: [] }>()
 
 const progressLabel = computed(() => {
-  if (appUpdateState.phase === 'installing') return '正在安装并重启…'
+  if (appUpdateState.phase === 'installing') return isMobileClient.value ? '请在系统中确认安装，首次需允许此来源' : '正在安装并重启…'
   if (appUpdateState.phase === 'downloaded') return '安装包已下载，可手动安装'
   if (appUpdateState.phase === 'downloading') {
     return appUpdateState.progress == null

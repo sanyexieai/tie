@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
 import { check, type DownloadEvent, type Update } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
-import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener'
+import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import { reactive, readonly } from 'vue'
 import {
   APP_UPDATE_CHECK_TIMEOUT_MS,
@@ -104,7 +104,7 @@ export function appUpdateModeHint(): string {
   if (runtime === 'browser') return '浏览器演示模式'
   if (supportsAutoAppUpdate()) return '支持自动更新；失败时可下载安装包手动安装'
   if (runtime === 'mobile-release' || runtime === 'mobile-dev') {
-    return '移动端不支持应用内自动安装，可下载 APK 后手动安装'
+    return '下载 APK 后由系统确认安装；首次安装需允许此来源'
   }
   if (runtime === 'desktop-dev') return '开发版仅支持下载安装包手动安装'
   if (hasCustomUpdateEndpoints()) return '已启用自定义更新源，将下载安装包手动安装'
@@ -313,7 +313,7 @@ function onPluginDownloadEvent(event: DownloadEvent) {
 
 async function openDownloadedArtifact(path: string) {
   if (isMobileClient.value) {
-    await openPath(path)
+    await invoke('open_downloaded_update', { path })
     return
   }
   await revealItemInDir(path)
@@ -444,11 +444,16 @@ export async function downloadAppUpdateToLocal() {
 
 export async function openDownloadedAppUpdate() {
   if (!state.downloadedPath) return false
+  state.phase = 'installing'
+  state.error = null
   try {
     await openDownloadedArtifact(state.downloadedPath)
+    state.phase = 'downloaded'
     return true
   } catch (error) {
-    setError(formatUpdaterError(error, '无法打开安装包', 'install'))
+    // An installation permission prompt can be declined; keep the downloaded APK ready to retry.
+    state.phase = 'downloaded'
+    state.error = formatUpdaterError(error, '无法打开安装包', 'install')
     return false
   }
 }
@@ -485,28 +490,9 @@ export async function downloadAndInstallAppUpdate() {
     }
   }
 
-  const path = await downloadAppUpdateToLocal()
+  const path = state.downloadedPath ?? await downloadAppUpdateToLocal()
   if (!path) return false
-
-  if (isMobileClient.value) {
-    try {
-      await openDownloadedArtifact(path)
-      state.error = null
-      return true
-    } catch (error) {
-      setError(`${formatUpdaterError(error, '无法唤起安装程序', 'install')} 安装包已保存到：${path}`)
-      return false
-    }
-  }
-
-  try {
-    await openDownloadedArtifact(path)
-    state.error = null
-    return true
-  } catch (error) {
-    setError(`${formatUpdaterError(error, '无法打开安装包', 'install')} 文件已保存到：${path}`)
-    return false
-  }
+  return openDownloadedAppUpdate()
 }
 
 export async function checkForAppUpdateOnStartup() {

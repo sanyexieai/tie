@@ -3,7 +3,9 @@ package com.tie.knowledge
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.Settings
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
@@ -18,8 +20,40 @@ class SafPickArgs {
   var kind: String = "file"
 }
 
+@InvokeArg
+class InstallUpdateArgs {
+  lateinit var path: String
+}
+
 @TauriPlugin
 class SafPlugin(private val activity: Activity) : Plugin(activity) {
+  @Command
+  fun installUpdate(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(InstallUpdateArgs::class.java)
+      val intent = UpdateInstaller.intent(activity, args.path)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
+        val permission = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
+        startActivityForResult(invoke, permission, "installPermissionResult")
+        return
+      }
+      activity.startActivity(intent)
+      invoke.resolve()
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "无法启动安装程序")
+    }
+  }
+
+  @ActivityCallback
+  fun installPermissionResult(invoke: Invoke, result: ActivityResult) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
+      invoke.reject("尚未允许 Tie 安装应用，请在系统设置中允许此来源后重试")
+      return
+    }
+    // Settings does not reliably return RESULT_OK; query the actual permission after returning.
+    installUpdate(invoke)
+  }
+
   @Command
   fun pick(invoke: Invoke) {
     try {

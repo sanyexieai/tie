@@ -16,7 +16,8 @@ CI（扁平产物目录）::
 默认**不传** version/build，由 PackHub 当前版本末位 +1、build +1。
 同一轮多平台会沿用第一次上传返回的号，避免连加。
 只有 ``--version`` / ``--build``、环境变量或 CI 的 ``RELEASE_TAG``（兼容 ``GITHUB_REF_NAME``）才会钉死版本。
-自动生成的 tauri-latest.json 会与线上已有桌面平台条目合并；只有 ``--replace-manifest`` 才会整份覆盖。
+tauri-latest.json 只与线上相同版本的平台条目合并；跨版本只保留本次清单中的平台。
+``--replace-manifest`` 会直接使用本次清单，不做合并。
 """
 
 from __future__ import annotations
@@ -246,22 +247,6 @@ def link_or_copy(src: Path, dest: Path) -> None:
         shutil.copy2(src, dest)
 
 
-def has_desktop_artifact(files: list[Path]) -> bool:
-    suffixes = (".deb", ".rpm", ".exe", ".msi", ".appimage", ".dmg")
-    return any(path.name.lower().endswith(suffixes) for path in files)
-
-
-def is_desktop_platform_key(key: str) -> bool:
-    return key.startswith(("linux-", "windows-", "darwin-"))
-
-
-def manifest_has_desktop(data: dict) -> bool:
-    platforms = data.get("platforms")
-    if not isinstance(platforms, dict):
-        return False
-    return any(is_desktop_platform_key(str(key)) for key in platforms)
-
-
 def fetch_json(url: str) -> dict | None:
     try:
         with urllib.request.urlopen(url, timeout=30) as resp:
@@ -276,37 +261,32 @@ def public_tauri_latest_url(base: str, slug: str) -> str:
     return env_first("PACKHUB_TAURI_LATEST", default=f"{base}/v1/{slug}/site/{TAURI_LATEST_PATH}")
 
 
-def merge_tauri_manifest(local: dict, remote: dict | None, *, keep_remote_version: bool) -> dict:
-    remote_platforms = dict((remote or {}).get("platforms") or {})
+def merge_tauri_manifest(local: dict, remote: dict | None) -> dict:
+    # A Tauri manifest has one version for every platform. Carrying older URLs
+    # into a new version offers an "update" that installs the old application.
+    same_version = remote if remote and remote.get("version") == local["version"] else {}
+    remote_platforms = dict(same_version.get("platforms") or {})
     local_platforms = dict(local.get("platforms") or {})
-    merged = {**(remote or {}), **local, "platforms": {**remote_platforms, **local_platforms}}
-    if keep_remote_version and remote:
-        if remote.get("version"):
-            merged["version"] = remote["version"]
-        if remote.get("pub_date"):
-            merged["pub_date"] = remote["pub_date"]
-    return merged
+    return {**same_version, **local, "platforms": {**remote_platforms, **local_platforms}}
 
 
 def prepare_manifest_for_upload(
     path: Path,
     *,
     public_url: str,
-    has_new_desktop: bool,
     replace: bool,
-) -> Path | None:
+) -> Path:
     local = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(local, dict):
+    if (
+        not isinstance(local, dict)
+        or not isinstance(local.get("version"), str) or not local["version"].strip()
+        or not isinstance(local.get("platforms"), dict) or not local["platforms"]
+    ):
         raise SystemExit(f"Tauri 更新清单格式无效: {path}")
     if replace:
-        if not manifest_has_desktop(local):
-            print(f"warning: {path} 没有 linux/windows/darwin 条目", file=sys.stderr)
         return path
     remote = fetch_json(public_url)
-    merged = merge_tauri_manifest(local, remote, keep_remote_version=not has_new_desktop)
-    if not manifest_has_desktop(merged):
-        print("skip manifest: 没有 linux/windows/darwin 条目，拒绝覆盖桌面更新清单", file=sys.stderr)
-        return None
+    merged = merge_tauri_manifest(local, remote)
     path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     keys = ", ".join(sorted(str(key) for key in (merged.get("platforms") or {})))
     print(f"manifest version={merged.get('version')} platforms={keys}", file=sys.stderr)
@@ -369,7 +349,6 @@ def resolve_manifest(
     return prepare_manifest_for_upload(
         manifest,
         public_url=public_url,
-        has_new_desktop=has_desktop_artifact(uploaded_files),
         replace=args.replace_manifest,
     )
 

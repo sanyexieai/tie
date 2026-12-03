@@ -280,6 +280,7 @@ jobs:
           UPDATER_URL_MODE=github python3 scripts/merge-updater-manifest.py dist dist/latest.json
           UPDATER_URL_MODE=packhub python3 scripts/merge-updater-manifest.py dist dist/tauri-latest.json
           python3 scripts/merge-updater-manifest.py --self-test
+          python3 scripts/publish-packhub-release.test.py
           ls -la dist
 
       - name: Create GitHub Release

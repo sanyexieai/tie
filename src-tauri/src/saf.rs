@@ -54,6 +54,17 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 #[cfg(target_os = "android")]
 struct SafApi<R: Runtime>(tauri::plugin::PluginHandle<R>);
 
+#[cfg(target_os = "android")]
+pub fn install_update(app: &AppHandle, path: &str) -> Result<(), String> {
+    use tauri::Manager;
+    let api = app
+        .try_state::<SafApi<tauri::Wry>>()
+        .ok_or_else(|| "Android 安装服务未初始化".to_owned())?;
+    api.0
+        .run_mobile_plugin("installUpdate", serde_json::json!({ "path": path }))
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub fn pick_native_resource(app: AppHandle, kind: String) -> Result<Option<SafPickResult>, String> {
     #[cfg(target_os = "android")]

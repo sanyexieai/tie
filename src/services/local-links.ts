@@ -146,10 +146,6 @@ export async function openLocalLink(
   if (!link) throw new Error('不是可打开的本地链接')
   if (link.kind === 'absolute') throw new Error('旧绝对路径尚未绑定设备，请选择本机路径登记后再打开。')
 
-  if (!('__TAURI_INTERNALS__' in window)) {
-    throw new Error('仅桌面端可打开工作区本地链接')
-  }
-
   if (link.kind === 'workspace-file') {
     const source = sourceById(options?.sources, resolvedSourceId(link, options))
     if (!source) {
@@ -159,18 +155,16 @@ export async function openLocalLink(
     return link
   }
 
-  const root = resolveFileRoot(link, options)
-  if (!root) {
-    const source = sourceById(options?.sources, resolvedSourceId(link, options))
-    if (source) {
-      const store = blobStoreFor(source)
-      if (store.openRelative) {
-        await store.openRelative(source, link.relativePath!)
-        return link
-      }
+  const source = sourceById(options?.sources, resolvedSourceId(link, options))
+  if (source) {
+    const store = blobStoreFor(source)
+    if (store.openRelative) {
+      await store.openRelative(source, link.relativePath!)
+      return link
     }
-    throw new Error('当前链接所属存储源不是本地或 SMB，无法打开相对路径。')
   }
+  const root = resolveFileRoot(link, options)
+  if (!root) throw new Error('当前链接所属存储源不是本地或 SMB，无法打开相对路径。')
   const full = resolveRelativeToWorkspace(root, link.relativePath!)
   await getPlatformAccess().openNative(full)
   return link

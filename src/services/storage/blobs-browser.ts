@@ -1,4 +1,5 @@
 import type { StorageSource } from '@/types'
+import { downloadBytes } from '@/services/browser-download'
 import { fileMetaToJson, normalizeFileMeta } from '@/services/storage/file-meta'
 import {
   asUint8Array,
@@ -156,18 +157,6 @@ function rememberResource(resource: WorkspaceFileResource) {
   persistIndex()
 }
 
-function downloadBytes(fileName: string, data: Uint8Array) {
-  if (typeof document === 'undefined' || typeof URL === 'undefined') {
-    throw new Error('当前环境不能下载文件')
-  }
-  const url = URL.createObjectURL(new Blob([asUint8Array(data)]))
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = fileName
-  anchor.click()
-  URL.revokeObjectURL(url)
-}
-
 function resourceFromBytes(
   source: StorageSource,
   bytes: Uint8Array,
@@ -294,9 +283,16 @@ export const browserBlobStore: SourceBlobStore = {
     }
     const data = await getBlob(fileKey(resource.id))
     if (!data) throw new Error('副本不存在')
-    downloadBytes(basenameOf(resource.storedPath || resource.title || 'download.bin'), data)
+    downloadBytes(basenameOf(resource.title || resource.storedPath || 'download.bin'), data, resource.mime)
   },
   async openRelative(source, relativePath) {
+    const fileId = fileIdFromFilesRelative(relativePath)
+    if (fileId) {
+      const resource = await this.resolve(source, fileId)
+      if (!resource) throw new Error(`文件资源不存在：${fileId}`)
+      await this.open!(source, resource)
+      return
+    }
     const data = await this.readRelative!(source, relativePath)
     downloadBytes(basenameOf(relativePath), data)
   },

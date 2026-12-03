@@ -616,7 +616,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     favoritePageIds.value = favoritePageIds.value.filter((pageId) => availablePageIds.has(pageId))
     recentPageIds.value = recentPageIds.value.filter((pageId) => availablePageIds.has(pageId))
     collapsedPageIds.value = collapsedPageIds.value.filter((pageId) => availablePageIds.has(pageId))
-    if (!activePageId.value || !availablePageIds.has(activePageId.value)) {
+    // 手机首页以空页面表示，后台刷新不能替用户打开第一页。
+    if (activePageId.value ? !availablePageIds.has(activePageId.value) : !usesMobileUi.value) {
       activePageId.value = pages.value.find((page) => !page.deletedAt)?.id ?? null
     }
     syncStorageSourceOrder()

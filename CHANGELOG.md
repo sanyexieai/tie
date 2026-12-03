@@ -2,6 +2,15 @@
 
 All notable changes to Tie are documented in this file.
 
+## [1.0.78] - 2026-12-03
+
+- 页面支持选择文件和拖拽批量上传，图片直接显示，其他附件保留原文件名并可打开或下载，富文本与 Markdown 源码模式均可使用。
+- 修复 Android 登录状态无法保存的问题，重启恢复、令牌续期和退出登录共用应用私有目录；同步入口支持移动端，并读取同一份登录会话。
+- 手机首页常驻显示同步进度、待同步、离线、失败和冲突，新增文字“刷新”按钮；刷新保留当前页面，不再自动打开第一页。
+- Android 更新改用系统安装器，首次安装授权返回后继续；已下载的安装包可直接重试，无需重复下载。
+- 手机页面树“选择/完成”保持单行，空间不足时将操作收入“⋯”，支持系统返回收起菜单。
+- 修复发布清单跨版本继承旧安装包的问题，避免未发布 Android 新包时误报更新。
+
 ## [1.0.77] - 2026-12-03
 
 - Agent 接入按云端已登录、本地使用、未安装 Tie 三种状态生成配置，支持 Codex、Cursor 和 Claude Code 的一键检查配置及复制接入提示词。
@@ -382,7 +391,8 @@ All notable changes to Tie are documented in this file.
 - Express backend with JWT auth, workspace pages, S3 providers, and AI tag suggestions.
 - Unit tests for sync merge, attachments, transfer policy, and sync queue.
 
-[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.77...HEAD
+[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.78...HEAD
+[1.0.78]: https://github.com/sanyexieai/tie/releases/tag/v1.0.78
 [1.0.77]: https://github.com/sanyexieai/tie/releases/tag/v1.0.77
 [1.0.76]: https://github.com/sanyexieai/tie/releases/tag/v1.0.76
 [1.0.75]: https://github.com/sanyexieai/tie/releases/tag/v1.0.75

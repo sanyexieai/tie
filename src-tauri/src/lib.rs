@@ -1,4 +1,6 @@
 mod common;
+mod backend_session;
+mod backend_sync;
 mod local;
 mod mobile;
 mod path_probe;
@@ -92,6 +94,7 @@ pub fn run() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             credentials::page_device_password_forget,
             update::download_update_file,
+            update::open_downloaded_update,
             load_mobile_workspace,
             s3::load_s3_provider_metadata,
             s3::load_s3_providers,
@@ -186,20 +189,13 @@ pub fn run() {
             desktop::git_sync::git_ensure_runtime,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             desktop::git_sync::list_page_audit_events,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::backend_session::load_backend_session,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::backend_session::refresh_backend_session,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::backend_session::save_backend_session,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::backend_session::clear_backend_session,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::backend_sync::backend_sync_cursor,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::backend_sync::sync_backend_workspace,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::backend_sync::resolve_backend_sync_conflict,
+            backend_session::load_backend_session,
+            backend_session::refresh_backend_session,
+            backend_session::save_backend_session,
+            backend_session::clear_backend_session,
+            backend_sync::backend_sync_cursor,
+            backend_sync::sync_backend_workspace,
+            backend_sync::resolve_backend_sync_conflict,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             desktop::backend_sync::list_page_reviews,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -1,18 +1,24 @@
 use crate::common::app_data_dir;
+use std::path::PathBuf;
 use tauri::AppHandle;
 use tie_storage::local::backend_session::{self, BackendSession};
 
 #[tauri::command]
-pub(crate) async fn load_backend_session() -> Result<Option<serde_json::Value>, String> {
-    tauri::async_runtime::spawn_blocking(tie_cli::backend_sync::load_session_for_ui)
+pub(crate) async fn load_backend_session(app: AppHandle) -> Result<Option<serde_json::Value>, String> {
+    load_session_at(app_data_dir(&app)?).await
+}
+
+async fn load_session_at(directory: PathBuf) -> Result<Option<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || tie_cli::backend_sync::load_session_for_ui_at(&directory))
         .await
         .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn refresh_backend_session(force: Option<bool>) -> Result<serde_json::Value, String> {
+pub(crate) async fn refresh_backend_session(app: AppHandle, force: Option<bool>) -> Result<serde_json::Value, String> {
+    let directory = app_data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        tie_cli::backend_sync::refresh_session_for_ui(force.unwrap_or(false))
+        tie_cli::backend_sync::refresh_session_for_ui_at(&directory, force.unwrap_or(false))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -68,20 +74,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("backend-session.lock"), b"").unwrap();
-        let previous = std::env::var_os("TIE_APP_DATA");
-        std::env::set_var("TIE_APP_DATA", &dir);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let session_directory = dir.clone();
         let (responsive, result) = runtime.block_on(async {
-            let session = tokio::spawn(load_backend_session());
+            let session = tokio::spawn(load_session_at(session_directory));
             tokio::time::sleep(Duration::from_millis(50)).await;
             let responsive = !session.is_finished();
             (responsive, session.await)
         });
-        if let Some(value) = previous {
-            std::env::set_var("TIE_APP_DATA", value);
-        } else {
-            std::env::remove_var("TIE_APP_DATA");
-        }
         fs::remove_dir_all(dir).unwrap();
         assert!(responsive, "the session lock blocked the async executor");
         assert!(result.unwrap().unwrap().is_none());

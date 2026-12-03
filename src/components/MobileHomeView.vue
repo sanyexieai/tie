@@ -1,17 +1,24 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { useOnline } from '@vueuse/core'
 import AppIcon from '@/components/AppIcon.vue'
 import PageTreeItem from '@/components/PageTreeItem.vue'
+import SidebarSectionHeader from '@/components/SidebarSectionHeader.vue'
 import { pageTreeDragKey } from '@/composables/pageTreeDrag'
 import { mobilePageSwipeKey } from '@/composables/mobilePageSwipe'
 import { usePageTreePointerDrag } from '@/composables/usePageTreePointerDrag'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useBackendStore } from '@/stores/backend'
 
 const store = useWorkspaceStore()
+const backend = useBackendStore()
+const online = useOnline()
 const emit = defineEmits<{ 'open-settings': [] }>()
 
 const creating = ref(false)
 const createError = ref('')
+const refreshError = ref('')
+const lastRefreshedAt = ref<string | null>(null)
 const treeRoot = ref<HTMLElement | null>(null)
 const openSwipePageId = ref<string | null>(null)
 const renamePageId = ref<string | null>(null)
@@ -50,6 +57,44 @@ const canCollectSelection = computed(() => canEditActiveView.value && store.sele
   return page && store.canEditSource(page.storageSourceId)
 }))
 const sourcesById = computed(() => Object.fromEntries(store.allSources.map((source) => [source.id, source])))
+const sourceStatuses = computed(() => store.allSources.filter((source) => !source.temporary).map((source) => store.sourceRuntimeStatus(source.id)))
+const refreshing = computed(() => store.reloading || store.backendSyncRunning || backend.syncing)
+watch(() => [backend.error, store.backendSyncLastCompletedAt], ([error, at], [previousError, previousAt]) => {
+  if ((!error && previousError) || (at && at !== previousAt)) refreshError.value = ''
+})
+const syncStatus = computed(() => {
+  if (refreshError.value) return { state: 'error', label: '刷新失败', detail: refreshError.value }
+  const conflicts = store.syncConflictsCount + store.viewSyncConflicts.length
+  if (conflicts) return { state: 'conflict', label: `${conflicts} 个同步冲突`, detail: '双方内容已保留，请核对差异' }
+  if (refreshing.value || sourceStatuses.value.some((status) => status.state === 'syncing' || status.state === 'loading')) {
+    const progress = store.backendSyncProgress
+    const stages = { connecting: '连接服务器', pages: '校对文档', assets: '检查附件', files: '同步文件', reviews: '同步批注' }
+    const detail = progress
+      ? progress.stage === 'connecting' ? stages.connecting : `${stages[progress.stage]} ${progress.completed}/${progress.total}`
+      : backend.connected ? '正在与服务器对齐' : '正在读取工作区'
+    return { state: 'syncing', label: store.reloading ? '刷新中' : '同步中', detail }
+  }
+  const pending = Math.max(store.pendingSyncCount, sourceStatuses.value.reduce((count, status) => count + status.pendingCount, 0),
+    backend.connected ? store.pages.filter((page) => store.pageBackendSync(page.id) === 'pending').length : 0)
+  if (backend.connected && !online.value) return { state: 'offline', label: '离线', detail: pending ? `${pending} 项待同步，联网后自动重试` : '联网后自动同步' }
+  const failed = sourceStatuses.value.find((status) => status.state === 'error' || status.state === 'offline')
+  if (failed || (backend.connected && (store.backendSyncMode === 'error' || backend.error))) {
+    return { state: failed?.state === 'offline' ? 'offline' : 'error', label: failed?.state === 'offline' ? '连接不可用' : '同步失败', detail: failed?.lastError || backend.error || '请检查连接后重试' }
+  }
+  if (pending) return { state: 'pending', label: `${pending} 项待同步`, detail: backend.connected ? '本地已保存，等待同步到服务器' : '本地已保存，连接服务器后继续' }
+  if (!backend.connected) return { state: 'local', label: '本地', detail: lastRefreshedAt.value ? `已刷新 ${new Date(lastRefreshedAt.value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '保存在本机' }
+  if (store.backendSyncMode !== 'synced') return { state: 'pending', label: '等待同步', detail: '本地 + 服务器' }
+  const at = store.backendSyncLastCompletedAt
+  return { state: 'synced', label: '已同步', detail: at ? `本地 + 服务器 · ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '本地 + 服务器' }
+})
+const sectionActions = computed(() => [
+  ...(store.activeView && canEditActiveView.value ? [{ id: 'add', label: '加入已有页面', text: '加入', textButton: true }] : []),
+  { id: 'select', label: '选择多个页面', text: store.pageSelectionMode ? '完成' : '选择', pressed: store.pageSelectionMode, textButton: true },
+  ...(canEditActiveView.value ? [
+    { id: 'encrypted', label: '新建加密页面', text: '🔒' },
+    { id: 'create', label: store.activeView ? '新建页面并收入视图' : '新建页面', text: creating.value ? '…' : '＋', disabled: creating.value },
+  ] : []),
+])
 
 provide(mobilePageSwipeKey, {
   openPageId: openSwipePageId,
@@ -104,8 +149,14 @@ async function createPage() {
 }
 
 async function reloadPages() {
-  if (store.reloading) return
-  await store.syncRemoteSources()
+  if (refreshing.value) return
+  refreshError.value = ''
+  try {
+    if (!await store.syncRemoteSources()) throw new Error('未能刷新工作区，请重试')
+    lastRefreshedAt.value = new Date().toISOString()
+  } catch (error) {
+    refreshError.value = error instanceof Error ? error.message : String(error)
+  }
 }
 
 async function move(pageId: string, parentId: string) {
@@ -159,6 +210,13 @@ function toggleSelection() {
   else store.pageSelectionMode = true
 }
 
+function runSectionAction(id: string) {
+  if (id === 'add' && store.activeView) store.openViewPagePicker(store.activeView.id)
+  else if (id === 'select') toggleSelection()
+  else if (id === 'encrypted') store.openEncryptedPage()
+  else if (id === 'create') void createPage()
+}
+
 </script>
 
 <template>
@@ -178,6 +236,14 @@ function toggleSelection() {
       </div>
     </header>
 
+    <div class="mobile-sync-status" :class="`is-${syncStatus.state}`" role="status" aria-label="同步状态">
+      <div class="mobile-sync-info">
+        <strong><span class="mobile-sync-dot" aria-hidden="true"></span>{{ syncStatus.label }}</strong>
+        <small>{{ syncStatus.detail }}</small>
+      </div>
+      <button type="button" aria-label="刷新" :disabled="refreshing" @click="reloadPages">{{ refreshing ? '刷新中…' : '刷新' }}</button>
+    </div>
+
     <nav class="mobile-home-nav" aria-label="快捷入口">
       <button v-if="store.activeView" type="button" @click="store.setActiveView(null)">全部页面</button>
       <button type="button" @click="store.openRecent()">最近</button>
@@ -186,16 +252,7 @@ function toggleSelection() {
       <button type="button" @click="store.openTrash()">回收站</button>
     </nav>
 
-    <div class="mobile-home-section-head">
-      <span>{{ store.activeView ? '视图页面' : '页面树' }}</span>
-      <div class="mobile-home-section-actions">
-        <button v-if="store.activeView && canEditActiveView" type="button" aria-label="加入已有页面" title="加入已有页面" @click="store.openViewPagePicker(store.activeView.id)">加入</button>
-        <button type="button" :aria-pressed="store.pageSelectionMode" aria-label="选择多个页面" @click="toggleSelection">{{ store.pageSelectionMode ? '完成' : '选择' }}</button>
-        <button type="button" :disabled="store.reloading" title="同步" @click="reloadPages">{{ store.reloading ? '…' : '↻' }}</button>
-        <button v-if="canEditActiveView" type="button" aria-label="新建加密页面" title="新建加密 Markdown 页面" @click="store.openEncryptedPage()">🔒</button>
-        <button v-if="canEditActiveView" type="button" :title="store.activeView ? '新建页面并收入视图' : '新建页面'" :disabled="creating" @click="createPage">{{ creating ? '…' : '＋' }}</button>
-      </div>
-    </div>
+    <SidebarSectionHeader class="mobile-home-section-head" :label="store.activeView ? '视图页面' : '页面树'" count="" :expanded="true" toggle-title="" static-title :actions="sectionActions" @action="runSectionAction" />
 
     <div v-if="store.pageSelectionMode" class="mobile-view-selection" aria-label="已选页面操作">
       <span>已选 {{ store.selectedPageIds.length }} 页</span>

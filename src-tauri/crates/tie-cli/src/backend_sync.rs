@@ -211,16 +211,17 @@ fn authenticate(
 }
 
 pub fn sync_workspace(ws: &LocalWorkspace) -> Result<BackendSyncReport, String> {
-    sync_workspace_with_progress(ws, &mut |_| {})
+    sync_workspace_with_progress(ws, &tie_local::backend_session::app_data_dir()?, &mut |_| {})
 }
 
 fn sync_workspace_with_progress(
     ws: &LocalWorkspace,
+    session_directory: &Path,
     observe: &mut dyn FnMut(BackendSyncProgress),
 ) -> Result<BackendSyncReport, String> {
     report_progress(observe, BackendSyncStage::Connecting, 0, 3);
     let target = read_config(ws.root())?.ok_or("未配置后台。请指定 --backend-url 和 --backend-workspace")?;
-    let session = ensure_session(false)?;
+    let session = ensure_session_at(session_directory, false)?;
     report_progress(observe, BackendSyncStage::Connecting, 1, 3);
     let result = sync_as_user(&target, &session, ws, observe);
     match &result {
@@ -316,8 +317,8 @@ impl Drop for SessionFileLock {
     }
 }
 
-fn lock_session_file() -> Result<SessionFileLock, String> {
-    let path = tie_local::backend_session::app_data_dir()?.join("backend-session.lock");
+fn lock_session_file(directory: &Path) -> Result<SessionFileLock, String> {
+    let path = directory.join("backend-session.lock");
     for _ in 0..40 {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => {
@@ -411,11 +412,16 @@ fn rotate_session(
 
 /// Read the one login file. Refresh the access token when it is near expiry.
 pub fn ensure_session(force: bool) -> Result<tie_local::backend_session::BackendSession, String> {
+    ensure_session_at(&tie_local::backend_session::app_data_dir()?, force)
+}
+
+/// The app supplies its native data directory; Android does not have a desktop HOME directory.
+pub fn ensure_session_at(directory: &Path, force: bool) -> Result<tie_local::backend_session::BackendSession, String> {
     let _process = SESSION_REFRESH
         .lock()
         .map_err(|_| "登录会话忙".to_owned())?;
-    let _file = lock_session_file()?;
-    let Some(session) = tie_local::backend_session::read_session()? else {
+    let _file = lock_session_file(directory)?;
+    let Some(session) = tie_local::backend_session::read_session_at(directory)? else {
         return Err("尚未登录后台。请先执行 tie sync login 或 tie sync register".to_owned());
     };
     if !session_due(&session, force) {
@@ -423,11 +429,11 @@ pub fn ensure_session(force: bool) -> Result<tie_local::backend_session::Backend
     }
     match rotate_session(&session) {
         Ok(next) => {
-            tie_local::backend_session::write_session(&next)?;
+            tie_local::backend_session::write_session_at(directory, &next)?;
             Ok(next)
         }
         Err(message) if message == "unauthorized" => {
-            tie_local::backend_session::clear_session()?;
+            tie_local::backend_session::clear_session_at(directory)?;
             Err("登录已失效，请重新登录".to_owned())
         }
         Err(_) => Ok(session),
@@ -447,7 +453,11 @@ pub fn session_value(session: &tie_local::backend_session::BackendSession) -> Va
 }
 
 pub fn load_session_for_ui() -> Result<Option<Value>, String> {
-    match ensure_session(false) {
+    load_session_for_ui_at(&tie_local::backend_session::app_data_dir()?)
+}
+
+pub fn load_session_for_ui_at(directory: &Path) -> Result<Option<Value>, String> {
+    match ensure_session_at(directory, false) {
         Ok(session) => Ok(Some(session_value(&session))),
         Err(message) if message.contains("尚未登录") => Ok(None),
         Err(message) => Err(message),
@@ -456,6 +466,10 @@ pub fn load_session_for_ui() -> Result<Option<Value>, String> {
 
 pub fn refresh_session_for_ui(force: bool) -> Result<Value, String> {
     Ok(session_value(&ensure_session(force)?))
+}
+
+pub fn refresh_session_for_ui_at(directory: &Path, force: bool) -> Result<Value, String> {
+    Ok(session_value(&ensure_session_at(directory, force)?))
 }
 
 fn normalize_endpoint(url: &str) -> Result<String, String> {
@@ -740,22 +754,36 @@ pub fn align_with_progress(
     ws: &LocalWorkspace,
     url: &str,
     workspace_id: &str,
+    observe: impl FnMut(BackendSyncProgress),
+) -> Result<BackendSyncReport, String> {
+    align_with_progress_at(ws, url, workspace_id, &tie_local::backend_session::app_data_dir()?, observe)
+}
+
+pub fn align_with_progress_at(
+    ws: &LocalWorkspace,
+    url: &str,
+    workspace_id: &str,
+    session_directory: &Path,
     mut observe: impl FnMut(BackendSyncProgress),
 ) -> Result<BackendSyncReport, String> {
     let url = normalize_endpoint(url)?;
     if let Some(target) = read_config(ws.root())? {
         if normalize_endpoint(&target.url)? == url {
-            return sync_workspace_with_progress(ws, &mut observe);
+            return sync_workspace_with_progress(ws, session_directory, &mut observe);
         }
     }
     write_config(ws.root(), &url, workspace_id.trim())?;
-    sync_workspace_with_progress(ws, &mut observe)
+    sync_workspace_with_progress(ws, session_directory, &mut observe)
 }
 
 /// Keep one side of a page both clients changed, then record a fresh cursor.
 pub fn resolve_conflict(ws: &LocalWorkspace, page_id: &str, keep_local: bool) -> Result<BackendSyncReport, String> {
+    resolve_conflict_at(ws, page_id, keep_local, &tie_local::backend_session::app_data_dir()?)
+}
+
+pub fn resolve_conflict_at(ws: &LocalWorkspace, page_id: &str, keep_local: bool, session_directory: &Path) -> Result<BackendSyncReport, String> {
     let target = read_config(ws.root())?.ok_or("未配置后台。请先同步一次")?;
-    let session = ensure_session(false)?;
+    let session = ensure_session_at(session_directory, false)?;
     if !same_backend_endpoint(&session.endpoint, &target.url) {
         return Err("当前登录的后台和这个工作区配置的后台不是同一台".to_owned());
     }
@@ -1041,6 +1069,68 @@ fn write_status(root: &Path, report: &BackendSyncReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_fixture(directory: &Path, endpoint: &str, expires: &str) {
+        tie_local::backend_session::write_session_at(directory, &tie_local::backend_session::BackendSession {
+            endpoint: endpoint.into(), access_token: "fixture-access".into(), refresh_token: "fixture-refresh".into(),
+            access_expires_at: expires.into(), user_id: "fixture-user".into(), email: "fixture@example.test".into(), name: "Fixture".into(),
+        }).unwrap();
+    }
+
+    #[test]
+    fn app_session_is_restored_and_cleared_in_its_explicit_private_directory() {
+        let directory = std::env::temp_dir().join(format!("tie-app-session-{}", tie_local::new_page_id()));
+        session_fixture(&directory, "https://backend.example.test", "2999-01-01T00:00:00Z");
+        for _ in 0..2 {
+            let restored = load_session_for_ui_at(&directory).unwrap().unwrap();
+            assert_eq!(restored["accessToken"], "fixture-access");
+            assert_eq!(restored["refreshToken"], "fixture-refresh");
+        }
+        tie_local::backend_session::clear_session_at(&directory).unwrap();
+        assert!(load_session_for_ui_at(&directory).unwrap().is_none());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn app_session_refresh_is_persisted_before_the_next_restore() {
+        let server = crate::test_http::Server::start(|request, body| {
+            assert!(request.starts_with("POST /api/v1/auth/refresh "));
+            assert_eq!(serde_json::from_slice::<Value>(body).unwrap()["refreshToken"], "fixture-refresh");
+            (200, serde_json::to_vec(&json!({
+                "accessToken": "rotated-access", "refreshToken": "rotated-refresh", "accessExpiresAt": "2999-01-01T00:00:00Z",
+                "user": { "id": "fixture-user", "name": "Fixture", "email": "fixture@example.test" },
+            })).unwrap())
+        });
+        let directory = std::env::temp_dir().join(format!("tie-app-session-refresh-{}", tie_local::new_page_id()));
+        session_fixture(&directory, &server.url, "2000-01-01T00:00:00Z");
+        let refreshed = refresh_session_for_ui_at(&directory, false).unwrap();
+        assert_eq!(refreshed["accessToken"], "rotated-access");
+        let restored = load_session_for_ui_at(&directory).unwrap().unwrap();
+        assert_eq!(restored["refreshToken"], "rotated-refresh");
+        assert_eq!(tie_local::backend_session::read_session_at(&directory).unwrap().unwrap().access_token, "rotated-access");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn temporary_refresh_failure_preserves_the_app_session_for_recovery() {
+        let server = crate::test_http::Server::start(|_, _| (503, b"{}".to_vec()));
+        let directory = std::env::temp_dir().join(format!("tie-app-session-offline-{}", tie_local::new_page_id()));
+        session_fixture(&directory, &server.url, "2000-01-01T00:00:00Z");
+        let restored = load_session_for_ui_at(&directory).unwrap().unwrap();
+        assert_eq!(restored["refreshToken"], "fixture-refresh");
+        assert!(tie_local::backend_session::read_session_at(&directory).unwrap().is_some());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rejected_refresh_clears_the_expired_app_session() {
+        let server = crate::test_http::Server::start(|_, _| (401, b"{}".to_vec()));
+        let directory = std::env::temp_dir().join(format!("tie-app-session-expired-{}", tie_local::new_page_id()));
+        session_fixture(&directory, &server.url, "2000-01-01T00:00:00Z");
+        assert!(refresh_session_for_ui_at(&directory, true).unwrap_err().contains("登录已失效"));
+        assert!(load_session_for_ui_at(&directory).unwrap().is_none());
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn backend_endpoint_must_match_the_login_server() {
@@ -1490,15 +1580,8 @@ mod tests {
             access_expires_at: String::new(), user_id: "test-user".into(),
             email: "test@example.com".into(), name: "test".into(),
         }).unwrap();
-        let previous = std::env::var_os("TIE_APP_DATA");
-        std::env::set_var("TIE_APP_DATA", &session_dir);
         let mut progress = Vec::new();
-        let result = align_with_progress(&local, &server.url, "ws_test", |step| progress.push(step));
-        if let Some(previous) = previous {
-            std::env::set_var("TIE_APP_DATA", previous);
-        } else {
-            std::env::remove_var("TIE_APP_DATA");
-        }
+        let result = align_with_progress_at(&local, &server.url, "ws_test", &session_dir, |step| progress.push(step));
         let report = result.unwrap();
         assert_eq!((report.pushed, report.pulled), (1, 1));
         let expected = [
@@ -1518,6 +1601,11 @@ mod tests {
         assert_eq!(local.load_all(true).unwrap().len(), 3);
         assert_eq!(local.files().all_metadata().len(), 3);
         assert_eq!(remote.files().all_metadata().len(), 3);
+        save_page_to_root(local.root(), page("pg_shared", "local draft", "2026-01-03T00:00:00Z"), None).unwrap();
+        save_page_to_root(remote.root(), page("pg_shared", "server choice", "2026-01-03T00:00:00Z"), None).unwrap();
+        let resolved = resolve_conflict_at(&local, "pg_shared", false, &session_dir).unwrap();
+        assert_eq!(resolved.pulled, 1);
+        assert_eq!(local.get_by_id("pg_shared").unwrap().unwrap().markdown, "server choice");
         drop(server);
         fs::remove_dir_all(dir).unwrap();
     }

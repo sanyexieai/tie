@@ -17,6 +17,7 @@ const props = defineProps<{
   expanded: boolean
   toggleTitle: string
   actions: HeaderAction[]
+  staticTitle?: boolean
 }>()
 const emit = defineEmits<{ toggle: []; action: [id: string] }>()
 const header = ref<HTMLElement | null>(null)
@@ -84,6 +85,13 @@ function onOutsidePointer(event: PointerEvent) {
   closeMenu(false)
 }
 
+function onMobileBack(event: Event) {
+  const detail = (event as CustomEvent<{ handled?: boolean }>).detail
+  if (!menuOpen.value || !detail || detail.handled) return
+  closeMenu()
+  detail.handled = true
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (!menuOpen.value) return
   if (event.key === 'Escape') {
@@ -110,6 +118,7 @@ onMounted(() => {
   measure()
   document.addEventListener('pointerdown', onOutsidePointer)
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('tie:mobile-back', onMobileBack)
   window.addEventListener('scroll', positionMenu, true)
   window.addEventListener('resize', positionMenu)
 })
@@ -117,6 +126,7 @@ onBeforeUnmount(() => {
   observer?.disconnect()
   document.removeEventListener('pointerdown', onOutsidePointer)
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('tie:mobile-back', onMobileBack)
   window.removeEventListener('scroll', positionMenu, true)
   window.removeEventListener('resize', positionMenu)
 })
@@ -124,7 +134,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="header" class="sidebar-section-title">
-    <button ref="titleButton" type="button" class="skills-section-toggle" :aria-expanded="expanded" :title="toggleTitle" @click="emit('toggle')">
+    <span v-if="staticTitle" class="sidebar-section-static-title">
+      <span ref="titleContent" class="sidebar-section-label"><span>{{ label }}</span><small v-if="count" class="sidebar-page-count">{{ count }}</small></span>
+    </span>
+    <button v-else ref="titleButton" type="button" class="skills-section-toggle" :aria-expanded="expanded" :title="toggleTitle" @click="emit('toggle')">
       <span ref="titleContent" class="sidebar-section-label">
         <span class="skills-section-chevron" aria-hidden="true">{{ expanded ? '▾' : '▸' }}</span>
         <span>{{ label }}</span>
@@ -153,6 +166,7 @@ onBeforeUnmount(() => {
           :key="action.id"
           type="button"
           :role="action.pressed === undefined ? 'menuitem' : 'menuitemcheckbox'"
+          :aria-label="action.label"
           :aria-checked="action.pressed"
           :aria-expanded="action.expanded"
           :disabled="action.disabled"

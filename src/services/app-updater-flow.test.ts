@@ -5,17 +5,25 @@ const mocks = vi.hoisted(() => ({
   manifest: vi.fn(),
   install: vi.fn(),
   relaunch: vi.fn(),
+  invoke: vi.fn(),
+  openPath: vi.fn(),
+  revealItemInDir: vi.fn(),
+  listen: vi.fn(),
+  mobile: false,
   runtime: 'desktop-release',
   custom: false,
 }))
 
 vi.mock('@tauri-apps/plugin-updater', () => ({ check: mocks.check }))
 vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: mocks.relaunch }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: mocks.listen }))
+vi.mock('@tauri-apps/plugin-opener', () => ({ openPath: mocks.openPath, revealItemInDir: mocks.revealItemInDir }))
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.48' }))
 vi.mock('@tauri-apps/plugin-os', () => ({ type: () => 'linux', arch: () => 'x86_64' }))
 vi.mock('@/services/platform', () => ({
   isTauriDesktop: () => true,
-  isMobileClient: { value: false },
+  isMobileClient: { get value() { return mocks.mobile } },
   tieRuntimeKind: () => mocks.runtime,
 }))
 vi.mock('@/services/app-update-config', async (original) => ({
@@ -27,7 +35,7 @@ vi.mock('@/services/app-update-manifest', async (original) => ({
   fetchUpdateManifest: mocks.manifest,
 }))
 
-import { appUpdateState, checkForAppUpdate, downloadAndInstallAppUpdate } from './app-updater'
+import { appUpdateState, checkForAppUpdate, downloadAndInstallAppUpdate, downloadAppUpdateToLocal, openDownloadedAppUpdate } from './app-updater'
 import { APP_UPDATE_CHECK_TIMEOUT_MS } from './app-update-config'
 
 const platforms = {
@@ -38,9 +46,61 @@ beforeEach(() => {
   vi.resetAllMocks()
   mocks.runtime = 'desktop-release'
   mocks.custom = false
+  mocks.mobile = false
+  mocks.listen.mockResolvedValue(() => {})
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === 'download_update_file') return '/data/user/0/com.tie.knowledge/cache/updates/tie-1.0.49.apk'
+    if (command === 'open_downloaded_update') return null
+    throw new Error(`Unexpected command: ${command}`)
+  })
   mocks.manifest.mockResolvedValue({ version: '1.0.49', platforms })
   mocks.check.mockResolvedValue({
     version: '1.0.49', rawJson: { platforms }, downloadAndInstall: mocks.install,
+  })
+})
+
+describe('Android update installation', () => {
+  beforeEach(() => {
+    mocks.mobile = true
+    mocks.runtime = 'mobile-release'
+    mocks.manifest.mockResolvedValue({ version: '1.0.49', platforms: {
+      'android-universal': { url: 'https://example.com/tie-1.0.49.apk' },
+    } })
+  })
+
+  it('downloads an APK and launches the dedicated Android installer command with structured arguments', async () => {
+    await checkForAppUpdate()
+    expect(await downloadAndInstallAppUpdate()).toBe(true)
+    expect(mocks.invoke.mock.calls).toEqual([
+      ['download_update_file', { url: 'https://example.com/tie-1.0.49.apk', fileName: 'tie-1.0.49.apk' }],
+      ['open_downloaded_update', { path: '/data/user/0/com.tie.knowledge/cache/updates/tie-1.0.49.apk' }],
+    ])
+    expect(mocks.openPath).not.toHaveBeenCalled()
+    expect(mocks.relaunch).not.toHaveBeenCalled()
+    expect(appUpdateState.phase).toBe('downloaded')
+    expect(appUpdateState.error).toBeNull()
+  })
+
+  it('keeps a downloaded APK after an installation permission refusal and retries without downloading again', async () => {
+    await checkForAppUpdate()
+    mocks.invoke.mockImplementationOnce(async () => '/data/user/0/com.tie.knowledge/cache/updates/tie-1.0.49.apk')
+      .mockRejectedValueOnce(new Error('请允许 Tie 安装应用后重试'))
+    expect(await downloadAndInstallAppUpdate()).toBe(false)
+    expect(appUpdateState.phase).toBe('downloaded')
+    expect(appUpdateState.error).toContain('请允许 Tie 安装应用后重试')
+    expect(appUpdateState.downloadedPath).toMatch(/tie-1\.0\.49\.apk$/)
+    expect(await downloadAndInstallAppUpdate()).toBe(true)
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'download_update_file')).toHaveLength(1)
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'open_downloaded_update')).toHaveLength(2)
+    expect(appUpdateState.error).toBeNull()
+  })
+
+  it('can download only and open the saved APK later', async () => {
+    await checkForAppUpdate()
+    await downloadAppUpdateToLocal()
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual(['download_update_file'])
+    expect(await openDownloadedAppUpdate()).toBe(true)
+    expect(mocks.invoke.mock.calls[1]?.[0]).toBe('open_downloaded_update')
   })
 })
 

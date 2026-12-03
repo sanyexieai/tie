@@ -18,6 +18,7 @@ import { isMobileClient, usesMobileUi } from '@/services/platform'
 import type { DocumentSession } from '@/services/document-session'
 import { LockKeyhole } from '@lucide/vue'
 import PageProtectionControl from '@/components/PageProtectionControl.vue'
+import { pageFileMarkdown, uploadPageFile, type UploadedPageFile } from '@/services/page-file-upload'
 
 const props = defineProps<{ mobileLayout?: boolean; session?: DocumentSession }>()
 const emit = defineEmits<{ 'toggle-sidebar': []; 'toggle-focus': []; 'toggle-context': []; 'mobile-back': []; 'dirty-change': [dirty: boolean] }>()
@@ -64,7 +65,10 @@ const tagSuggestions = ref<TagSuggestion[]>([])
 const tagSuggestLoading = ref(false)
 const documentRoot = ref<HTMLElement | null>(null)
 const sourceEditor = ref<HTMLTextAreaElement | null>(null)
-const richEditor = ref<{ undo: () => void; redo: () => void; findText: (query: string, direction?: number, focusResult?: boolean) => { count: number; index: number }; focusBlank?: (event: MouseEvent) => boolean; flushSource?: (options?: { close?: boolean }) => boolean; discardSource?: () => void } | null>(null)
+const richEditor = ref<InstanceType<typeof TiptapEditor> | null>(null)
+const fileInput = ref<HTMLInputElement | null>(null)
+const draggingFiles = ref(false)
+const uploadProgress = ref('')
 let copiedLinkTimer: number | undefined
 let exportedTimer: number | undefined
 let refreshedTimer: number | undefined
@@ -697,6 +701,83 @@ function onBodyChange(markdown: string) {
   onInput()
 }
 
+function pickUploadFiles() {
+  if (locked.value || readonlyPage.value || protectionBusy.value || uploadProgress.value) return
+  fileInput.value?.click()
+}
+
+function onFileSelection(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = [...(input.files ?? [])]
+  input.value = ''
+  void uploadFiles(files)
+}
+
+function insertSourceFile(file: UploadedPageFile) {
+  const input = sourceEditor.value!
+  const from = input.selectionStart
+  const to = input.selectionEnd
+  const before = bodyMarkdown.value.slice(0, from)
+  const after = bodyMarkdown.value.slice(to)
+  const inserted = `${before && !before.endsWith('\n\n') ? '\n\n' : ''}${pageFileMarkdown(file)}\n\n`
+  onBodyChange(`${before}${inserted}${after}`)
+  void nextTick(() => {
+    input.focus()
+    input.setSelectionRange(from + inserted.length, from + inserted.length)
+  })
+}
+
+async function uploadFiles(files: File[], coords?: { left: number; top: number }) {
+  const page = activePage.value
+  if (!files.length || !page || locked.value || protectionBusy.value || uploadProgress.value) return
+  if (readonlyPage.value) { window.alert('当前页面为只读，无法上传文件。'); return }
+  const privateDocument = Boolean(props.session)
+  const sourceMode = store.sourceMode
+  const target = sourceMode ? null : richEditor.value?.createFileInsertionTarget(coords)
+  if (!sourceMode && !target) return
+  const failures: string[] = []
+  try {
+    for (const [index, file] of files.entries()) {
+      uploadProgress.value = `上传中 ${index + 1}/${files.length}`
+      if (disposed || activePage.value?.id !== page.id || locked.value || sourceMode !== store.sourceMode) break
+      try {
+        const uploaded = await uploadPageFile(page, store.allSources, file, privateDocument)
+        if (disposed || activePage.value?.id !== page.id || locked.value || readonlyPage.value || sourceMode !== store.sourceMode) break
+        if (sourceMode) insertSourceFile(uploaded)
+        else target!.insert(uploaded)
+        await nextTick()
+      } catch (error) {
+        failures.push(`${file.name}：${error instanceof Error ? error.message : '上传失败'}`)
+      }
+    }
+  } finally {
+    target?.dispose()
+    uploadProgress.value = ''
+  }
+  if (failures.length) window.alert(failures.join('\n'))
+}
+
+function onFileDragOver(event: DragEvent) {
+  if (!event.dataTransfer?.types.includes('Files')) return
+  event.preventDefault()
+  const editable = !locked.value && !readonlyPage.value && !protectionBusy.value && !uploadProgress.value
+  event.dataTransfer.dropEffect = editable ? 'copy' : 'none'
+  draggingFiles.value = editable
+}
+
+function onFileDragLeave(event: DragEvent) {
+  if (event.relatedTarget instanceof Node && (event.currentTarget as HTMLElement).contains(event.relatedTarget)) return
+  draggingFiles.value = false
+}
+
+function onFileDrop(event: DragEvent) {
+  draggingFiles.value = false
+  if (!event.dataTransfer?.types.includes('Files')) return
+  event.preventDefault()
+  event.stopPropagation()
+  void uploadFiles([...event.dataTransfer.files], { left: event.clientX, top: event.clientY })
+}
+
 function onBlockSourceDirty(dirty: boolean) {
   blockSourceDirty.value = dirty
   if (dirty) cancelAutoSave()
@@ -753,6 +834,7 @@ function acceptTagSuggestions() {
 function navigateToPage(pageId: string) { store.openPage(pageId) }
 
 function toggleSourceMode() {
+  if (uploadProgress.value) return
   if (!(richEditor.value?.flushSource?.({ close: true }) ?? true)) return
   store.toggleSourceMode()
 }
@@ -1020,7 +1102,9 @@ defineExpose({ saveNow })
       <button v-if="canIncludeActivePageInView" type="button" @click="store.addPagesToView(store.activeView.id, [activePage.id])">收入当前视图</button>
       <button type="button" @click="store.locatePageInWorkspace(activePage.id)">定位原页面</button>
     </div>
-    <div class="editor-scroll" :inert="protectionBusy" @pointerdown.capture="revealCurrentPage" @click="onEditorSurfaceClick">
+    <input ref="fileInput" type="file" multiple hidden aria-label="选择上传文件" @change="onFileSelection" />
+    <div v-if="draggingFiles" class="file-drop-hint" role="status">松开即可上传文件</div>
+    <div class="editor-scroll" :class="{ 'is-file-drop': draggingFiles }" :inert="protectionBusy" @pointerdown.capture="revealCurrentPage" @click="onEditorSurfaceClick" @dragenter="onFileDragOver" @dragover="onFileDragOver" @dragleave="onFileDragLeave" @drop.capture="onFileDrop">
       <article ref="documentRoot" class="document" @click="onEditorSurfaceClick">
         <slot v-if="locked" name="unlock"></slot>
         <template v-else>
@@ -1038,7 +1122,7 @@ defineExpose({ saveNow })
           <DocumentMeta :title="title" :tags="tags" :tag-draft="tagDraft" :suggestions="tagSuggestions" :known-tags="store.tagIndex.map((tag) => tag.name)" :readonly="readonlyPage" @update:title="onTitleChange" @update:tag-draft="tagDraft = $event" @add-tags="addTags" @remove-tag="removeTag" @select-tag="selectTag" @suggest="generateTagSuggestions" @accept-suggestions="acceptTagSuggestions" />
           <textarea ref="sourceEditor" v-model="bodyMarkdown" class="source-editor" aria-label="Markdown 源码" :spellcheck="store.spellcheckEnabled" :readonly="readonlyPage" @input="onInput"></textarea>
         </div>
-        <TiptapEditor v-else ref="richEditor" :model-value="bodyMarkdown" :pages="store.pages" :sources="store.allSources" :page-id="activePage.id" :spellcheck="store.spellcheckEnabled" :background-started="store.backgroundStarted" :create-linked-page="createLinkedPage" :expand-to-child="expandToChild" enable-pheromone enable-block-source :live-markdown="store.liveMarkdownEnabled" :private-document="Boolean(session)" :protected-page-actions="Boolean(session)" :readonly="readonlyPage" @update:model-value="onBodyChange" @source-dirty="onBlockSourceDirty" @navigate="navigateToPage" @create-child="createChild">
+        <TiptapEditor v-else ref="richEditor" :model-value="bodyMarkdown" :pages="store.pages" :sources="store.allSources" :page-id="activePage.id" :spellcheck="store.spellcheckEnabled" :background-started="store.backgroundStarted" :create-linked-page="createLinkedPage" :expand-to-child="expandToChild" enable-pheromone enable-block-source file-upload :live-markdown="store.liveMarkdownEnabled" :private-document="Boolean(session)" :protected-page-actions="Boolean(session)" :readonly="readonlyPage" @update:model-value="onBodyChange" @source-dirty="onBlockSourceDirty" @navigate="navigateToPage" @create-child="createChild" @upload-files="pickUploadFiles">
           <template #meta><DocumentMeta :title="title" :tags="tags" :tag-draft="tagDraft" :suggestions="tagSuggestions" :known-tags="store.tagIndex.map((tag) => tag.name)" :readonly="readonlyPage" @update:title="onTitleChange" @update:tag-draft="tagDraft = $event" @add-tags="addTags" @remove-tag="removeTag" @select-tag="selectTag" @suggest="generateTagSuggestions" @accept-suggestions="acceptTagSuggestions" /></template>
         </TiptapEditor>
         <section v-if="childPages.length" class="document-child-pages" aria-label="子页面">
@@ -1060,7 +1144,8 @@ defineExpose({ saveNow })
       <button v-if="!props.mobileLayout && !isMobileClient" title="收起或展开左侧栏" @click="emit('toggle-sidebar')">▤ 侧栏</button>
       <button class="statusbar-mobile-hide" title="切换专注模式（Ctrl/Cmd + Shift + Enter）" @click="emit('toggle-focus')">⛶ 专注</button>
       <template v-if="!store.sourceMode"><button :disabled="locked" class="statusbar-mobile-hide" title="撤销（Ctrl/Cmd + Z）" @click="undo">↶ 撤销</button><button :disabled="locked" class="statusbar-mobile-hide" title="重做（Ctrl/Cmd + Shift + Z）" @click="redo">↷ 重做</button></template>
-      <button :disabled="locked" :class="{ active: store.sourceMode }" title="切换 Markdown 源码模式（Ctrl/Cmd + /）" @click="toggleSourceMode">&lt;/&gt; 源码</button>
+      <button :disabled="locked || readonlyPage || protectionBusy || Boolean(uploadProgress)" aria-label="上传文件" title="上传文件副本，也可直接拖入正文（每个文件不超过 20 MB）" @click="pickUploadFiles">{{ uploadProgress || '上传文件' }}</button>
+      <button :disabled="locked || Boolean(uploadProgress)" :class="{ active: store.sourceMode }" title="切换 Markdown 源码模式（Ctrl/Cmd + /）" @click="toggleSourceMode">&lt;/&gt; 源码</button>
       <button v-if="!store.sourceMode" :disabled="locked" :class="{ active: store.liveMarkdownEnabled }" :aria-pressed="store.liveMarkdownEnabled" title="光标进入普通段落或标题时显示 Markdown；复杂块可右键编辑源码" @click="toggleLiveMarkdown">即时源码</button>
       <span class="status-divider"></span>
       <button :class="{ active: store.spellcheckEnabled }" :title="store.spellcheckEnabled ? '关闭拼写检查' : '开启拼写检查'" @click="store.toggleSpellcheck">✓ 拼写检查</button>

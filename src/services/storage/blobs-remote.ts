@@ -6,6 +6,7 @@ import {
   parseBackendWorkspaceId,
 } from '@/services/backend'
 import { getPlatformAccess } from '@/services/platform-access'
+import { downloadBytes } from '@/services/browser-download'
 import { s3ConnectionForSource } from '@/services/s3'
 import type { IngestBytesOptions, SourceBlobStore, WorkspaceFileResource } from '@/services/storage/blobs'
 import { fileMetaToJson, normalizeFileMeta } from '@/services/storage/file-meta'
@@ -434,7 +435,9 @@ function httpFileStore(kind: 'workspace' | 'provider'): SourceBlobStore {
       const data = kind === 'workspace'
         ? await backendService.readWorkspaceFileBlob(profile, parseBackendWorkspaceId(source.id), resource.id)
         : await backendService.readProviderFileBlob(profile, parseBackendProviderId(source.id), resource.id)
-      await writeTempAndOpen(basenameOf(resource.storedPath || resource.title || 'download.bin'), new Uint8Array(data))
+      const fileName = basenameOf(resource.title || resource.storedPath || 'download.bin')
+      if (isTauriRuntime()) await writeTempAndOpen(fileName, new Uint8Array(data))
+      else downloadBytes(fileName, new Uint8Array(data), resource.mime)
     },
     async openRelative(source, relativePath) {
       const fileId = fileIdFromFilesRelative(relativePath)

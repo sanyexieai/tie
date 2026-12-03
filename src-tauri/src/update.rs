@@ -1,6 +1,9 @@
+#[cfg(not(target_os = "android"))]
 use crate::common::app_data_dir;
 use futures_util::StreamExt;
 use serde::Serialize;
+#[cfg(target_os = "android")]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -55,6 +58,13 @@ pub async fn download_update_file(
     url: String,
     file_name: String,
 ) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    let directory = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| error.to_string())?
+        .join("updates");
+    #[cfg(not(target_os = "android"))]
     let directory = app_data_dir(&app)?.join("updates");
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let destination = directory.join(sanitize_file_name(&file_name));
@@ -99,8 +109,28 @@ pub async fn download_update_file(
             DownloadProgressPayload { downloaded, total },
         );
     }
+    use tokio::io::AsyncWriteExt;
+    file.flush()
+        .await
+        .map_err(|error| format!("写入更新文件失败：{error}"))?;
 
     Ok(destination.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn open_downloaded_update(app: AppHandle, path: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        // The Android bridge can wait while the user grants install permission in Settings.
+        tauri::async_runtime::spawn_blocking(move || crate::saf::install_update(&app, &path))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, path);
+        Err("仅 Android 支持通过此入口安装 APK".into())
+    }
 }
 
 #[cfg(test)]
