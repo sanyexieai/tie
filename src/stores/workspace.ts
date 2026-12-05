@@ -1003,7 +1003,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       syncConflicts.value = next
       backendSyncMode.value = conflicts.length ? 'conflict' : 'synced'
-      backend.error = conflicts.length ? conflictMessages.join('\n') || '有页面在本地和后台都改过，未覆盖' : ''
+      backend.error = conflicts.length ? conflictMessages.join('\n') || '有页面暂时无法自动对齐（例如保护状态不同）' : ''
       await refreshBackendSyncCursor()
       if (!quiet || changed) backendSyncLastCompletedAt.value = new Date().toISOString()
       return { pushed, pulled, conflicts }

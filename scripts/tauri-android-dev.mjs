@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execSync, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
@@ -99,6 +100,16 @@ if (!hasRunnableDevice(devices)) {
 }
 
 setupAdbReverse(devices)
+
+function ensureAndroidIcons() {
+  const src = path.join(root, 'src-tauri/icons/android')
+  const dst = path.join(root, 'src-tauri/gen/android/app/src/main/res')
+  if (!fs.existsSync(src) || !fs.existsSync(dst)) return
+  fs.cpSync(src, dst, { recursive: true })
+  console.log('已同步 Android 启动图标')
+}
+
+ensureAndroidIcons()
 
 const userArgs = normalizeHostArgs(process.argv.slice(2))
 const wantsLanHost = userArgs.includes('--host') || userArgs.some((arg) => arg.startsWith('--host='))

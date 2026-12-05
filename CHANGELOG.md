@@ -2,6 +2,12 @@
 
 All notable changes to Tie are documented in this file.
 
+## [1.0.79] - 2026-12-05
+
+- 多端同时改同一页时，按较新 `updatedAt` 自动写入正文（时间相同取后台）；落败方留在修改记录与页面历史，日常无需手动选边。加密保护状态不一致仍需解锁对齐。
+- 视图双边分歧时以本机定义强制推送，避免同步一直卡在冲突。
+- 修复 Android 启动图标仍为 Tauri 默认标的问题，恢复仓库 `t` 标；构建/调试脚本会在打包前同步图标资源。
+
 ## [1.0.78] - 2026-12-03
 
 - 页面支持选择文件和拖拽批量上传，图片直接显示，其他附件保留原文件名并可打开或下载，富文本与 Markdown 源码模式均可使用。
@@ -391,7 +397,8 @@ All notable changes to Tie are documented in this file.
 - Express backend with JWT auth, workspace pages, S3 providers, and AI tag suggestions.
 - Unit tests for sync merge, attachments, transfer policy, and sync queue.
 
-[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.78...HEAD
+[Unreleased]: https://github.com/sanyexieai/tie/compare/v1.0.79...HEAD
+[1.0.79]: https://github.com/sanyexieai/tie/releases/tag/v1.0.79
 [1.0.78]: https://github.com/sanyexieai/tie/releases/tag/v1.0.78
 [1.0.77]: https://github.com/sanyexieai/tie/releases/tag/v1.0.77
 [1.0.76]: https://github.com/sanyexieai/tie/releases/tag/v1.0.76

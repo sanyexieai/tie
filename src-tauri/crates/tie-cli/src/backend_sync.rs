@@ -553,9 +553,57 @@ fn plan(local: Option<&Page>, remote: Option<&Page>, cursor: Option<&CursorEntry
                 Some(cursor) if remote.updated_at == cursor.remote && local.updated_at != cursor.local => {
                     Action::Push
                 }
+                // 双端都改过：交给同步流程按时间自动选边，不阻断、不要求用户点选。
                 _ => Action::Conflict,
             }
         }
+    }
+}
+
+/// 较新的 `updated_at` 胜出；时间相同取后台，避免多端来回翻转。
+fn prefer_local_page(local: &Page, remote: &Page) -> bool {
+    local.updated_at > remote.updated_at
+}
+
+/// 记下双方版本后自动推或拉，落败方留在 reviews / 页面历史里供事后查看。
+fn settle_page_divergence(
+    client: &reqwest::blocking::Client,
+    target: &BackendTarget,
+    token: &str,
+    ws: &LocalWorkspace,
+    actor: &str,
+    local: &Page,
+    remote: &Page,
+    cursor: &mut HashMap<String, CursorEntry>,
+) -> Result<(u32, u32, Option<Page>), String> {
+    note_divergence(ws.root(), actor, local, remote);
+    let keep_local = prefer_local_page(local, remote);
+    if keep_local {
+        let saved = put_remote(client, target, token, local, None)?;
+        cursor.insert(local.id.clone(), entry(local, &saved));
+        mark_resolution(ws.root(), &local.id, &local.updated_at, &remote.updated_at);
+        append_audit(ws.root(), &json!({
+            "type": "resolve",
+            "actor": actor,
+            "pageId": local.id,
+            "title": local.title,
+            "status": "applied",
+            "note": "自动保留较新的本机版本，另一份留在修改记录"
+        }));
+        Ok((1, 0, None))
+    } else {
+        pull_page(ws, remote, Some(local))?;
+        cursor.insert(remote.id.clone(), entry(remote, remote));
+        mark_resolution(ws.root(), &remote.id, &remote.updated_at, &local.updated_at);
+        append_audit(ws.root(), &json!({
+            "type": "resolve",
+            "actor": actor,
+            "pageId": remote.id,
+            "title": remote.title,
+            "status": "applied",
+            "note": "自动保留较新的后台版本，另一份留在修改记录"
+        }));
+        Ok((0, 1, Some(remote.clone())))
     }
 }
 
@@ -934,7 +982,7 @@ fn note_divergence(root: &Path, actor: &str, local: &Page, remote: &Page) {
             "pageId": local.id,
             "title": local.title,
             "status": "open",
-            "note": "两边都改过，正文未覆盖，请选择保留哪一份"
+            "note": "两边都改过，将自动保留较新的一份，另一份留在修改记录"
         }));
     }
     let _ = write_reviews(root, &local.id, &file);
@@ -1401,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicts_and_concurrent_remote_edits_preserve_both_files() {
+    fn conflicts_auto_keep_newer_and_record_the_other_side() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
         for concurrent in [false, true] {
             let dir = std::env::temp_dir().join(format!("tie-conflict-{}-{concurrent}", std::process::id()));
@@ -1435,9 +1483,13 @@ mod tests {
                     let ws = LocalWorkspace::open(&root, Some("src_test")).unwrap();
                     if request.starts_with("PUT ") {
                         requests.fetch_add(1, Ordering::SeqCst);
-                        let changed = page("pg_sync", "concurrent remote", "2026-01-03T00:00:00.000Z");
-                        save_page_to_root(&root, changed, None).unwrap();
-                        return (409, b"{}".to_vec());
+                        if concurrent && requests.load(Ordering::SeqCst) == 1 {
+                            let changed = page("pg_sync", "concurrent remote", "2026-01-03T00:00:00.000Z");
+                            save_page_to_root(&root, changed, None).unwrap();
+                            return (409, b"{}".to_vec());
+                        }
+                        let saved = save_page_to_root(&root, serde_json::from_slice(body).unwrap(), None).unwrap();
+                        return (200, serde_json::to_vec(&saved).unwrap());
                     }
                     return (200, serde_json::to_vec(&ws.resolve("pg_sync").unwrap().unwrap()).unwrap());
                 }
@@ -1445,14 +1497,19 @@ mod tests {
             });
             let target = BackendTarget { url: server.url.clone(), workspace_id: "ws_test".into() };
             let report = sync_with(&target, "", &local_ws, "test").unwrap();
-            assert_eq!(report.mode, "conflict");
-            assert_eq!(report.conflicts, vec!["pg_sync"]);
-            assert_eq!(report.pushed, 0);
-            assert_eq!(report.pulled, 0);
-            assert_eq!(local_ws.resolve("pg_sync").unwrap().unwrap().markdown, "local draft");
-            assert_eq!(remote_ws.resolve("pg_sync").unwrap().unwrap().markdown,
-                if concurrent { "concurrent remote" } else { "remote draft" });
-            assert_eq!(puts.load(Ordering::SeqCst), usize::from(concurrent));
+            assert_eq!(report.mode, "synced");
+            assert!(report.conflicts.is_empty());
+            if concurrent {
+                // 推送撞上更新的并发远端：改拉较新后台，本机旧稿进历史/修改记录。
+                assert_eq!(report.pulled, 1);
+                assert_eq!(local_ws.resolve("pg_sync").unwrap().unwrap().markdown, "concurrent remote");
+                assert_eq!(remote_ws.resolve("pg_sync").unwrap().unwrap().markdown, "concurrent remote");
+            } else {
+                assert_eq!(report.pushed, 1);
+                assert_eq!(local_ws.resolve("pg_sync").unwrap().unwrap().markdown, "local draft");
+                assert_eq!(remote_ws.resolve("pg_sync").unwrap().unwrap().markdown, "local draft");
+            }
+            assert!(puts.load(Ordering::SeqCst) >= 1);
             assert_eq!(read_reviews(local_ws.root(), "pg_sync").entries.iter().filter(|entry| entry.kind == "version").count(), 2);
             drop(server);
             fs::remove_dir_all(dir).unwrap();

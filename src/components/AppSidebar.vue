@@ -447,7 +447,7 @@ async function renameWorkspace() {
       @action="onPageSectionAction"
     />
     <p v-if="deleteError" class="backend-error" role="alert">{{ deleteError }}</p>
-    <p v-if="store.viewSyncConflicts.length" class="backend-error" role="alert">部分视图在两端都发生变更，已保留本机版本，请核对后再整理。</p>
+    <p v-if="store.viewSyncConflicts.length" class="backend-error" role="alert">部分视图暂时未能对齐，下次同步会以本机定义为准自动推送。</p>
     <div v-if="store.pageSelectionMode" class="view-selection-actions" role="group" aria-label="所选页面操作">
       <span>已选 {{ store.selectedPageIds.length }} 页</span>
       <button type="button" :disabled="!store.selectedPageIds.length" @click="store.openViewPicker([...store.selectedPageIds])">加入视图</button>

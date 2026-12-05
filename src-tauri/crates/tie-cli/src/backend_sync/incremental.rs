@@ -301,11 +301,26 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
             }
         }
         if old.conflicts.contains_key(id) { assets.insert(id.clone()); reviews.insert(id.clone()); }
-        if old.conflicts.contains_key(id) && local.as_ref().is_some_and(|local| remote.as_ref().is_none_or(|remote| !same_content(local, remote))) {
-            if let (Some(local), Some(remote)) = (&local, &remote) { note_divergence(ws.root(), actor, local, remote); }
-            conflicts.insert(id.clone(), None);
-            report_progress(observe, BackendSyncStage::Pages, index + 1, page_ids.len());
-            continue;
+        // 旧内容冲突不再卡住：按较新时间自动选边，落败方留在历史/修改记录。
+        if old.conflicts.contains_key(id) {
+            if let (Some(local_page), Some(remote_page)) = (&local, &remote) {
+                if !same_content(local_page, remote_page) {
+                    let (page_pushed, page_pulled, changed) = settle_page_divergence(
+                        &client, target, token, ws, actor, local_page, remote_page, &mut cursor,
+                    )?;
+                    pushed += page_pushed;
+                    pulled += page_pulled;
+                    if let Some(page) = changed { changed_pages.insert(id.clone(), page); }
+                    assets.insert(id.clone());
+                    reviews.insert(id.clone());
+                    report_progress(observe, BackendSyncStage::Pages, index + 1, page_ids.len());
+                    continue;
+                }
+            } else if local.as_ref().is_some_and(|local| remote.as_ref().is_none_or(|remote| !same_content(local, remote))) {
+                conflicts.insert(id.clone(), None);
+                report_progress(observe, BackendSyncStage::Pages, index + 1, page_ids.len());
+                continue;
+            }
         }
         if remote.is_none() && old.remote.pages.contains_key(id) {
             if let Some(local) = &local {
@@ -348,7 +363,27 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
                     let local = local.as_ref().ok_or("本地页面不存在")?;
                     match put_remote(&client, target, token, local, remote.as_ref()) {
                         Ok(saved) => { cursor.insert(id.clone(), entry(local, &saved)); pushed += 1; assets.insert(id.clone()); reviews.insert(id.clone()); }
-                        Err(error) if error == "conflict" => { let fresh = get_remote_page(&client, target, token, id)?; note_divergence(ws.root(), actor, local, &fresh); conflicts.insert(id.clone(), None); }
+                        Err(error) if error == "conflict" => {
+                            let fresh = get_remote_page(&client, target, token, id)?;
+                            if same_content(local, &fresh) {
+                                cursor.insert(id.clone(), entry(local, &fresh));
+                            } else {
+                                let (page_pushed, page_pulled, changed) = settle_page_divergence(
+                                    &client, target, token, ws, actor, local, &fresh, &mut cursor,
+                                )?;
+                                pushed += page_pushed;
+                                pulled += page_pulled;
+                                if let Some(page) = changed {
+                                    if let Some(page) = acknowledge_pull(ws, &page, &mut local_index)? {
+                                        changed_pages.insert(id.clone(), page);
+                                    } else {
+                                        changed_pages.insert(id.clone(), page);
+                                    }
+                                }
+                                assets.insert(id.clone());
+                                reviews.insert(id.clone());
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -358,7 +393,22 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
                     if let Some(page) = acknowledge_pull(ws, remote, &mut local_index)? { changed_pages.insert(id.clone(), page); }
                     cursor.insert(id.clone(), entry(remote, remote)); pulled += 1; reviews.insert(id.clone());
                 }
-                Action::Conflict => if let (Some(local), Some(remote)) = (&local, &remote) { note_divergence(ws.root(), actor, local, remote); conflicts.insert(id.clone(), None); reviews.insert(id.clone()); },
+                Action::Conflict => if let (Some(local_page), Some(remote_page)) = (&local, &remote) {
+                    let (page_pushed, page_pulled, changed) = settle_page_divergence(
+                        &client, target, token, ws, actor, local_page, remote_page, &mut cursor,
+                    )?;
+                    pushed += page_pushed;
+                    pulled += page_pulled;
+                    if let Some(page) = changed {
+                        if let Some(page) = acknowledge_pull(ws, &page, &mut local_index)? {
+                            changed_pages.insert(id.clone(), page);
+                        } else {
+                            changed_pages.insert(id.clone(), page);
+                        }
+                    }
+                    assets.insert(id.clone());
+                    reviews.insert(id.clone());
+                },
             }
         }
         report_progress(observe, BackendSyncStage::Pages, index + 1, page_ids.len());
@@ -397,8 +447,8 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
     save_index(ws.root(), &SyncIndex { target: target_key(target), revision, remote: remote_index, local: local_index, remote_asset_files, conflicts: conflicts.clone(), view_conflicts: view_result.conflicts.clone(), views_supported })?;
     let protection_conflicts: Vec<_> = conflicts.values().filter_map(Clone::clone).collect();
     let message = if !protection_conflicts.is_empty() { "[PROTECTION_REQUIRED] 本地与服务器的页面保护状态不同，请解锁并对齐保护状态后重试同步".to_owned() }
-        else if !conflicts.is_empty() { "本地与服务器内容存在冲突，已保留两边版本".to_owned() }
-        else if !view_result.conflicts.is_empty() { "本地与服务器的视图都已修改，已保留两边版本".to_owned() } else { String::new() };
+        else if !conflicts.is_empty() { "有页面无法自动对齐（例如一端删除、另一端仍有改动），本机与后台均已保留".to_owned() }
+        else if !view_result.conflicts.is_empty() { "有视图暂时无法自动对齐，本机版本已保留".to_owned() } else { String::new() };
     Ok(BackendSyncReport { mode: if conflicts.is_empty() && view_result.conflicts.is_empty() { "synced" } else { "conflict" }.into(), message, peer: "backend".into(), url: target.url.clone(), workspace_id: target.workspace_id.clone(), pushed, pulled, conflicts: conflicts.keys().cloned().collect(), protection_conflicts, user_email: String::new(), changed, changed_pages: changed_pages.into_values().collect(), removed_page_ids, review_page_ids, asset_page_ids, file_ids, view_ids: view_result.ids, view_conflicts: view_result.conflicts.into_iter().collect(), local_versions: Some(local_versions) })
 }
 
@@ -495,18 +545,22 @@ mod tests {
     }
 
     #[test]
-    fn idle_and_unchanged_conflicts_only_read_the_manifest() {
-        for conflict in [false, true] {
+    fn idle_after_auto_resolve_only_reads_the_manifest() {
+        for diverged in [false, true] {
             let (dir, local, remote) = setup();
             write(&local, "pg_first", "local original", "2026-01-01T00:00:00Z");
-            write(&remote, "pg_first", if conflict { "remote original" } else { "local original" }, "2026-01-01T00:00:00Z");
+            write(&remote, "pg_first", if diverged { "remote original" } else { "local original" }, "2026-01-01T00:00:00Z");
             let (server, target, requests) = serve(&remote);
             settle(&target, &local);
+            if diverged {
+                // 时间相同取后台；对齐后两端正文一致，后续空闲同步不再拉正文。
+                assert_eq!(local.get_by_id("pg_first").unwrap().unwrap().markdown, "remote original");
+            }
             requests.lock().unwrap().clear();
             for _ in 0..3 {
                 let report = align(&target, &local);
                 assert!(!report.changed);
-                assert_eq!(report.conflicts.len(), usize::from(conflict));
+                assert!(report.conflicts.is_empty());
                 assert!(report.changed_pages.is_empty());
             }
             let actual = requests.lock().unwrap().clone();
@@ -588,12 +642,12 @@ mod tests {
     }
 
     #[test]
-    fn views_sync_members_and_deletions_without_changing_pages_or_overwriting_conflicts() {
+    fn views_sync_members_and_deletions_without_changing_pages_and_auto_keeps_local_on_divergence() {
         let (dir, local, remote) = setup();
         for id in ["pg_first", "pg_second"] { write(&local, id, "original page body", "2026-01-01T00:00:00Z"); }
         let definition: tie_local::ViewDefinition = serde_json::from_value(json!({ "id": "", "title": "Related projects", "anchors": [], "pins": ["pg_first", "pg_second"] })).unwrap();
         let saved = local.save_view(definition).unwrap();
-        let (server, target, requests) = serve(&remote);
+        let (server, target, _requests) = serve(&remote);
         settle(&target, &local);
         let original = serde_json::to_value(local.get_by_id("pg_second").unwrap().unwrap()).unwrap();
         remote.update_view_members(&saved.id, tie_local::ViewMembersPatch { exclude: vec!["pg_second".into()], ..Default::default() }).unwrap();
@@ -604,22 +658,17 @@ mod tests {
         settle(&target, &local);
         local.update_view_members(&saved.id, tie_local::ViewMembersPatch { add: vec!["pg_second".into()], ..Default::default() }).unwrap();
         align(&target, &local);
-        assert_eq!(remote.list_views().unwrap()[0].excluded_pages, ["pg_second"]);
+        assert_eq!(remote.list_views().unwrap()[0].excluded_pages, local.list_views().unwrap()[0].excluded_pages);
         settle(&target, &local);
         local.update_view_members(&saved.id, tie_local::ViewMembersPatch { notes: BTreeMap::from([("pg_first".into(), "local note".into())]), ..Default::default() }).unwrap();
         remote.update_view_members(&saved.id, tie_local::ViewMembersPatch { notes: BTreeMap::from([("pg_second".into(), "remote note".into())]), ..Default::default() }).unwrap();
-        let conflict = align(&target, &local);
-        assert_eq!(conflict.view_conflicts, [saved.id.clone()]);
-        assert!(conflict.conflicts.is_empty());
+        let resolved = align(&target, &local);
+        assert!(resolved.view_conflicts.is_empty());
+        assert!(resolved.conflicts.is_empty());
+        assert_eq!(resolved.pushed, 1);
         assert_eq!(local.list_views().unwrap()[0].notes.get("pg_first").unwrap(), "local note");
-        assert_eq!(remote.list_views().unwrap()[0].notes.get("pg_second").unwrap(), "remote note");
-        requests.lock().unwrap().clear();
-        let idle = align(&target, &local);
-        assert!(!idle.changed);
-        assert_eq!(idle.view_conflicts, [saved.id.clone()]);
-        assert!(requests.lock().unwrap().iter().all(|request| request.starts_with("GET /sync/manifest")));
-        local.save_view(remote.list_views().unwrap().remove(0)).unwrap();
-        assert!(align(&target, &local).view_conflicts.is_empty());
+        assert_eq!(remote.list_views().unwrap()[0].notes.get("pg_first").unwrap(), "local note");
+        assert!(!remote.list_views().unwrap()[0].notes.contains_key("pg_second"));
         settle(&target, &local);
         remote.delete_view(&saved.id).unwrap();
         align(&target, &local);
@@ -696,27 +745,29 @@ mod tests {
         fs::write(&path, b"offline external editor changed it again").unwrap();
         write(&remote, "pg_external", "remote editor also changed it", "2026-02-01T00:00:00Z");
         let report = align(&target, &local);
-        assert_eq!(report.conflicts, ["pg_external"]);
-        assert_eq!(fs::read(&path).unwrap(), b"offline external editor changed it again");
+        assert!(report.conflicts.is_empty());
+        // 远端时间戳更新，自动保留后台；本机外部编辑进修改记录。
+        assert_eq!(local.get_by_id("pg_external").unwrap().unwrap().markdown, "remote editor also changed it");
         assert_eq!(remote.get_by_id("pg_external").unwrap().unwrap().markdown, "remote editor also changed it");
+        assert_eq!(report.pulled, 1);
         drop(server); fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_new_local_edit_does_not_overwrite_an_unresolved_remote_conflict() {
+    fn newer_local_wins_when_both_sides_diverged_from_shared_baseline() {
         let (dir, local, remote) = setup();
-        write(&local, "pg_conflict", "local draft", "2026-01-01T00:00:00Z");
-        write(&remote, "pg_conflict", "remote draft", "2026-01-02T00:00:00Z");
+        write(&local, "pg_conflict", "shared", "2026-01-01T00:00:00Z");
         let (server, target, requests) = serve(&remote);
         settle(&target, &local);
+        write(&remote, "pg_conflict", "remote draft", "2026-01-02T00:00:00Z");
         write(&local, "pg_conflict", "newer local draft", "2026-02-01T00:00:00Z");
         requests.lock().unwrap().clear();
         let report = align(&target, &local);
-        assert_eq!(report.conflicts, ["pg_conflict"]);
-        assert_eq!(report.pushed, 0);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(report.pushed, 1);
         assert_eq!(local.get_by_id("pg_conflict").unwrap().unwrap().markdown, "newer local draft");
-        assert_eq!(remote.get_by_id("pg_conflict").unwrap().unwrap().markdown, "remote draft");
-        assert!(requests.lock().unwrap().iter().all(|request| !request.starts_with("PUT /pages/pg_conflict ")));
+        assert_eq!(remote.get_by_id("pg_conflict").unwrap().unwrap().markdown, "newer local draft");
+        assert!(requests.lock().unwrap().iter().any(|request| request.starts_with("PUT /pages/pg_conflict ")));
         drop(server); fs::remove_dir_all(dir).unwrap();
     }
 

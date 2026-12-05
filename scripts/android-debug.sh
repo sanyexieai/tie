@@ -147,9 +147,20 @@ launch_app() {
 ensure_device
 setup_adb_reverse
 
+ensure_android_icons() {
+  # gen/android 可能仍是 tauri android init 的默认图标；构建前用仓库源标覆盖。
+  local src="$ROOT/src-tauri/icons/android"
+  local dst="$ROOT/src-tauri/gen/android/app/src/main/res"
+  if [[ -d "$src" && -d "$dst" ]]; then
+    cp -R "$src"/. "$dst"/
+    echo "已同步 Android 启动图标"
+  fi
+}
+
 if "$INSTALL_ONLY"; then
   echo "构建 Release APK…"
   cd "$ROOT"
+  ensure_android_icons
   npm run tauri:android:build
   apk="$(find_release_apk)" || {
     echo "未找到 APK，请检查 src-tauri/gen/android/app/build/outputs/apk/" >&2

@@ -65,7 +65,7 @@ watch(() => [backend.error, store.backendSyncLastCompletedAt], ([error, at], [pr
 const syncStatus = computed(() => {
   if (refreshError.value) return { state: 'error', label: '刷新失败', detail: refreshError.value }
   const conflicts = store.syncConflictsCount + store.viewSyncConflicts.length
-  if (conflicts) return { state: 'conflict', label: `${conflicts} 个同步冲突`, detail: '双方内容已保留，请核对差异' }
+  if (conflicts) return { state: 'conflict', label: `${conflicts} 项需处理`, detail: '多为保护状态不一致，正文冲突会自动保留较新的一份' }
   if (refreshing.value || sourceStatuses.value.some((status) => status.state === 'syncing' || status.state === 'loading')) {
     const progress = store.backendSyncProgress
     const stages = { connecting: '连接服务器', pages: '校对文档', assets: '检查附件', files: '同步文件', reviews: '同步批注' }
