@@ -36,7 +36,13 @@ pub(crate) fn with_page_lock<T>(root: &Path, page_id: &str, run: impl FnOnce() -
     let _lock = loop {
         match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
             Ok(_) => break PageLock(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && started.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            // Windows can report ACCESS_DENIED while a previous handle is
+            // closing a delete-pending lock file. Never remove another lock.
+            Err(error) if (error.kind() == std::io::ErrorKind::AlreadyExists
+                || (cfg!(windows) && error.raw_os_error() == Some(5)))
+                && started.elapsed() < std::time::Duration::from_secs(5) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
             Err(error) => return Err(format!("页面正忙或无法写入：{error}")),
         }
     };

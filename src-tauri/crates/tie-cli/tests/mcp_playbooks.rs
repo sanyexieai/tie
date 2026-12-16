@@ -263,9 +263,9 @@ fn concurrent_runs_create_one_folder_and_one_draft() {
                 .iter()
                 .filter(|r| r["playbooks"][0]["createdDraft"].is_string())
                 .count(),
-            1
+            1, "{results:?}"
         );
-        assert!(results.iter().all(|r| r.get("playbookWarning").is_none()));
+        assert!(results.iter().all(|r| r.get("playbookWarning").is_none()), "{results:?}");
     });
     let report = f.call("tie_playbook", json!({"root":root, "operation":"invoice"}));
     assert_eq!(report["playbooks"][0]["runs"], 3);

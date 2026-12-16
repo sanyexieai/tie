@@ -24,7 +24,11 @@ export function mcpAccessFor(workspace, userId) {
   if (workspaceKind(workspace) === 'team') return null
   const scope = shareScopeFor(workspace.id, userId)
   if (!scope) return null
-  return { role: Object.values(scope.roots).reduce((best, item) => higherRole(best, item), null), scope }
+  // Older servers return a roots map, recent servers return individual views.
+  // Pass the original scope to the installed CLI so exclusions stay intact.
+  const roles = Array.isArray(scope.views) ? scope.views.map(view => view.role) : Object.values(scope.roots ?? {})
+  const sharedRole = roles.reduce((best, item) => higherRole(best, item), null)
+  return sharedRole ? { role: sharedRole, scope } : null
 }
 
 function toolAllowed(caller, name) {

@@ -1,6 +1,6 @@
 # Build on the installed backend, retaining its original CLI, UI and API.
 # The build context contains the files below and a Bookworm-built tie-cli.
-ARG BASE_IMAGE
+ARG BASE_IMAGE=tie-backend:latest
 FROM ${BASE_IMAGE}
 ARG ORIGINAL_MCP_SHA256
 RUN echo "$ORIGINAL_MCP_SHA256  /app/backend/src/mcp-http.js" | sha256sum -c -
