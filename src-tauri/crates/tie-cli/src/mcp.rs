@@ -931,6 +931,20 @@ fn transport_name() -> &'static str {
     }
 }
 
+// This separate stdin command is never exposed as a callable MCP tool. The
+// server supplies only the summary returned by its original, successful write.
+pub fn playbook_receipt(ws: &LocalWorkspace) -> Result<(), String> {
+    if transport_name() != "http" || scope::current()?.is_some() {
+        return Err("仅用于工作区 HTTP 写入回执".into());
+    }
+    let page: tie_local::PageSummary = serde_json::from_reader(std::io::stdin().lock())
+        .map_err(|_| "无效的写入回执")?;
+    let mut report = json!({});
+    playbooks::after_write(ws, &page, &mut report);
+    println!("{report}");
+    Ok(())
+}
+
 fn write_page(ws: &LocalWorkspace, args: &Value) -> Result<Value, String> {
     let allow_playbooks = scope::current()?.is_none();
     let markdown = ["markdown", "body"].into_iter().find_map(|name| {

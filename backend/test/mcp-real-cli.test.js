@@ -51,6 +51,12 @@ test('native HTTP MCP uses the real Rust CLI for changes and shared signals', { 
     const plans = await call('tie_playbook', { root: project.id, operation: 'package' })
     assert.equal(plans.playbooks[0].matches.length, 1)
     assert.equal(plans.playbooks[0].state, 'review')
+    const view = await call('tie_view_save', { title: 'Project', anchors: [project.id], linkDepth: 0 })
+    const resolved = await call('tie_view_resolve', { id: view.id })
+    assert.deepEqual(resolved.playbooks, plans.playbooks)
+    const draft = await call('tie_get', { id_or_title: plans.playbooks[0].matches[0].id })
+    assert.equal(draft.tags.includes('draft'), true)
+    assert.equal(draft.markdown.split('tie://page/').length, 3)
     const written = await call('tie_write', { title: 'HTTP讨论', markdown: '第一版正文' })
     const page = written.page || written
     assert.ok(page.id, JSON.stringify(written))

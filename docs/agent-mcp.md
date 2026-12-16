@@ -58,6 +58,12 @@ HTTP 验证支持 JSON 和 SSE，遵循会话及协议版本协商；健康检�
 
 服务端 HTTP MCP 要使用支持此功能的 Rust CLI。本机桥接也需要更新工具列表。旧服务可按 `tie-memory` 用 `tie_tree` 和 `tie_search` 分别查复用分类及项目记录，由 Agent 使用 `tie_write` 补全。此时没有服务端自动建稿。
 
+### 后台单独升级复用功能
+
+主 CLI 已支持 `tie_playbook` 时，无需额外配置。后台和客户端分别发版时，可用 `deploy/fnos/Dockerfile.playbooks` 在已部署的镜像上增加扩展。先核对原镜像中 `backend/src/mcp-http.js` 与本次补丁基线完全一致，把原镜像名和基线文件散列分别传入 `BASE_IMAGE`、`ORIGINAL_MCP_SHA256`。使用当前提交的两个 JS 文件和 Bookworm 编译的 Rust CLI 作为构建输入。正式切换前在隔离目录运行个人、团队、分享的 HTTP 测试。
+
+通过 `TIE_MCP_PLAYBOOK_CLI` 指定扩展路径。原 CLI 保留页面写入和读取权限检查。扩展只负责方案检索、补充视图、处理成功写入后的页面摘要。分享访问不启用扩展。移除该环境变量或恢复原镜像即可退出此模式，已保存的草稿仍是普通 Tie 页面。
+
 ## 兼容旧桥接
 
 未设置 `TIE_MCP_LOCAL_ONLY` 的既有 `tie mcp` 入口继续保持原逻辑：有服务器绑定时优先 HTTP，故障需要当前故障期的用户确认，恢复 HTTP 后撤销降级许可。明确本地模式只由 Tie 或用户已确定的配置启用，不让 Agent 按提示词自行决定路由。
