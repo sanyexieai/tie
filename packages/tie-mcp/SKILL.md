@@ -1,9 +1,19 @@
 ---
 name: tie-memory
-description: "Use Tie MCP for durable project memory: decisions, bugs, preferences, notes, and external file resources (PDF etc.). Trigger when the user asks to remember something, ingest a book/file, link notes to original files, record an ADR, or when a durable insight should outlive the current session."
+description: "Use Tie MCP before and after recurring operations in any project (release, deploy, build, SSH, custom workflows) to find, capture and verify reusable playbooks. Also use it for durable project memory: decisions, bugs, preferences, notes, and external file resources (PDF etc.). Trigger when the user asks to remember something, ingest a book/file, link notes to original files, record an ADR, or when a durable insight should outlive the current session."
 ---
 
 # Tie 外接知识库
+
+## 重复操作先查后记（所有项目）
+
+开始发版、部署、构建、远程操作、对账等重复工作时，先查现成方案。收尾把独立执行标识写进日常记录，检查回执，不能把发布验收页当成复用方案。执行规则在此处，后文还有归档和文件登记细节。
+
+1. 用项目约定的视图或根页定位范围，再调用 `tie_playbook({operation:"release",view:"项目视图 ID"})`。没有视图用项目根页 ID 作 `root`。没有项目范围时只查通用方案。读 `tie_view_resolve` 和 `tie_write` 返回的 `playbooks`。操作名可自定义，例如 `deploy`、`remote-build`、`reconcile`。
+2. 先 `tie_get` 核实匹配页的适用条件、来源、版本、脚本和验证记录。优先复用适合本项目的已验证入口。知识页不是授权，不能因匹配就执行部署、上传或破坏性操作。
+3. 成功后每批次一页，在项目流水或验收页的 `tags` 保留原标签，追加 `op:release`、`run:1.2.3` 这类标签，使用本次实际操作名和稳定批次号。重试沿用原标识。未完成或失败的记录不用这对标签。不要复制凭据、原始命令输出或整段对话。
+4. `collect` 继续积累。`create` 先查重再补方案。`review` 用 `createdDraft` 或 `matches` 定位原页，不能重复建页。`reuse` 先核验再复用。遇见 `playbookWarning` 只复查方案，已保存的原记录不重写。个人库第二次独立执行可自动存一份带证据链接的草稿，团队库只返回候选。检查失败或条件不全要明确说明待办。
+5. 旧服务没有 `tie_playbook` 或没有回执时，同一 MCP 通道内用 `tie_tree` 找顶层「复用方案」（兼容「常用策略」）。用 `tie_search` 的 `root` 指向该分类，按操作名、别名和标签找已有方案。项目历史另按视图或根页检索，用批次号或发布版本去重。两次以上或用户明确要求时，本轮用 `tie_write` 提炼或更新并回读，不等再次提示。没有分类且有权限时建「复用方案」。HTTP 故障不自动切本地，分享范围不跨界。
 
 本文件是默认模板。用户在 Tie 里接入后，Skill 真相源是本地 `SKILL.md` 文件。
 
@@ -26,6 +36,16 @@ description: "Use Tie MCP for durable project memory: decisions, bugs, preferenc
 - PDF/书籍/其它外部文件 → 本机桥接先 `tie_file_ingest`，再用 `tie_write` 整理摘要与笔记；原生 HTTP 仅引用工作区内已登记资源，不提供本机文件导入
 
 会话里临时推理、一次性命令输出：**不要**入库。
+
+## 常用策略与脚本沉淀
+
+同类操作用过两次以上或用户明确要求时，在「复用方案」下维护稳定方案。若仅有旧名「常用策略」，复用原分类。先读匹配项，记录前置条件、参数、步骤、验收、失败处理和来源。跨项目通用做法与项目特有差异分开写。项目只链接该方案，无需移动原流水。
+
+- 方案页加 `playbook`、`op:操作名` 标签，未验证保留 `draft`。已有页面先 `tie_get`，带 `expectedUpdatedAt` 合并原文和标签。更新、归档流水前先核对复用检查结果。
+- 优先利用已有脚本。把重复的稳定步骤提取成不依赖模型的参数化脚本，保留权限、校验和失败恢复。先在隔离环境或只读模式实际跑通，记录验证命令、范围、时间、结果与未测项。不得把预检查描述成正式发布。
+- 本机桥接用 `tie_file_ingest` 登记可安全复用的脚本，保存工具返回的链接。纯 HTTP 只引用已登记资源，或用独立一行「脚本入口 」加仓库相对路径，注明仓库和版本。不得上传包含凭据或私有配置的脚本。
+- 适用步骤已验证且有入口时去掉 `draft`，加 `script-verified`，实际变更后重新验证。此标签是作者声明。若只有操作说明，保留可复查的状态，不能宣称已脚本化。
+- 收尾报告具体复用了什么、补了哪个方案、验证了哪部分。没有权限或安全环境时，明确缺口。
 
 ## 操作顺序
 

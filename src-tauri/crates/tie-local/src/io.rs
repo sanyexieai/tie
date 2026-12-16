@@ -43,6 +43,12 @@ pub(crate) fn with_page_lock<T>(root: &Path, page_id: &str, run: impl FnOnce() -
     run()
 }
 
+/// Serialize the existence check and creation of a playbook across MCP processes.
+/// Actual page writes still take their normal, independent per-page locks.
+pub fn with_playbook_lock<T>(root: &Path, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_page_lock(root, "playbook-capture", run)
+}
+
 /// Write a page into a single workspace root (shared by Tauri multi-source and CLI).
 pub fn save_page_to_root(
     root: &std::path::Path,

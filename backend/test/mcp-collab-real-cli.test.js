@@ -51,6 +51,14 @@ test('HTTP MCP guards team writes and limits share recipients to their subtrees'
     assert.match(errorText(await teamMcp.raw('tie_write', { pageId: created.id, markdown: '旧版本', expectedUpdatedAt: '2000-01-01T00:00:00.000Z' })), /已经被修改过/)
     const updated = (await teamMcp.call('tie_write', { pageId: created.id, markdown: '第二版', expectedUpdatedAt: created.updatedAt })).page
     assert.notEqual(updated.updatedAt, created.updatedAt)
+    for (const run of ['first', 'second']) {
+      const receipt = await teamMcp.call('tie_write', { title: run, parentId: created.id, tags: ['op:billing', 'run:' + run] })
+      assert.equal(receipt.playbooks[0].state, run === 'first' ? 'collect' : 'create')
+      assert.equal(receipt.playbooks[0].createdDraft, undefined)
+    }
+    const report = await teamMcp.call('tie_playbook', { operation: 'billing', root: created.id })
+    assert.equal(report.playbooks[0].runs, 2)
+    assert.deepEqual(report.playbooks[0].matches, [])
 
     const personal = (await request('/api/v1/workspaces', owner, null, 'GET')).find((item) => item.kind === 'personal')
     const put = (page) => request(`/api/v1/workspaces/${personal.id}/pages/${page.id}`, owner, page, 'PUT')
@@ -66,6 +74,7 @@ test('HTTP MCP guards team writes and limits share recipients to their subtrees'
     const guestMcp = mcp(issued.token)
     const tools = await guestMcp.list()
     assert.ok(tools.includes('tie_write'))
+    assert.equal(tools.includes('tie_playbook'), false)
     for (const hidden of ['tie_view_save', 'tie_page_protection', 'tie_related', 'tie_secret_search']) assert.equal(tools.includes(hidden), false, hidden)
 
     const tree = JSON.stringify(await guestMcp.call('tie_tree', { depth: 3 }))

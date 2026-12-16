@@ -40,6 +40,17 @@ test('native HTTP MCP uses the real Rust CLI for changes and shared signals', { 
     }
     const tools = await request('/mcp', { jsonrpc: '2.0', id: 0, method: 'tools/list' })
     for (const name of ['tie_changes', 'tie_signal_list', 'tie_signal_add', 'tie_signal_resolve']) assert.ok(tools.result.tools.some((tool) => tool.name === name))
+    assert.ok(tools.result.tools.some(tool => tool.name === 'tie_playbook'))
+    const project = (await call('tie_write', { title: 'HTTP project' })).page
+    for (const run of ['1', '2', '2']) {
+      const event = await call('tie_write', {
+        title: 'build ' + run, parentId: project.id, tags: ['op:package', 'run:' + run],
+      })
+      assert.equal(event.playbooks[0].runs, Number(run))
+    }
+    const plans = await call('tie_playbook', { root: project.id, operation: 'package' })
+    assert.equal(plans.playbooks[0].matches.length, 1)
+    assert.equal(plans.playbooks[0].state, 'review')
     const written = await call('tie_write', { title: 'HTTP讨论', markdown: '第一版正文' })
     const page = written.page || written
     assert.ok(page.id, JSON.stringify(written))

@@ -347,6 +347,7 @@ mod tests {
                         thread::sleep(Duration::from_millis(2));
                         continue;
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .unwrap();

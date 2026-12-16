@@ -8,6 +8,7 @@ use tie_local::{
 };
 
 mod history;
+mod playbooks;
 mod protection;
 mod scope;
 
@@ -128,7 +129,7 @@ impl McpRuntime {
                 };
                 let access_instructions = match scope::current() {
                     Ok(Some(_)) => " 这次通过分享访问：只能看到别人分享给你的页面及其子页面，按各自权限读写；不能使用视图，新建页面要用 parentId 放在有编辑权限的分享页面下面。",
-                    _ => "",
+                    _ => " 发版、构建、部署及其他重复操作先查 tie_playbook；旧服务用 tie_search 查复用方案。操作流水标 op:操作名、run:执行标识，检查回执里的 playbooks。达到两次就提炼或更新方案，验证再复用。",
                 };
                 result["instructions"] = json!(format!("{connection_instructions}{access_instructions} 修改已有页面前先 tie_get，把返回的 updatedAt 作为 expectedUpdatedAt 传给 tie_write，团队和分享页面必须这样做。以下视图能力适用于有工作区访问权限的连接。检索知识时，用户在看某个项目或方案就先 tie_view_list；已有合适视图时，用 tie_tree 和 tie_search 的 view 限定范围。用户要求整理或扩充视图、寻找跨项目参考时，可在其指定项目或全库中检索候选，再用 tie_get 阅读判断，不要把检索锁死在当前视图。用户要求创建视图时用 tie_view_save；anchors 可以为空，pins 可收入没有链接的页面，纯选集可设 includeSubtree=false、linkDepth=0。人工加入无需理由；purpose 和 notes 都可省略，Agent 可按用户目的提供参考说明。增补、排除、恢复或更新说明用 tie_view_update_members，保留未涉及的成员；add 不会撤销明确排除，恢复须显式传 restore。tie_view_save 同一 id 会整份替换列表，适用于明确替换定义。不改页面的父子关系。否则先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
             }
@@ -136,6 +137,9 @@ impl McpRuntime {
         }
         if method == "tools/list" {
             let mut tools = tool_defs();
+            if matches!(scope::current(), Ok(Some(_))) {
+                tools.retain(|tool| tool["name"] != "tie_playbook");
+            }
             if self.server {
                 tools.retain(|tool| tool["name"] != "tie_connection");
             } else if self.root.is_none() {
@@ -528,7 +532,7 @@ fn tool_defs() -> Vec<Value> {
         tool("tie_signal_list", "列出页面讨论、回复及处理状态。", obj_props(json!({"id_or_title":{"type":"string"}}))),
         tool("tie_signal_add", "添加页面意见或回复；使用当前页面updatedAt作为baseUpdatedAt，不自动改正文。", obj_props(json!({"id_or_title":{"type":"string"},"id":{"type":"string"},"body":{"type":"string"},"quote":{"type":"string"},"opinionKind":{"type":"string","enum":["objection","correction","support"]},"baseUpdatedAt":{"type":"string"},"replyTo":{"type":"string"}}))),
         tool("tie_signal_resolve", "处理意见：resolved/adopted/withdrawn。adopted必须先保存实际修改并传当前appliedUpdatedAt，不自动替换正文。", obj_props(json!({"id_or_title":{"type":"string"},"id":{"type":"string"},"status":{"type":"string","enum":["resolved","adopted","withdrawn"]},"resolutionNote":{"type":"string"},"appliedUpdatedAt":{"type":"string"}}))),
-        tool("tie_write", "写入知识。尽量先用 tie_tree 逐级选择最合适的已有分类，通过 parentId 归类；分类非必填，没有合适分类可直接写入，不自动重排旧树。不要手写 frontmatter，不要写「我」当 actor。", obj_props(json!({
+        tool("tie_write", "写入知识。已完成的操作流水同时标 op:操作名 和 run:执行标识 时，个人库在第二次独立执行后自动保存缺失的复用方案草稿。检查回执 playbooks 并核验。尽量先用 tie_tree 逐级选择已有分类，通过 parentId 归类；分类非必填，不自动重排旧树。不要手写 frontmatter，不要写「我」当 actor。", obj_props(json!({
             "title": { "type": "string" },
             "markdown": { "type": "string" },
             "body": { "type": "string" },
@@ -549,7 +553,14 @@ fn tool_defs() -> Vec<Value> {
             "view": { "type": "string", "description": "视图 id。只返回这个视图里的页面，父页不在视图中时就挂到顶层" }
         }))),
         tool("tie_view_list", "列出工作区里的视图。视图是一组相关页面的镜头，不移动页面。做项目或看方案时先找已有视图。", json!({ "type": "object", "properties": {} })),
-        tool("tie_view_resolve", "解析一个视图，返回纳入的页面以及规则来源：anchor 锚点、subtree 子树、link 出链、pin 固定收入；存在可选参考说明时返回 note。", json!({
+        tool("tie_playbook", "开始重复操作前按操作名查找可复用方案。传 view 或项目根页面 ID 统计该范围的独立执行，省略时只查通用方案。只读，不执行脚本。", json!({
+            "type": "object", "required": ["operation"], "properties": {
+                "operation":{"type":"string","description":"与 op: 标签对应的操作名，例如 release、deploy、remote-build 或自定义名称"},
+                "view":{"type":"string","description":"项目视图 ID，与 root 二选一"},
+                "root":{"type":"string","description":"项目根页面 ID，与 view 二选一"}
+            }
+        })),
+        tool("tie_view_resolve", "解析一个视图，返回纳入的页面以及规则来源：anchor 锚点、subtree 子树、link 出链、pin 固定收入；存在可选参考说明时返回 note。另见 playbooks 中待沉淀和可复用的方案。", json!({
             "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } }
         })),
         tool("tie_view_save", "新建或整份替换视图，不改原页面。anchors 可为空，pins 可组成没有链接的页面选集；默认含锚点子树和 1 跳出链。excludedPages 只排除该页，excludes 排除该页及其后代。用途 purpose 和每页说明 notes 均可省略。增量整理优先用 tie_view_update_members，避免整份替换人工选择。", json!({
@@ -775,7 +786,8 @@ fn call_tool_in(ws: &LocalWorkspace, name: &str, args: &Value, scoped: Option<&H
             Ok(serde_json::to_value(outline).map_err(|e| e.to_string())?)
         }
         "tie_view_list" => Ok(serde_json::to_value(ws.list_views()?).map_err(|error| error.to_string())?),
-        "tie_view_resolve" => Ok(serde_json::to_value(ws.resolve_view(required_str(args, "id")?)?).map_err(|error| error.to_string())?),
+        "tie_view_resolve" => playbooks::view(ws, required_str(args, "id")?),
+        "tie_playbook" if scoped.is_none() => playbooks::lookup(ws, args),
         "tie_view_delete" => {
             let id = required_str(args, "id")?;
             ws.delete_view(id)?;
@@ -920,6 +932,7 @@ fn transport_name() -> &'static str {
 }
 
 fn write_page(ws: &LocalWorkspace, args: &Value) -> Result<Value, String> {
+    let allow_playbooks = scope::current()?.is_none();
     let markdown = ["markdown", "body"].into_iter().find_map(|name| {
         args.get(name).and_then(Value::as_str)
             .map(|body| if tie_local::is_encrypted_markdown(body) { body } else { body.trim() })
@@ -981,7 +994,11 @@ fn write_page(ws: &LocalWorkspace, args: &Value) -> Result<Value, String> {
     protection::prepare_write(ws, args, &mut input)?;
     let saved = tie_local::changes::with_change_context(origin, None, false, || ws.write_page(input))?;
 
-    Ok(serde_json::to_value(saved).map_err(|error| error.to_string())?)
+    let mut result = serde_json::to_value(&saved).map_err(|error| error.to_string())?;
+    if allow_playbooks {
+        playbooks::after_write(ws, &saved.page, &mut result);
+    }
+    Ok(result)
 }
 
 const EXPECTED_VERSION_REQUIRED: &str = "这是多人协作的页面，修改已有页面时必须传 expectedUpdatedAt（取自 tie_get 返回的 updatedAt），防止覆盖别人的修改";
