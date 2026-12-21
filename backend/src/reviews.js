@@ -68,9 +68,15 @@ export function saveMergedReviews(workspaceId, pageId, incoming) {
   const lock = file.replace(/\.json$/, '.lock')
   const deadline = Date.now() + 5000
   let descriptor
+  let deniedRetries = 0
   while (descriptor === undefined) {
     try { descriptor = fs.openSync(lock, 'wx', 0o600) } catch (error) {
-      if (error.code !== 'EEXIST') throw error
+      // A Windows lock may be pending deletion. Retry only the exclusive
+      // open, and surface persistent permission errors without rewriting data.
+      if (error.code !== 'EEXIST') {
+        if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code) || deniedRetries >= 10) throw error
+        deniedRetries++
+      }
       if (Date.now() >= deadline) throw new Error('变更记录忙，请稍后重试')
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
     }

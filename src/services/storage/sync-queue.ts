@@ -1,6 +1,19 @@
 import type { Page } from '@/types'
 
-const QUEUE_KEY = 'tie-sync-queue-v1'
+import { currentBackendProfile } from '@/services/backend-profile'
+import type { BackendProfile } from '@/services/backend'
+
+// v1 did not preserve the originating account. Never adopt those writes on login.
+const LEGACY_KEY = 'tie-sync-queue-v1'
+const QUEUE_PREFIX = 'tie-sync-queue-v2:'
+
+export function queueScope(profile: BackendProfile = currentBackendProfile()) {
+  return JSON.stringify([profile.endpoint?.trim().replace(/\/+$/, '') ?? '', profile.accessToken ? profile.user?.id ?? '' : ''])
+}
+
+export function requireQueueScope(expected: string) {
+  if (queueScope() !== expected) throw new Error('账号或后台已变化，原离线操作已暂停')
+}
 
 export type SyncQueueOperation = 'save' | 'delete'
 
@@ -16,9 +29,9 @@ export interface SyncQueueItem {
   lastError?: string
 }
 
-function readQueue(): SyncQueueItem[] {
+function readQueue(key = QUEUE_PREFIX + queueScope()): SyncQueueItem[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(QUEUE_KEY) ?? '[]') as unknown
+    const raw = JSON.parse(localStorage.getItem(key) ?? '[]') as unknown
     return Array.isArray(raw) ? raw.filter((item): item is SyncQueueItem => Boolean(
       item && typeof item === 'object'
       && typeof (item as SyncQueueItem).id === 'string'
@@ -30,7 +43,7 @@ function readQueue(): SyncQueueItem[] {
 }
 
 function writeQueue(items: SyncQueueItem[]) {
-  localStorage.setItem(QUEUE_KEY, JSON.stringify(items))
+  localStorage.setItem(QUEUE_PREFIX + queueScope(), JSON.stringify(items))
 }
 
 function queueId() {
@@ -38,6 +51,7 @@ function queueId() {
 }
 
 export const syncQueue = {
+  legacyCount() { return readQueue(LEGACY_KEY).length },
   list(): SyncQueueItem[] {
     return readQueue()
   },
@@ -51,7 +65,7 @@ export const syncQueue = {
     return counts
   },
   enqueueSave(page: Page, expectedUpdatedAt?: string) {
-    const items = readQueue().filter((item) => !(item.operation === 'save' && item.page.id === page.id))
+    const items = readQueue().filter((item) => !(item.operation === 'save' && item.sourceId === page.storageSourceId && item.page.id === page.id))
     items.push({
       id: queueId(),
       operation: 'save',
@@ -83,8 +97,8 @@ export const syncQueue = {
     writeQueue(readQueue().filter((item) => item.id !== itemId))
     window.dispatchEvent(new Event('tie:sync-queue-changed'))
   },
-  removeForPage(pageId: string) {
-    writeQueue(readQueue().filter((item) => item.page.id !== pageId))
+  removeForPage(pageId: string, sourceId: string) {
+    writeQueue(readQueue().filter((item) => item.sourceId !== sourceId || item.page.id !== pageId))
     window.dispatchEvent(new Event('tie:sync-queue-changed'))
   },
   markFailed(itemId: string, error: string) {

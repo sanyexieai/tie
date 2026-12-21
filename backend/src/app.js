@@ -29,6 +29,8 @@ import { issueSession, revokeSession, rotateSession } from './sessions.js'
 import { mountAdmin } from './admin.js'
 import { fileURLToPath } from 'node:url'
 import { assertResourceId } from './resource-id.js'
+import { deleteWorkspaceKnowledge } from './knowledge-catalog.js'
+import { mountKnowledge } from './knowledge-routes.js'
 import { mountVault } from './vault-routes.js'
 import { readPageProtection, replacePageProtection } from './page-protection.js'
 import { workspaceAssetVersions, workspaceSyncManifest, workspaceViewVersion } from './sync-manifest.js'
@@ -230,6 +232,7 @@ app.get('/api/v1/me', auth, (req, res) => {
   res.json(publicUser(req.account))
 })
 
+mountKnowledge(app, { auth, findWorkspace, changeContext, handleError })
 mountAdmin(app, { auth, adminOnly, handleError })
 mountVault(app, { auth })
 
@@ -313,6 +316,7 @@ app.delete('/api/v1/workspaces/:workspaceId', auth, (req, res) => {
   }
   const dir = store.workspaceDir(workspace.id)
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
+  deleteWorkspaceKnowledge(workspace.id)
   store.saveWorkspaces(store.loadWorkspaces().filter((item) => item.id !== workspace.id))
   deleteMcpTokensForWorkspace(workspace.id)
   revokeTargetInvites('team', workspace.id)

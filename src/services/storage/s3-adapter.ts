@@ -149,7 +149,7 @@ export const s3StorageAdapter: StorageAdapter = {
         page: { ...page, storageSourceId: page.storageSourceId },
         expectedUpdatedAt: options?.force ? null : (options?.expectedUpdatedAt ?? null),
       })
-      syncQueue.removeForPage(page.id)
+      syncQueue.removeForPage(page.id, writeId)
       // 只有 put 成功才算成功；丢掉 etag 缓存，禁止后续用内存冒充远程。
       if (provider) invalidateS3PageSyncState(provider.id, page.id)
       return { ...saved, storageSourceId: page.storageSourceId, storageSourceIds: page.storageSourceIds }
@@ -171,7 +171,7 @@ export const s3StorageAdapter: StorageAdapter = {
         connection: connectionFor(sourceId),
         pageIds,
       })
-      pageIds.forEach((pageId) => syncQueue.removeForPage(pageId))
+      pageIds.forEach((pageId) => syncQueue.removeForPage(pageId, sourceId))
     } catch (error) {
       if (isRetryableStorageError(error, 's3')) {
         syncQueue.enqueueDelete(sourceId, pages)

@@ -49,6 +49,22 @@ afterEach(() => {
 })
 
 describe('desktop backend sync progress', () => {
+  it('stops before the next folder and discards a late result even after A -> B -> A', async () => {
+    const store = setup(['local:a', 'local:b'])
+    const backend = useBackendStore()
+    const pending = deferred<Report>()
+    native.invoke.mockImplementation((command) => command === 'sync_backend_workspace' ? pending.promise : Promise.resolve({}))
+    const flight = store.syncBackendNow()
+    await vi.waitFor(() => expect(native.invoke).toHaveBeenCalledWith('sync_backend_workspace', expect.any(Object)))
+    backend.profile.user!.id = 'bob'
+    backend.profile.user!.id = 'usr_test'
+    pending.resolve({ pushed: 0, pulled: 4, conflicts: ['secret'] })
+    await expect(flight).resolves.toEqual({ pushed: 0, pulled: 0, conflicts: [] })
+    expect(store.syncConflictsCount).toBe(0)
+    expect(store.backendSyncLastCompletedAt).toBeNull()
+    expect(native.invoke.mock.calls.filter(([cmd]) => cmd === 'sync_backend_workspace')).toHaveLength(1)
+  })
+
   it('keeps an idle interval check quiet and applies only reported changed pages', async () => {
     const surface = Object.assign(new EventTarget(), { __TAURI_INTERNALS__: {} })
     vi.stubGlobal('window', surface)

@@ -35,6 +35,14 @@ export function checkViewVersion(workspaceId, viewId, expected, absent) {
   }
 }
 
+export function searchProject(workspaceId, filter) {
+  return viewTool(workspaceId, 'tie_search', { ...filter, limit: 24 })
+}
+
+export function resolveProjectView(workspaceId, id) {
+  return viewTool(workspaceId, 'tie_view_resolve', { id })
+}
+
 export function listWorkspaceViews(workspaceId) {
   return viewTool(workspaceId, 'tie_view_list')
 }

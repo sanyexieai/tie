@@ -1,5 +1,9 @@
 <script setup lang="ts">
+import { isPrivateSourceId, isCloudStorageSourceId } from '@/services/storage-identity'
+import { invoke } from '@tauri-apps/api/core'
+import { pickAccountWorkspace } from '@/services/browser-backend'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import KnowledgePublication from './KnowledgePublication.vue'
 import PageTreeItem from '@/components/PageTreeItem.vue'
 import AppIcon from '@/components/AppIcon.vue'
 import SidebarSectionHeader from '@/components/SidebarSectionHeader.vue'
@@ -29,7 +33,48 @@ const temporaryWorkspaces = computed(() => store.allSources.filter((source) => s
   source,
   nodes: store.tree.filter((node) => node.storageSourceId === source.id),
 })))
-const permanentTree = computed(() => store.tree.filter((node) => !sourcesById.value[node.storageSourceId]?.temporary && !store.isCollabSourceId(node.storageSourceId)))
+const privateSource = computed(() => store.allSources.find((s) => isPrivateSourceId(s.id)))
+const privateTree = computed(() => store.tree.filter((node) => isPrivateSourceId(node.storageSourceId)))
+const privateCount = computed(() => store.pages.filter((p) => !p.deletedAt && isPrivateSourceId(p.storageSourceId) &&
+  (!store.activeView || store.viewMembers.some((m) => m.id === p.id))).length)
+const folderStates = ref<Record<string, string>>({})
+const regularSources = computed(() => store.allSources.filter(s => !s.temporary && s.available !== false &&
+  !isPrivateSourceId(s.id) && !store.isCollabSourceId(s.id)))
+watch([() => backend.profile.endpoint, () => backend.profile.user?.id, () => backend.connected,
+  () => pickAccountWorkspace(backend.workspaces)?.id, () => store.workspace?.sources], async (_, __, onCleanup) => {
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  folderStates.value = {}
+  const owner = backend.profile.user?.id
+  const personal = pickAccountWorkspace(backend.workspaces)
+  if (!('__TAURI_INTERNALS__' in window) || !owner || !backend.connected || personal?.ownerId !== owner) return
+  try {
+    const state = await invoke<Record<string, string>>('backend_directory_bindings', {
+      url: backend.profile.endpoint, userId: owner, workspaceId: personal.id,
+    })
+    if (!cancelled && state) folderStates.value = state
+  } catch { /* Older clients cannot certify a cloud binding. */ }
+}, { immediate: true })
+const syncedIds = computed(() => new Set(regularSources.value.filter(s =>
+  isCloudStorageSourceId(s.id) || folderStates.value[s.id] === 'bound').map(s => s.id)))
+const separateLocal = computed(() => privateSource.value && syncedIds.value.size > 0)
+const extraLocal = computed(() => separateLocal.value
+  ? regularSources.value.filter(s => !syncedIds.value.has(s.id)).map(source => ({
+      source, nodes: store.tree.filter(node => node.storageSourceId === source.id),
+    })) : [])
+const extraIds = computed(() => new Set(extraLocal.value.map(s => s.source.id)))
+const extraCount = computed(() => store.pages.filter(p => !p.deletedAt && extraIds.value.has(p.storageSourceId) &&
+  (!store.activeView || store.viewMembers.some(m => m.id === p.id))).length)
+const workspaceLabel = computed(() => !privateSource.value ? '我的页面' : syncedIds.value.size ? '云端工作区'
+  : !backend.connected ? '工作区 · 未连接云端'
+  : regularSources.value.some(s => folderStates.value[s.id] === 'unbound') ? '工作区 · 未绑定服务器' : '工作区 · 待核对')
+async function createPrivatePage() {
+  if (!privateSource.value) return
+  if (sectionCollapsed('local')) toggleSection('local')
+  try { await store.createPage(null, privateSource.value.id) }
+  catch (error) { deleteError.value = String(error) }
+}
+const permanentTree = computed(() => store.tree.filter((node) => !extraIds.value.has(node.storageSourceId) && !isPrivateSourceId(node.storageSourceId) && !sourcesById.value[node.storageSourceId]?.temporary && !store.isCollabSourceId(node.storageSourceId)))
 const activePageCount = computed(() => store.activeView
   ? store.viewMembers.filter((member) => !store.isCollabSourceId(store.pages.find((page) => page.id === member.id)?.storageSourceId)).length
   : store.pages.filter((page) => !page.deletedAt && !store.isCollabSourceId(page.storageSourceId)).length)
@@ -44,12 +89,12 @@ const pageSectionActions = computed(() => [
 const sharedTree = computed(() => store.tree.filter((node) => store.isSharedSourceId(node.storageSourceId)))
 const sharedOwners = computed(() => Object.fromEntries(store.sharedSources.map((source) => [source.id, source.name.replace(/ 的分享$/, '')])))
 const collapsedTeams = ref<string[]>([])
-type SidebarSection = 'pages' | 'teams' | 'shared'
+type SidebarSection = 'local' | 'pages' | 'teams' | 'shared'
 const SECTION_STORAGE_KEY = 'tie.sidebar.collapsedSections'
 function readCollapsedSections(): SidebarSection[] {
   try {
     const value = JSON.parse(localStorage.getItem(SECTION_STORAGE_KEY) ?? '[]')
-    return Array.isArray(value) ? value.filter((item): item is SidebarSection => ['pages', 'teams', 'shared'].includes(item)) : []
+    return Array.isArray(value) ? value.filter((item): item is SidebarSection => ['local', 'pages', 'teams', 'shared'].includes(item)) : []
   } catch { return [] }
 }
 const collapsedSections = ref<SidebarSection[]>(readCollapsedSections())
@@ -290,7 +335,10 @@ watch(() => [store.activePageId, store.treeRevealRequest], async () => {
 }, { flush: 'post', immediate: true })
 
 watch(() => backend.connected, (connected) => {
-  if (connected) void backend.refreshWorkspaces()
+  // Login and initialization load their own workspace list after the native session is committed.
+  if (connected && !backend.loading && !backend.workspaces.length) {
+    void backend.refreshWorkspaces().catch(() => { /* The connection panel reports unavailable services. */ })
+  }
 }, { immediate: true })
 
 watch(() => backend.workspaces.map((workspace) => workspace.id).join('\n'), () => {
@@ -305,7 +353,7 @@ watch(() => store.backgroundStarted, (ready) => {
 
 async function createTopLevel() {
   if (store.activeView) await store.createPageInView()
-  else await store.createPage(null)
+  else await store.createPage(null, separateLocal.value ? regularSources.value.find(s => syncedIds.value.has(s.id))?.id : undefined)
 }
 async function onPageSectionAction(id: string) {
   switch (id) {
@@ -382,7 +430,7 @@ async function renameWorkspace() {
       <button :class="{ selected: store.showingRecent }" @click="store.openRecent()"><span>◷</span> 最近打开</button>
       <button :class="{ selected: store.showingFavorites }" @click="store.openFavorites()"><span>☆</span> 收藏</button>
       <button :class="{ selected: store.showingSearch }" @click="store.openSearch()"><span>⌕</span> 搜索</button>
-      <button :class="{ selected: store.showingTags }" @click="store.openTags()"><span>#</span> 标签</button>
+      <button :class="{ selected: store.showingTags }" @click="store.openTags()"><span>#</span> 维度与标签</button>
       <button :class="{ selected: store.showingGraph }" @click="store.openGraph()"><span>◌</span> 图谱</button>
       <button :class="{ selected: store.showingTrash }" @click="store.openTrash()"><span>⌫</span> 回收站<span v-if="trashCount" class="sidebar-trash-count">{{ trashCount }}</span></button>
     </nav>
@@ -438,10 +486,10 @@ async function renameWorkspace() {
       </div>
     </Teleport>
     <SidebarSectionHeader
-      label="我的页面"
-      :count="`${activePageCount} 页`"
+      :label="workspaceLabel"
+      :count="`${activePageCount - privateCount - extraCount} 页`"
       :expanded="!sectionCollapsed('pages')"
-      :toggle-title="sectionCollapsed('pages') ? '展开我的页面' : '收起我的页面'"
+      :toggle-title="(sectionCollapsed('pages') ? '展开' : '收起') + workspaceLabel"
       :actions="pageSectionActions"
       @toggle="toggleSection('pages')"
       @action="onPageSectionAction"
@@ -481,6 +529,33 @@ async function renameWorkspace() {
         @share="sharePageId = $event"
         @copy="copyTo"
       />
+      <template v-if="privateSource && (!store.activeView || isPrivateSourceId(store.activeView.sourceId) || extraIds.has(store.activeView.sourceId ?? ''))">
+        <SidebarSectionHeader
+          label="本地工作区"
+          :count="`${privateCount + extraCount} 页`"
+          :expanded="!sectionCollapsed('local')"
+          :toggle-title="sectionCollapsed('local') ? '展开本地工作区' : '收起本地工作区'"
+          :actions="store.activeView ? [] : [{ id: 'new-local', label: '新建仅本机可见的页面', text: '+' }]"
+          @toggle="toggleSection('local')"
+          @action="createPrivatePage"
+        />
+        <template v-if="!sectionCollapsed('local')">
+          <template v-for="folder in extraLocal" :key="folder.source.id">
+            <p class="view-empty">{{ folder.source.name }} · {{ folderStates[folder.source.id] === 'git' ? '使用 Git' : folderStates[folder.source.id] === 'unbound' ? '未绑定服务器' : '待核对' }}</p>
+            <PageTreeItem v-for="node in folder.nodes" :key="node.id" :node="node"
+              :active-page-id="store.activePageId" :sources-by-id="sourcesById"
+              @select="store.openPage($event)" @create="createChild" @duplicate="duplicate"
+              @rename="rename" @remove="remove" @move="move" @reorder="reorder" @copy="copyTo" />
+          </template>
+          <p class="view-empty">{{ privateSource.name }} · 默认不同步</p>
+          <PageTreeItem
+            v-for="node in privateTree" :key="node.id" :node="node"
+            :active-page-id="store.activePageId" :sources-by-id="sourcesById"
+            @select="store.openPage($event)" @create="createChild" @duplicate="duplicate"
+            @rename="rename" @remove="remove" @move="move" @reorder="reorder" @copy="copyTo"
+          />
+        </template>
+      </template>
       <SidebarSectionHeader
         v-if="backend.connected"
         label="团队"
@@ -647,6 +722,7 @@ async function renameWorkspace() {
       <span>⚙ 设置<span v-if="store.syncConflictsCount > 0" class="sidebar-sync-conflicts">{{ store.syncConflictsCount }}</span></span>
       <small>{{ connectionLabel }} · {{ syncDetail }}</small>
     </button>
+    <KnowledgePublication v-if="store.publicationPage" :page="store.publicationPage" @close="store.publicationPage = null" />
   </aside>
 </template>
 

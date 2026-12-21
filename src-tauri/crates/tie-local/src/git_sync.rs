@@ -94,13 +94,18 @@ pub fn read_sync_status(root: &Path) -> Result<Option<serde_json::Value>, String
 }
 
 pub fn enable_and_sync(git: &Path, root: &Path, url: &str) -> Result<SyncReport, String> {
+    crate::private_workspace::ensure_sync_allowed(root)?;
     let url = url.trim();
     validate_remote_url(url)?;
+    if !matches!(crate::sync_binding::state(root, None, None)?, crate::sync_binding::State::Git | crate::sync_binding::State::Unbound) {
+        return Err("此目录保留了后台绑定，不能直接切换为 Git 同步".into());
+    }
     write_sync_config(root, url)?;
     sync_workspace(git, root)
 }
 
 pub fn sync_workspace(git: &Path, root: &Path) -> Result<SyncReport, String> {
+    crate::private_workspace::ensure_sync_allowed(root)?;
     let _lock = match try_acquire_lock(root)? {
         Some(lock) => lock,
         None => {
@@ -307,7 +312,7 @@ fn ensure_sync_gitignore(tie: &Path) -> Result<(), String> {
         String::new()
     };
     let mut changed = false;
-    for line in ["sync.json", "sync-status.json", "sync-cursor.json", "sync-cursor.json.tmp", "sync-index.json", "sync-index.json.tmp", "sync.lock", "backend-sync.lock", "page-locks/", "search-index/"] {
+    for line in ["sync.json", "sync.json.pending", "binding.lock", "sync-status.json", "sync-cursor.json", "sync-cursor.json.tmp", "sync-index.json", "sync-index.json.tmp", "sync.lock", "backend-sync.lock", "page-locks/", "search-index/"] {
         if !text.lines().any(|existing| existing.trim() == line) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');

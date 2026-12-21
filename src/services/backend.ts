@@ -214,6 +214,18 @@ type BackendFileResource = {
 }
 
 const storageKey = 'tie-backend-profile-v1'
+let sessionVersion = 0
+let sessionWrites = Promise.resolve()
+function identity(profile: BackendProfile) {
+  return JSON.stringify([normalizeEndpoint(profile.endpoint), profile.user?.id ?? null])
+}
+function sessionGuard(profile: BackendProfile) {
+  const version = sessionVersion
+  const who = identity(profile)
+  return () => {
+    if (sessionVersion !== version || identity(profile) !== who) throw new BackendRequestError('登录已变化，请重新核对工作区', 409)
+  }
+}
 const serversKey = 'tie-backend-servers-v1'
 const workspaceMappingsKey = 'tie-backend-workspace-mappings-v1'
 const defaultPromptDismissedKey = 'tie-backend-default-prompt-dismissed-v1'
@@ -282,10 +294,14 @@ export async function fetchBackendJsonWithTimeout<T>(url: string, options: Reque
 }
 
 async function request<T>(profile: BackendProfile, path: string, options: RequestInit = {}, allowRefresh = true): Promise<T> {
+  const check = sessionGuard(profile)
   const headers = new Headers(options.headers)
-  if (options.method && !['GET', 'HEAD'].includes(options.method.toUpperCase())) {
+  const knowledge = /^\/api\/v1\/workspaces\/[^/]+\/(?:knowledge\/|pages\/[^/]+\/(?:bindings$|knowledge\/))/.test(path)
+  if (knowledge) options = { ...options, redirect: 'error', cache: 'no-store' }
+  if (!knowledge && options.method && !['GET', 'HEAD'].includes(options.method.toUpperCase())) {
     headers.set('x-tie-origin', encodeURIComponent(JSON.stringify(await currentChangeOrigin(profile.user?.name))))
   }
+  check()
   headers.set('accept', 'application/json')
   if (options.body) headers.set('content-type', 'application/json')
   if (profile.accessToken) headers.set('authorization', `Bearer ${profile.accessToken}`)
@@ -305,14 +321,16 @@ async function request<T>(profile: BackendProfile, path: string, options: Reques
     if (reason instanceof BackendRequestError) throw reason
     throw new BackendRequestError('无法连接后台，请检查地址和服务是否已启动', 0)
   }
+  check()
   if (response.status === 401 && allowRefresh && profile.refreshToken && path !== '/api/v1/auth/refresh') {
     await refreshProfile(profile, true)
+    check()
     return request<T>(profile, path, options, false)
   }
   if (response.status === 304) return null as T
   if (!response.ok) {
     const error = body as { message?: string; error?: string } | null
-    if (response.status === 409) throw new BackendRequestError('页面已在其他设备更新，请重新载入后再保存', 409)
+    if (!knowledge && response.status === 409) throw new BackendRequestError('页面已在其他设备更新，请重新载入后再保存', 409)
     throw new BackendRequestError(error?.message ?? error?.error ?? `后台请求失败（${response.status}）`, response.status)
   }
   if (response.status === 204 || body === null) return null as T
@@ -482,7 +500,9 @@ export const backendService = {
     const browser = readBrowserProfile()
     if (!isDesktop()) return browser
     const { invoke } = await import('@tauri-apps/api/core')
+    const version = sessionVersion
     const session = await invoke<StoredSession | null>('load_backend_session')
+    if (version !== sessionVersion) throw new BackendRequestError('登录已变化', 409)
     if (session?.accessToken) {
       localStorage.removeItem(storageKey)
       return profileFromSession(session, browser.endpoint)
@@ -495,17 +515,12 @@ export const backendService = {
     return { ...initialProfile(), endpoint: browser.endpoint }
   },
   async publishSession(profile: BackendProfile) {
+    sessionVersion++
     if (!isDesktop()) {
       this.saveProfile(profile)
       return
     }
-    const { invoke } = await import('@tauri-apps/api/core')
-    localStorage.removeItem(storageKey)
-    if (!profile.accessToken || !profile.user) {
-      await invoke('clear_backend_session')
-      return
-    }
-    await invoke('save_backend_session', {
+    const snapshot = profile.accessToken && profile.user ? {
       endpoint: normalizeEndpoint(profile.endpoint),
       accessToken: profile.accessToken,
       refreshToken: profile.refreshToken,
@@ -513,15 +528,25 @@ export const backendService = {
       userId: profile.user.id,
       email: profile.user.email,
       name: profile.user.name,
+    } : null
+    sessionWrites = sessionWrites.catch(() => {}).then(async () => {
+      const { invoke } = await import('@tauri-apps/api/core')
+      localStorage.removeItem(storageKey)
+      if (snapshot) await invoke('save_backend_session', snapshot)
+      else await invoke('clear_backend_session')
     })
+    await sessionWrites
   },
   async refresh(profile: BackendProfile, force = false) {
     if (!force && !dueForRefresh(profile)) return profile
+    const check = sessionGuard(profile)
     if (isDesktop()) {
       const { invoke } = await import('@tauri-apps/api/core')
       try {
         const session = await invoke<StoredSession>('refresh_backend_session', { force })
         const next = profileFromSession(session, profile.endpoint)
+        check()
+        if (!profile.user || identity(profile) !== identity(next)) throw new BackendRequestError('原账号或服务器已变化', 409)
         profile.endpoint = next.endpoint
         profile.accessToken = next.accessToken
         profile.refreshToken = next.refreshToken
@@ -529,6 +554,8 @@ export const backendService = {
         if (next.user) profile.user = { ...profile.user, ...next.user, createdAt: profile.user?.createdAt || '' }
         return profile
       } catch (error) {
+        if (error instanceof BackendRequestError) throw error
+        check()
         const message = error instanceof Error ? error.message : '登录已失效，请重新登录'
         if (message.includes('登录已失效') || message.includes('尚未登录')) {
           throw new BackendRequestError(message, 401)
@@ -547,6 +574,10 @@ export const backendService = {
     }
     if (!response.ok) return profile
     const body = await response.json() as AuthResponse
+    check()
+    const active = readBrowserProfile()
+    if (body.user?.id && body.user.id !== profile.user?.id || !active.user || identity(active) !== identity(profile)
+        || active.refreshToken !== profile.refreshToken) throw new BackendRequestError('登录已变化，请重新核对工作区', 409)
     profile.accessToken = body.accessToken
     profile.refreshToken = body.refreshToken || profile.refreshToken
     profile.accessExpiresAt = body.accessExpiresAt || profile.accessExpiresAt
@@ -555,6 +586,7 @@ export const backendService = {
     return profile
   },
   clearProfile(endpoint = defaultBackendEndpoint) {
+    sessionVersion++
     const profile = { ...initialProfile(), endpoint: normalizeEndpoint(endpoint) }
     if (!isDesktop()) this.saveProfile(profile)
     else localStorage.removeItem(storageKey)

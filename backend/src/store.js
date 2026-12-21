@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { dropRemovedReaders } from './knowledge-tickets.js'
 
 const defaultRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data')
 
@@ -56,7 +57,10 @@ export const store = {
     if (changed) writeJson('workspaces.json', next)
     return next
   },
-  saveWorkspaces(workspaces) { writeJson('workspaces.json', workspaces) },
+  saveWorkspaces(workspaces) {
+    writeJson('workspaces.json', workspaces)
+    dropRemovedReaders(workspaces)
+  },
   loadProviders() { return readJson('providers.json', []) },
   saveProviders(providers) { writeJson('providers.json', providers) },
   loadSettings() { return readJson('settings.json', { mcp: { enabled: false, cliPath: '' }, ai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', apiKey: '' } }) },

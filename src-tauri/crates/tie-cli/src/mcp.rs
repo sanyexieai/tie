@@ -8,6 +8,7 @@ use tie_local::{
 };
 
 mod history;
+mod knowledge;
 mod playbooks;
 mod protection;
 mod scope;
@@ -40,7 +41,15 @@ struct McpRuntime {
     fallback_confirmed: bool,
     pending: Option<(String, String)>,
     confirmation_number: u64,
+    local_owner: Option<String>,
+    session_owner: Option<(String, String)>,
     origin: tie_local::identity::ChangeOrigin,
+}
+
+fn session_owner() -> Result<Option<(String, String)>, String> {
+    Ok(tie_local::backend_session::read_session()?.map(|s| {
+        (s.endpoint.trim().trim_end_matches('/').to_owned(), s.user_id)
+    }))
 }
 
 impl McpRuntime {
@@ -80,7 +89,8 @@ impl McpRuntime {
         } else {
             crate::mcp_http::HttpTransport::from_workspace(root.as_deref())
         };
-        Ok(Self {
+        let mut runtime = Self {
+            session_owner: if !server && root.is_some() { session_owner()? } else { None },
             root,
             source_id,
             workspace,
@@ -90,11 +100,53 @@ impl McpRuntime {
             fallback_confirmed: false,
             pending: None,
             confirmation_number: 0,
+            local_owner: None,
             origin: tie_local::changes::current_origin(),
-        })
+        };
+        // Pin the partition at connection time, even if the first call happens after logout.
+        if runtime.can_use_private() {
+            runtime.local_owner = tie_local::backend_session::app_data_dir()
+                .and_then(|data| tie_local::private_workspace::source(&data))
+                .ok().map(|source| source.id);
+        }
+        Ok(runtime)
+    }
+
+    fn check_local_directory(&self) -> Result<(), String> {
+        if self.server { return Ok(()); }
+        let Some(root) = self.root.as_deref() else { return Ok(()); };
+        // A private root can only be opened by device_source() for its owner.
+        tie_local::private_workspace::ensure_sync_allowed(root)?;
+        let session = tie_local::backend_session::read_session()?;
+        if session.is_none() && (self.local_only || self.fallback_confirmed)
+            && tie_local::sync_binding::legacy_offline(root)
+        {
+            return Ok(());
+        }
+        if !tie_local::sync_binding::visible(root, session.as_ref()) {
+            return Err("本地目录归属未核实，已暂停本地读取和写入。请在存储设置中核对。".into());
+        }
+        Ok(())
     }
 
     fn handle(&mut self, message: &Value) -> Option<Value> {
+        if message["method"] == "tools/call" && message.get("id").is_some() {
+            // Pin all content calls, including non-knowledge tools, across account changes.
+            if !self.server && self.root.is_some() && session_owner().as_ref().ok() != Some(&self.session_owner) {
+                self.pending = None;
+                self.fallback_confirmed = false;
+                return Some(json!({"jsonrpc":"2.0","id":message["id"],"result":tool_err("登录账号已变化，请重新连接 MCP".into())}));
+            }
+            match self.route_knowledge(message) {
+                Ok(Some(response)) => return Some(response),
+                Ok(None) => (),
+                Err(error) => return Some(json!({"jsonrpc":"2.0","id":message["id"],"result":tool_err(error)})),
+            }
+        }
+        self.handle_base(message)
+    }
+
+    fn handle_base(&mut self, message: &Value) -> Option<Value> {
         if message.get("id").is_none()
             || message
                 .get("method")
@@ -131,12 +183,13 @@ impl McpRuntime {
                     Ok(Some(_)) => " 这次通过分享访问：只能看到别人分享给你的页面及其子页面，按各自权限读写；不能使用视图，新建页面要用 parentId 放在有编辑权限的分享页面下面。",
                     _ => " 发版、构建、部署及其他重复操作先查 tie_playbook；旧服务用 tie_search 查复用方案。操作流水标 op:操作名、run:执行标识，检查回执里的 playbooks。达到两次就提炼或更新方案，验证再复用。",
                 };
-                result["instructions"] = json!(format!("{connection_instructions}{access_instructions} 修改已有页面前先 tie_get，把返回的 updatedAt 作为 expectedUpdatedAt 传给 tie_write，团队和分享页面必须这样做。以下视图能力适用于有工作区访问权限的连接。检索知识时，用户在看某个项目或方案就先 tie_view_list；已有合适视图时，用 tie_tree 和 tie_search 的 view 限定范围。用户要求整理或扩充视图、寻找跨项目参考时，可在其指定项目或全库中检索候选，再用 tie_get 阅读判断，不要把检索锁死在当前视图。用户要求创建视图时用 tie_view_save；anchors 可以为空，pins 可收入没有链接的页面，纯选集可设 includeSubtree=false、linkDepth=0。人工加入无需理由；purpose 和 notes 都可省略，Agent 可按用户目的提供参考说明。增补、排除、恢复或更新说明用 tie_view_update_members，保留未涉及的成员；add 不会撤销明确排除，恢复须显式传 restore。tie_view_save 同一 id 会整份替换列表，适用于明确替换定义。不改页面的父子关系。否则先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
+                result["instructions"] = json!(format!("{connection_instructions}{access_instructions} 写入前区分通用知识和设备配置。团队、账号、设备、项目是可组合的分类维度，不授予权限。设备资料和路径默认留在任务执行设备，仅用户明确希望同步时选择 cloud。没有本机能力时提示用户，禁止用其他设备代替。严禁记录凭据。 修改已有页面前先 tie_get，把返回的 updatedAt 作为 expectedUpdatedAt 传给 tie_write，团队和分享页面必须这样做。以下视图能力适用于有工作区访问权限的连接。检索知识时，用户在看某个项目或方案就先 tie_view_list；已有合适视图时，用 tie_tree 和 tie_search 的 view 限定范围。用户要求整理或扩充视图、寻找跨项目参考时，可在其指定项目或全库中检索候选，再用 tie_get 阅读判断，不要把检索锁死在当前视图。用户要求创建视图时用 tie_view_save；anchors 可以为空，pins 可收入没有链接的页面，纯选集可设 includeSubtree=false、linkDepth=0。人工加入无需理由；purpose 和 notes 都可省略，Agent 可按用户目的提供参考说明。增补、排除、恢复或更新说明用 tie_view_update_members，保留未涉及的成员；add 不会撤销明确排除，恢复须显式传 restore。tie_view_save 同一 id 会整份替换列表，适用于明确替换定义。不改页面的父子关系。否则先用 tie_tree 按层选择分类，再用 tie_search 的 root/exclude 缩小范围，必要时 tie_get 读全文。写入尽量用 parentId 归入合适的已有分类，分类非必填，不自动重排旧树。需要讨论先用 tie_signal_list，再用 tie_signal_add 留下支持/异议/修正；tie_signal_resolve 处理意见，采用前须先保存正文。加密页面的内容操作可提供本次调用的 password；它不继承客户端解锁状态，也不会授权后续调用。改变已有页面保护模式请使用 tie_page_protection，同时转换历史和讨论。"));
             }
             return Some(response);
         }
         if method == "tools/list" {
             let mut tools = tool_defs();
+            knowledge::describe(&mut tools, self.can_use_private());
             if matches!(scope::current(), Ok(Some(_))) {
                 tools.retain(|tool| tool["name"] != "tie_playbook");
             }
@@ -180,6 +233,9 @@ impl McpRuntime {
             }
             Err(_) => {}
         }
+        if let Err(error) = self.check_local_directory() {
+            return Some(json!({ "jsonrpc": "2.0", "id": id, "result": tool_err(error) }));
+        }
         if self.workspace.is_none() {
             let opened = match &self.root {
                 Some(root) => LocalWorkspace::open(root, self.source_id.as_deref()),
@@ -203,11 +259,8 @@ impl McpRuntime {
         Some(response)
     }
 
-    fn remote(&mut self, message: &Value) -> Result<Option<Value>, String> {
-        if self.local_only {
-            return Ok(None);
-        }
-        if !self.server {
+    fn refresh_transport(&mut self) {
+        if !self.local_only && !self.server {
             let updated = crate::mcp_http::HttpTransport::from_workspace(self.root.as_deref());
             let endpoint = |http: &Result<Option<crate::mcp_http::HttpTransport>, String>| {
                 http.as_ref()
@@ -221,6 +274,15 @@ impl McpRuntime {
             }
             self.http = updated;
         }
+    }
+
+    fn remote(&mut self, message: &Value) -> Result<Option<Value>, String> {
+        if self.local_only { return Ok(None); }
+        self.refresh_transport();
+        self.send_remote(message)
+    }
+
+    fn send_remote(&mut self, message: &Value) -> Result<Option<Value>, String> {
         if matches!(&self.http, Ok(None)) { return Ok(None); }
         let response = tie_local::changes::with_change_context(self.origin.clone(), None, false, || match &self.http {
             Ok(Some(http)) => http.request(message),
@@ -676,12 +738,19 @@ fn call_tool_in(ws: &LocalWorkspace, name: &str, args: &Value, scoped: Option<&H
             let query = str_arg(args, "query").unwrap_or("");
             let limit = int_arg(args, "limit", 12);
             let (root, exclude) = search_scope_args(args)?;
-            let only = allowed_ids(view_ids(ws, args)?, scoped);
+            let mut only = allowed_ids(view_ids(ws, args)?, scoped);
+            let mut scope = json!({ "root": root, "exclude": exclude, "view": optional_string_arg(args, "view")? });
+            // The server can only narrow an existing scope. An empty set matches no pages.
+            if let Some(ids) = args.get("onlyPageIds") {
+                let restricted = knowledge::restricted_ids(ids)?;
+                only = allowed_ids(only, Some(&restricted));
+                scope["restrictedVersion"] = json!(1);
+            }
             let hits = ws.search_scoped_filtered(query, str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?, only.as_ref())?;
             Ok(json!({
                 "workspace": ws.root().display().to_string(),
                 "backend": "tie",
-                "scope": { "root": root, "exclude": exclude, "view": optional_string_arg(args, "view")? },
+                "scope": scope,
                 "results": flatten_hits(hits)
             }))
         }
@@ -1623,7 +1692,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tie-mcp-change-{}", tie_local::revision_id()));
         let ws = LocalWorkspace::init(&dir, "src_test").unwrap();
         let origin = tie_local::identity::ChangeOrigin { device_id: "device-test".into(), device_name: "Test Device".into(), ..Default::default() };
-        let mut runtime = McpRuntime { root: Some(dir.clone()), source_id: Some("src_test".into()), workspace: Some(ws.clone()), http: Ok(None), server: false, local_only: false, fallback_confirmed: false, pending: None, confirmation_number: 0, origin };
+        let mut runtime = McpRuntime { root: Some(dir.clone()), source_id: Some("src_test".into()), workspace: Some(ws.clone()), http: Ok(None), server: false, local_only: false, fallback_confirmed: false, pending: None, confirmation_number: 0, local_owner: None, session_owner: session_owner().unwrap(), origin };
         runtime.handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Test Agent","version":"42"}}})).unwrap();
         fn request(runtime: &mut McpRuntime, name: &str, args: Value) -> Value {
             let response = runtime.handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();

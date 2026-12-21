@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { isPrivateSourceId } from '@/services/storage-identity'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { pickAccountWorkspace } from '@/services/browser-backend'
+import { syncQueue } from '@/services/storage/sync-queue'
 import { openPath } from '@tauri-apps/plugin-opener'
 import { getVersion } from '@tauri-apps/api/app'
 import AgentMcpSettings from '@/components/AgentMcpSettings.vue'
@@ -231,6 +235,55 @@ function onAiCliPathChange() {
 }
 
 const localSources = computed(() => store.workspace?.sources ?? [])
+const legacyPending = syncQueue.legacyCount()
+const bindings = ref<Record<string, 'bound' | 'unbound' | 'legacy' | 'paused' | 'git'>>({})
+const bindingBusy = ref(false)
+const bindingNotice = ref('')
+const personal = computed(() => pickAccountWorkspace(backend.workspaces))
+const bindingRequest = computed(() => {
+  const user = backend.profile.user
+  const target = personal.value
+  if (!isDesktop || !backend.connected || !user || !target || target.ownerId !== user.id) return null
+  return { url: backend.profile.endpoint, userId: user.id, workspaceId: target.id }
+})
+let bindingVersion = 0
+async function refreshBindings() {
+  const version = ++bindingVersion
+  const request = bindingRequest.value
+  bindings.value = {}
+  if (!request) return
+  try {
+    const next = await invoke<typeof bindings.value>('backend_directory_bindings', request)
+    if (version === bindingVersion && bindingRequest.value === request) bindings.value = next
+  } catch {
+    if (version === bindingVersion) bindingNotice.value = '无法核对目录绑定，请检查登录和客户端版本。'
+  }
+}
+watch([bindingRequest, localSources], () => {
+  bindingNotice.value = ''
+  void refreshBindings()
+}, { immediate: true })
+onBeforeUnmount(() => { bindingVersion++ })
+
+async function confirmBinding(source: StorageSource) {
+  const request = bindingRequest.value
+  if (!request || bindingBusy.value || !['legacy', 'unbound'].includes(bindings.value[source.id] ?? '')) return
+  const label = [`目录 · ${source.path}`, `账号 · ${backend.profile.user?.email}`, `服务器 · ${request.url}`,
+    `个人库 · ${personal.value?.name} (${request.workspaceId})`, '',
+    '目录中的文档、附件、历史等将参与双向同步。仅在确认该目录归属及内容后继续。'].join('\n')
+  if (!window.confirm(label)) return
+  bindingBusy.value = true
+  try {
+    await invoke('confirm_backend_binding', { ...request, sourceId: source.id, expectedPath: source.path })
+    if (bindingRequest.value !== request) return
+    await store.reloadWorkspace()
+    if (bindingRequest.value !== request) return
+    await store.syncBackendNow()
+    await refreshBindings()
+  } catch (error) {
+    if (bindingRequest.value === request) bindingNotice.value = String(error)
+  } finally { bindingBusy.value = false }
+}
 const orderedSources = computed(() => store.allSources)
 const settingsOrderedSources = computed(() => {
   const visible = usesMobileUi.value
@@ -273,6 +326,10 @@ function formatSyncedAt(value: string | null) {
 }
 
 function sourceDetail(source: StorageSource) {
+  if (isPrivateSourceId(source.id)) return '仅此设备和当前账号可见，不通过 Git 或服务器同步'
+  if (bindings.value[source.id] === 'legacy') return '旧目录需要确认原工作区和账号，已暂停同步'
+  if (bindings.value[source.id] === 'unbound') return '尚未绑定个人库，保存在本地'
+  if (bindings.value[source.id] === 'paused') return '账号、工作区或服务器不匹配，已暂停同步'
   const runtime = store.sourceRuntimeStatus(source.id)
   if (runtime.state === 'syncing' || runtime.state === 'loading') return '正在同步…'
   if (runtime.pendingCount > 0) return `离线队列 ${runtime.pendingCount} 项 · ${sourcePageLabel(source.id)}`
@@ -307,14 +364,16 @@ function sourceTitle(source: StorageSource) {
 }
 
 function canRename(source: StorageSource) {
+  if (isPrivateSourceId(source.id)) return false
   return (source.kind === 'local' || source.kind === 'smb' || source.kind === 's3') && !isBackendManagedS3SourceId(source.id)
 }
 
 function canDisconnect(source: StorageSource) {
+  if (isPrivateSourceId(source.id)) return false
   if (source.temporary) return true
   if (isBackendSourceId(source.id) || isBackendManagedS3SourceId(source.id)) return false
   if (source.kind === 'local' || source.kind === 'smb') {
-    return localSources.value.filter((item) => !item.temporary).length > 1 && sourcePageCount(source.id) === 0 && source.available !== false
+    return localSources.value.filter((item) => !item.temporary && !isPrivateSourceId(item.id)).length > 1 && sourcePageCount(source.id) === 0 && source.available !== false
   }
   if (source.kind === 's3' && !isBackendManagedS3SourceId(source.id)) return sourcePageCount(source.id) === 0
   return false
@@ -938,6 +997,8 @@ function restoreDefaultUpdateEndpoints() {
         <button v-if="supportsLocalFileStorage && !usesMobileUi" :disabled="packingTiez || !defaultSourceId || isBackendSourceId(defaultSourceId)" @click="exportTiezBundle"><strong>{{ packingTiez ? '正在导出…' : '导出压缩包 (.tiez)' }}</strong><small>打包当前优先本地/SMB 工作区</small></button>
         <button v-if="supportsLocalFileStorage && !usesMobileUi" :disabled="importingMarkdown || !defaultSourceId || isBackendSourceId(defaultSourceId)" @click="importMarkdown"><strong>{{ importingMarkdown ? '正在导入…' : '导入 Markdown 文件' }}</strong><small>导入到当前默认工作区</small></button>
       </div>
+      <p v-if="legacyPending" class="backend-notice">有无法核实账号的旧版离线记录，已保留在此设备，不会自动上传。</p>
+      <p v-if="bindingNotice" class="backend-notice">{{ bindingNotice }}</p>
       <p v-if="bundleNotice" class="backend-notice">{{ bundleNotice }}</p>
 
       <form v-if="s3FormOpen" class="minio-config-form" @submit.prevent="saveS3Connection">
@@ -1099,16 +1160,20 @@ function restoreDefaultUpdateEndpoints() {
             <div class="storage-settings-title">
               <span class="storage-status" :class="sourceStatusClass(source)"></span>
               <strong>{{ source.name }}</strong>
+              <span v-if="isPrivateSourceId(source.id)" class="storage-default-badge">仅本地</span>
+              <span v-else-if="bindings[source.id] === 'bound'" class="storage-default-badge">个人库</span>
+              <span v-else-if="bindings[source.id] === 'paused' || bindings[source.id] === 'legacy'" class="storage-default-badge">已暂停</span>
               <span v-if="source.temporary" class="storage-default-badge">临时工作区</span>
               <span v-if="source.id === defaultSourceId" class="storage-default-badge">默认</span>
             </div>
             <small>{{ sourceDetail(source) }}</small>
           </div>
           <div class="storage-settings-actions" @mousedown.stop @click.stop>
+            <button v-if="bindings[source.id] === 'unbound' || bindings[source.id] === 'legacy'" class="labeled" type="button" :disabled="bindingBusy" @click="confirmBinding(source)">确认绑定</button>
             <button type="button" title="上移" :disabled="!canMoveSource(source.id, -1)" @click="moveSource(source.id, -1)">↑</button>
             <button type="button" title="下移" :disabled="!canMoveSource(source.id, 1)" @click="moveSource(source.id, 1)">↓</button>
             <button v-if="canSync(source)" :disabled="syncingRemote || store.reloading" title="同步此工作区" @click="syncSource(source.id)">↻</button>
-            <button v-if="isDesktop && !source.temporary && (source.kind === 'local' || source.kind === 'smb')" class="labeled" type="button" title="配置多设备同步（保存后自动对齐）" @click="openGitSync(source.id)">同步</button>
+            <button v-if="isDesktop && !isPrivateSourceId(source.id) && !source.temporary && (source.kind === 'local' || source.kind === 'smb')" class="labeled" type="button" title="配置多设备同步（保存后自动对齐）" @click="openGitSync(source.id)">同步</button>
             <button v-if="isDesktop && (source.kind === 'local' || source.kind === 'smb')" :disabled="source.available === false" title="在文件管理器中打开" @click="openSource(source.path)">↗</button>
             <button v-if="source.kind === 's3' && !isBackendManagedS3SourceId(source.id)" title="编辑旧版直连 S3" @click="openS3Form(source.id)">✎</button>
             <button v-else-if="source.kind === 'backend'" title="修改后台服务" @click="emit('connect-backend')">✎</button>

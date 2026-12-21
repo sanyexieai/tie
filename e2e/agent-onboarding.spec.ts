@@ -28,7 +28,7 @@ async function openAgentSetup(page: Page, options: SetupOptions) {
   const rpcCredentials: string[] = []
   const unexpectedRequests: string[] = []
   const pageErrors: string[] = []
-  page.on('pageerror', (error) => pageErrors.push(error.message))
+  page.on('pageerror', (error) => pageErrors.push(error.stack ?? error.message))
   await page.addInitScript(({ options, endpoint, user, workspaceId, sourceId, localPath, remotePage }) => {
     localStorage.clear()
     const profile = {
@@ -91,6 +91,9 @@ async function openAgentSetup(page: Page, options: SetupOptions) {
             case 'refresh_startup_integrations':
             case 'save_backend_session':
             case 'clear_backend_session': return null
+            case 'backend_directory_bindings':
+              if (args.url !== endpoint || args.userId !== user.id || args.workspaceId !== workspaceId) throw new Error('Unexpected binding scope')
+              return { [sourceId]: 'bound' }
             case 'backend_sync_cursor': return {}
             case 'sync_backend_workspace': return { pushed: 0, pulled: 0, conflicts: options.syncConflicts ? [remotePage.id] : [], changed: false, changedPages: [], removedPageIds: [], localVersions: { pages: {}, reviews: {}, assets: {}, files: {}, views: {} } }
             case 'read_native_file_bytes': return [...new TextEncoder().encode(JSON.stringify({ applied: ['href-file-protocol-v1'] }))]

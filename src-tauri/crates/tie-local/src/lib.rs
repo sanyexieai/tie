@@ -5,6 +5,7 @@
 pub mod changes;
 pub mod api;
 pub mod backend_session;
+pub mod sync_binding;
 pub mod export;
 pub mod encryption;
 pub mod protection;
@@ -18,6 +19,9 @@ pub mod paths;
 mod search;
 mod views;
 pub mod settings;
+pub mod private_catalog;
+pub mod private_workspace;
+pub mod knowledge;
 pub mod solution;
 pub mod workspace;
 

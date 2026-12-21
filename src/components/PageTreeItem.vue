@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isPrivateSourceId } from '@/services/storage-identity'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { PageTreeNode, StorageSource } from '@/types'
 import { DEFAULT_PAGE_ICON } from '@/constants/page'
@@ -41,13 +42,14 @@ const referenceNote = computed(() => store.activeView ? store.viewNote(props.nod
 const originPath = computed(() => store.activeView ? store.pageOriginPath(props.node.id) : '')
 const canEditActiveView = computed(() => Boolean(store.activeView && store.canEditView(store.activeView.id)))
 const livePage = computed(() => store.pages.find((page) => page.id === props.node.id) ?? props.node)
+const deviceOnly = computed(() => isPrivateSourceId(livePage.value.storageSourceId))
 const temporary = computed(() => Boolean(props.sourcesById[livePage.value.storageSourceId]?.temporary))
 const inTeam = computed(() => store.isTeamSourceId(livePage.value.storageSourceId))
 const inShared = computed(() => store.isSharedSourceId(livePage.value.storageSourceId))
 const inCollab = computed(() => inTeam.value || inShared.value)
 const sharedRoot = computed(() => store.isSharedRoot(livePage.value.id))
 const editable = computed(() => store.canEditPage(livePage.value.id))
-const copyTargets = computed(() => inCollab.value || temporary.value
+const copyTargets = computed(() => deviceOnly.value || inCollab.value || temporary.value
   ? []
   : store.teamSources.filter((source) => store.canEditSource(source.id)))
 const boundSourceIds = computed(() => {
@@ -499,8 +501,9 @@ onBeforeUnmount(() => {
                 <button v-if="editable" type="button" title="重命名页面" @click="actionsOpen = false; emit('rename', node.id)">✎ 重命名</button>
                 <button v-if="!temporary && editable && !sharedRoot" type="button" title="复制页面" @click="actionsOpen = false; emit('duplicate', node.id)">⧉ 复制页面</button>
                 <button v-for="target in copyTargets" :key="target.id" type="button" title="连同子页面复制一份到团队库，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, target.id)">⇢ 复制到团队「{{ target.name }}」</button>
+                <button v-if="deviceOnly && backend.connected" type="button" title="预览后发布独立副本到个人或团队库" @click="actionsOpen = false; emit('copy', node.id, null)">复制本页到云端…</button>
                 <button v-if="inCollab" type="button" title="连同子页面复制一份到我的页面，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, null)">⇠ 复制到我的页面</button>
-                <button v-if="!temporary && !inCollab" type="button" title="邀请别人查看、评论或编辑这一页和它的子页面" @click="actionsOpen = false; emit('share', node.id)">分享页面</button>
+                <button v-if="!deviceOnly && !temporary && !inCollab" type="button" title="邀请别人查看、评论或编辑这一页和它的子页面" @click="actionsOpen = false; emit('share', node.id)">分享页面</button>
                 <button v-if="!temporary && !inShared && (!inTeam || store.teamRole(livePage.storageSourceId) === 'owner')" type="button" role="menuitem" @click="convertPageProtection">{{ isEncryptedMarkdown(livePage.markdown) ? '转为普通页面' : '转为加密页面' }}</button>
                 <button v-if="editable && !sharedRoot" type="button" class="danger" :title="temporary ? '关闭工作区' : '删除页面'" @click="actionsOpen = false; emit('remove', node.id)">× {{ temporary ? '关闭工作区' : '删除页面' }}</button>
               </template>

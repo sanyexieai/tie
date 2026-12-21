@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isPrivateSourceId } from '@/services/storage-identity'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useBackendStore } from '@/stores/backend'
@@ -117,6 +118,12 @@ const statusTitle = computed(() => {
   }
 })
 const isFavorite = computed(() => Boolean(activePage.value && store.favoritePageIds.includes(activePage.value.id)))
+const deviceOnly = computed(() => isPrivateSourceId(activePage.value?.storageSourceId))
+const knownDocumentTags = computed(() => {
+  if (deviceOnly.value) return store.tagIndex.map((tag) => tag.name)
+  const allowed = new Set(store.pages.filter((p) => !p.deletedAt && !isPrivateSourceId(p.storageSourceId)).flatMap((p) => p.tags))
+  return store.tagIndex.map((tag) => tag.name).filter((tag) => allowed.has(tag))
+})
 const rawActiveSource = computed(() => store.allSources.find((source) => source.id === activePage.value?.storageSourceId) ?? null)
 const readonlyPage = computed(() => Boolean(activePage.value && !store.canEditPage(activePage.value.id)))
 const collabRoleLabel = computed(() => readonlyPage.value ? roleLabel(store.pageRole(activePage.value?.id)) : '')
@@ -803,10 +810,10 @@ async function generateTagSuggestions() {
       title: title.value,
       markdown: bodyMarkdown.value,
       existingTags: tags.value,
-      workspaceTags: store.tagIndex.map((tag) => tag.name),
+      workspaceTags: knownDocumentTags.value,
     }
     const aiConfig = loadAiTaggingConfig()
-    const aiSuggestions = !props.session && aiTaggingReady(aiConfig)
+    const aiSuggestions = !deviceOnly.value && !props.session && aiTaggingReady(aiConfig)
       ? await suggestTagsWithAi(aiConfig, input, backend.profile).catch((error) => {
         console.warn('AI 标签提取失败', error)
         return []
@@ -1069,7 +1076,7 @@ defineExpose({ saveNow })
         aria-label="返回列表"
         @click="emit('mobile-back')"
       >←</button>
-      <nav v-if="!props.mobileLayout" class="breadcrumbs" aria-label="页面层级"><span>{{ store.isCollabSourceId(activePage.storageSourceId) ? rawActiveSource?.name : store.workspace?.name ?? '我的知识库' }}</span><span v-if="collabRoleLabel" class="breadcrumb-role" :title="`你对这一页的权限：${collabRoleLabel}`">{{ collabRoleLabel }}</span><template v-for="(page, index) in breadcrumbs" :key="page.id"><span>›</span><button :class="{ current: index === breadcrumbs.length - 1 }" :title="page.title" @click="store.openPage(page.id)">{{ page.title }}</button></template></nav>
+      <nav v-if="!props.mobileLayout" class="breadcrumbs" aria-label="页面层级"><span>{{ deviceOnly || store.isCollabSourceId(activePage.storageSourceId) ? rawActiveSource?.name : store.workspace?.name ?? '我的知识库' }}</span><span v-if="collabRoleLabel" class="breadcrumb-role" :title="`你对这一页的权限：${collabRoleLabel}`">{{ collabRoleLabel }}</span><template v-for="(page, index) in breadcrumbs" :key="page.id"><span>›</span><button :class="{ current: index === breadcrumbs.length - 1 }" :title="page.title" @click="store.openPage(page.id)">{{ page.title }}</button></template></nav>
       <h1 v-else class="mobile-editor-title">{{ activePage.title }}</h1>
       <div class="save-state" :inert="locked || protectionBusy"><button v-if="session && !locked" type="button" class="history-button" aria-label="锁定页面" title="锁定页面" @click="lockDocument"><LockKeyhole :size="14" /></button><div v-if="activeSource" class="document-source-badge" :class="activeSource.kind"><span class="source-select-trigger is-label" :title="workspaceBadgeTitle">{{ sourceShortLabel(activeSource.name) }}</span></div><span class="save-dot" :class="{ saving: store.saving, pending: status === '未同步', synced: status === '已同步', conflict: status === '冲突', local: status === '本地' || status === '云端', error: Boolean(saveError) }" :title="statusTitle"></span><span v-if="status !== '已同步' && status !== '未同步' && status !== '冲突'" :title="statusTitle">{{ status }}</span><button v-if="hasRemoteConflict" class="save-retry-button" :disabled="conflictLoading"  :title="hasProtectionConflict ? '处理页面保护状态' : '查看本地草稿与远程当前版本'" @click="loadConflictPreview">{{ conflictLoading ? '读取中…' : hasProtectionConflict ? '处理保护状态' : '查看差异' }}</button><button v-else-if="saveError" class="save-retry-button" :disabled="store.saving" :title="saveError || '重新尝试保存当前页面'" @click="saveNow">重试</button> <button class="history-button" :disabled="refreshing" title="从工作区刷新当前页面（Ctrl/Cmd + R）" @click="refreshCurrentPage">↻</button><button v-if="isDesktop && !isBackendRemoteSourceId(activeSource?.id ?? '')" class="history-button" title="在文件管理器中定位当前 Markdown 文件" @click="revealPageFile">⌖</button><button class="history-button" title="页面版本历史" @click="openHistory">◷</button><button v-if="!isDesktop" class="copy-link-button" title="导入 .tiez" @click="store.importTiezBrowser()">导入</button><button v-if="!isDesktop" class="copy-link-button" title="导出当前工作区为 .tiez" @click="store.exportTiezBrowser()">.tiez</button><button class="copy-link-button" title="导出 .tie，以当前页面为根" @click="exportTie">⇩</button><button v-if="isDesktop" class="copy-link-button" title="导出此页及引用（闭包）" @click="exportPageClosure">⇪</button><button class="copy-link-button" title="复制 Markdown 页面链接" @click="copyPageLink">↗</button><button class="favorite-button" :class="{ active: isFavorite }" :title="isFavorite ? '取消收藏页面' : '收藏页面'" @click="store.toggleFavorite(activePage.id)">{{ isFavorite ? '★' : '☆' }}</button></div>
       <PageProtectionControl v-if="protectionPage" ref="protectionControl" :page="protectionPage" :prepare="saveNow" :locked="locked" @busy="protectionBusy = $event" />
@@ -1119,11 +1126,11 @@ defineExpose({ saveNow })
           <small v-if="replaceNotice">{{ replaceNotice }}</small>
         </div>
         <div v-if="store.sourceMode" class="source-editor-panel">
-          <DocumentMeta :title="title" :tags="tags" :tag-draft="tagDraft" :suggestions="tagSuggestions" :known-tags="store.tagIndex.map((tag) => tag.name)" :readonly="readonlyPage" @update:title="onTitleChange" @update:tag-draft="tagDraft = $event" @add-tags="addTags" @remove-tag="removeTag" @select-tag="selectTag" @suggest="generateTagSuggestions" @accept-suggestions="acceptTagSuggestions" />
+          <DocumentMeta :title="title" :tags="tags" :tag-draft="tagDraft" :suggestions="tagSuggestions" :known-tags="knownDocumentTags" :local="deviceOnly" :readonly="readonlyPage" @update:title="onTitleChange" @update:tag-draft="tagDraft = $event" @add-tags="addTags" @remove-tag="removeTag" @select-tag="selectTag" @suggest="generateTagSuggestions" @accept-suggestions="acceptTagSuggestions" />
           <textarea ref="sourceEditor" v-model="bodyMarkdown" class="source-editor" aria-label="Markdown 源码" :spellcheck="store.spellcheckEnabled" :readonly="readonlyPage" @input="onInput"></textarea>
         </div>
         <TiptapEditor v-else ref="richEditor" :model-value="bodyMarkdown" :pages="store.pages" :sources="store.allSources" :page-id="activePage.id" :spellcheck="store.spellcheckEnabled" :background-started="store.backgroundStarted" :create-linked-page="createLinkedPage" :expand-to-child="expandToChild" enable-pheromone enable-block-source file-upload :live-markdown="store.liveMarkdownEnabled" :private-document="Boolean(session)" :protected-page-actions="Boolean(session)" :readonly="readonlyPage" @update:model-value="onBodyChange" @source-dirty="onBlockSourceDirty" @navigate="navigateToPage" @create-child="createChild" @upload-files="pickUploadFiles">
-          <template #meta><DocumentMeta :title="title" :tags="tags" :tag-draft="tagDraft" :suggestions="tagSuggestions" :known-tags="store.tagIndex.map((tag) => tag.name)" :readonly="readonlyPage" @update:title="onTitleChange" @update:tag-draft="tagDraft = $event" @add-tags="addTags" @remove-tag="removeTag" @select-tag="selectTag" @suggest="generateTagSuggestions" @accept-suggestions="acceptTagSuggestions" /></template>
+          <template #meta><DocumentMeta :title="title" :tags="tags" :tag-draft="tagDraft" :suggestions="tagSuggestions" :known-tags="knownDocumentTags" :local="deviceOnly" :readonly="readonlyPage" @update:title="onTitleChange" @update:tag-draft="tagDraft = $event" @add-tags="addTags" @remove-tag="removeTag" @select-tag="selectTag" @suggest="generateTagSuggestions" @accept-suggestions="acceptTagSuggestions" /></template>
         </TiptapEditor>
         <section v-if="childPages.length" class="document-child-pages" aria-label="子页面">
           <h2 class="document-child-pages-title">子页面</h2>

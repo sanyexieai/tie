@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { isFileSourceId } from '@/services/storage/types'
-import { isTemporaryStorageSourceId } from '@/services/storage-identity'
+import { isPrivateSourceId, isTemporaryStorageSourceId } from '@/services/storage-identity'
 
 export interface GitSyncResult {
   mode: 'skipped' | 'committed' | 'synced'
@@ -30,7 +30,7 @@ export function gitErrorMessage(error: unknown) {
 }
 
 export async function syncWorkspaceWithGit(sourceId: string): Promise<GitSyncResult> {
-  if (!isTauri()) {
+  if (isPrivateSourceId(sourceId) || !isTauri()) {
     return { mode: 'skipped', message: '', committed: false, pushed: false }
   }
   return invoke<GitSyncResult>('git_sync_workspace', { sourceId })

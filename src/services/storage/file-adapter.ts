@@ -8,7 +8,7 @@ import { syncQueue } from '@/services/storage/sync-queue'
 import type { SavePageOptions, StorageAdapter, StorageCapabilities, SyncSourceContext } from '@/services/storage/types'
 import { isFileSourceId } from '@/services/storage/types'
 import { fileBlobStore } from '@/services/storage/blobs'
-import { isTemporaryStorageSourceId } from '@/services/storage-identity'
+import { isPrivateSourceId, isTemporaryStorageSourceId } from '@/services/storage-identity'
 
 const capabilities: StorageCapabilities = {
   load: true,
@@ -48,14 +48,14 @@ export const fileStorageAdapter: StorageAdapter = {
         expectedUpdatedAt: options?.force ? null : (options?.expectedUpdatedAt ?? null),
         writeSourceId: options?.writeSourceId ?? null,
       })
-      syncQueue.removeForPage(page.id)
+      syncQueue.removeForPage(page.id, page.storageSourceId)
       return saved
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (message.includes('其他设备更新') || message.includes('磁盘上被修改')) {
         throw new Error('页面文件已被其他程序修改，请重新载入后再保存')
       }
-      if (!isTemporaryStorageSourceId(page.storageSourceId) && options?.queueOnFailure !== false && isRetryableStorageError(error, 'file')) {
+      if (!isPrivateSourceId(page.storageSourceId) && !isTemporaryStorageSourceId(page.storageSourceId) && options?.queueOnFailure !== false && isRetryableStorageError(error, 'file')) {
         syncQueue.enqueueSave(page, options?.expectedUpdatedAt)
         throw new Error(queueFailureMessage(error, '保存', 'file'))
       }
@@ -66,9 +66,9 @@ export const fileStorageAdapter: StorageAdapter = {
     if (!(await isTauri())) throw new Error('文件存储仅支持桌面端')
     try {
       await invoke('permanently_delete_pages', { pages })
-      pages.forEach((page) => syncQueue.removeForPage(page.id))
+      pages.forEach((page) => syncQueue.removeForPage(page.id, page.storageSourceId))
     } catch (error) {
-      if (!isTemporaryStorageSourceId(_sourceId) && isRetryableStorageError(error, 'file')) {
+      if (!isPrivateSourceId(_sourceId) && !isTemporaryStorageSourceId(_sourceId) && isRetryableStorageError(error, 'file')) {
         syncQueue.enqueueDelete(_sourceId, pages)
         throw new Error(queueFailureMessage(error, '删除', 'file'))
       }
@@ -89,7 +89,7 @@ export const fileStorageAdapter: StorageAdapter = {
   },
   async syncSource(sourceId, context?: SyncSourceContext) {
     try {
-      if (!isTemporaryStorageSourceId(sourceId) && await isTauri()) {
+      if (!isPrivateSourceId(sourceId) && !isTemporaryStorageSourceId(sourceId) && await isTauri()) {
         try {
           await syncWorkspaceWithGit(sourceId)
         } catch (error) {
@@ -119,7 +119,7 @@ export const fileStorageAdapter: StorageAdapter = {
   async replacePageProtection(bundle, expectedUpdatedAt) {
     if (!(await isTauri())) throw new Error('文件存储仅支持客户端')
     const saved = await invoke<Page>('replace_page_protection_bundle', { sourceId: bundle.sourceId ?? bundle.page.storageSourceId, bundle, expectedUpdatedAt })
-    syncQueue.removeForPage(saved.id)
+    syncQueue.removeForPage(saved.id, saved.storageSourceId)
     return saved
   },
   async renameSource(sourceId, name) {

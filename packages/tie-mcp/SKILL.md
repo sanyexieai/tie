@@ -5,6 +5,14 @@ description: "Use Tie MCP before and after recurring operations in any project (
 
 # Tie 外接知识库
 
+## 文档的适用范围和存储位置
+
+先查看当前工具的参数。支持 dimensions 时，可同时指定 team、account、device、project 及自定义维度。它们用于分类与检索，不会授权访问其他账号或团队。用 tie_context 的 task 或 tie_search 的 query 配合 dimensions 组合查询。按结果的 knowledgeScope 读取原页，workspace 沿用原连接。
+
+通用流程和经验写入有权限的工作区。设备配置、路径、内网地址默认留在任务实际执行设备，使用该设备个人 stdio 的 scope=local；用户希望跨设备复用时也可显式选择 cloud。先分离混合内容，再发送请求。支持 split 时，用通用 title、markdown、project_id 和单独的 localMarkdown 新建；部分失败先核对回执，禁止整批重放。只接入原生 HTTP 或没有本机能力时，不发送本机段落，不使用另一台机器冒充执行设备。旧版没有这些参数时，通用记录可用 project:、team: 等标签。绝不把凭据写入页面。
+
+默认检索只查当前工作区。仅在用户明确允许模型读取当前执行设备的资料后，才使用 scope=local 或 scope=all。跨库只传通用关键词。支持 tie_local_catalog 的个人 stdio 可显式传 scope=local，取得本机独立关联别名，再用 tie_context 或 tie_search 的 scope=local、localGroups 限定对象 ID。每个内层数组表示同时满足，组间任一满足。条件无效时停止，不能改查全库。不要将本机关联标识、设备路径或预览内容带入云端查询或其他会话。project_id 匹配普通项目标签，稳定项目应使用已授权的项目资料阅读器。同名、同邮箱或同路径不能证明身份。
+
 ## 重复操作先查后记（所有项目）
 
 开始发版、部署、构建、远程操作、对账等重复工作时，先查现成方案。收尾把独立执行标识写进日常记录，检查回执，不能把发布验收页当成复用方案。执行规则在此处，后文还有归档和文件登记细节。

@@ -157,12 +157,6 @@ pub fn write_reviews(root: &Path, id: &str, file: &ReviewFile) -> Result<(), Str
         error.to_string()
     })
 }
-struct ReviewLock(std::path::PathBuf);
-impl Drop for ReviewLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
 pub(crate) fn with_review_lock<T>(
     root: &Path,
     id: &str,
@@ -170,25 +164,9 @@ pub(crate) fn with_review_lock<T>(
 ) -> Result<T, String> {
     let path = review_path(root, id)?.with_extension("lock");
     fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
-    let started = std::time::Instant::now();
-    let _lock = loop {
-        match fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-        {
-            Ok(_) => break ReviewLock(path),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AlreadyExists
-                    && started.elapsed() < std::time::Duration::from_secs(5) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10))
-            }
-            Err(error) => return Err(format!("变更记录正忙或无法写入：{error}")),
-        }
-    };
-    run()
+    crate::io::with_write_lock(path, "变更记录", run)
 }
+
 pub fn merge_review_file(
     root: &Path,
     id: &str,

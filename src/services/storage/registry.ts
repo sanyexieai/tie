@@ -6,7 +6,7 @@ import { mergePagesById, normalizePageSources, pageForStorageWrite, pageSourceId
 import { canTransferBetweenSources, transferBlockedMessage } from '@/services/transfer-policy'
 import { isS3SourceId, s3ConnectionForSource, buildS3SourceIdHealingRemap } from '@/services/s3'
 import { migratePageWorkspaceHrefs } from '@/services/link-runtime'
-import { isCloudStorageSourceId, isTemporaryStorageSourceId } from '@/services/storage-identity'
+import { isPrivateSourceId, isCloudStorageSourceId, isTemporaryStorageSourceId } from '@/services/storage-identity'
 import { backendStorageAdapter, loadAllBackendPages } from '@/services/storage/backend-adapter'
 import { backendS3StorageAdapter } from '@/services/storage/backend-s3-adapter'
 import { browserStorageAdapter, loadBrowserSnapshot } from '@/services/storage/browser-adapter'
@@ -14,7 +14,7 @@ import { fileStorageAdapter } from '@/services/storage/file-adapter'
 import { loadAllS3Pages, s3StorageAdapter } from '@/services/storage/s3-adapter'
 import { sourceStatusStore } from '@/services/storage/source-status'
 import { emptySyncResult, isLocalWinningConflict } from '@/services/storage/sync-merge'
-import { syncQueue } from '@/services/storage/sync-queue'
+import { queueScope, requireQueueScope, syncQueue } from '@/services/storage/sync-queue'
 import type { S3ConnectionInput, SavePageOptions, StorageAdapter, SyncResult } from '@/services/storage/types'
 import { isFileSourceId } from '@/services/storage/types'
 
@@ -122,12 +122,18 @@ export const storageRegistry = {
     const normalized = isTemporaryStorageSourceId(page.storageSourceId)
       ? normalizePageSources(page)
       : migratePageWorkspaceHrefs(normalizePageSources(page))
+    const originalScope = queueScope()
     const primaryWrite = options?.writeSourceId ?? normalized.storageSourceId
+    const sources = pageSourceIds(normalized)
+    if ((isPrivateSourceId(primaryWrite) || sources.some(isPrivateSourceId)) && sources.some((id) => id !== primaryWrite)) {
+      throw new Error('本机知识不能同时写入其他工作区')
+    }
     if (!options?.force) {
       const latest = await this.readLatestPage({
         ...normalized,
         storageSourceId: primaryWrite,
       }).catch(() => null)
+      if (isCloudStorageSourceId(primaryWrite)) requireQueueScope(originalScope)
       if (latest && pageWriteEqual(latest, normalized)) {
         return normalizePageSources({
           ...latest,
@@ -148,10 +154,12 @@ export const storageRegistry = {
         console.warn('保存前同步页面附件失败', error)
       }
     }
+    if (isCloudStorageSourceId(primaryWrite)) requireQueueScope(originalScope)
     const saved = await this.resolve(primaryWrite).savePage(forWrite, {
       ...options,
       writeSourceId: primaryWrite,
     })
+    if (isCloudStorageSourceId(primaryWrite)) requireQueueScope(originalScope)
     return normalizePageSources({
       ...saved,
       markdown: saved.markdown || normalized.markdown,
@@ -169,6 +177,7 @@ export const storageRegistry = {
   },
 
   async transferPage(page: Page, targetSourceId: string): Promise<Page> {
+    if (isPrivateSourceId(page.storageSourceId) || isPrivateSourceId(targetSourceId)) throw new Error('本地和云端使用独立页面，请使用复制操作')
     if (page.storageSourceId === targetSourceId) return page
     if (!canTransferBetweenSources(page.storageSourceId, targetSourceId)) {
       throw new Error(transferBlockedMessage(page.storageSourceId, targetSourceId))
@@ -328,12 +337,17 @@ export const storageRegistry = {
   },
 
   async flushSyncQueue() {
+    const scope = queueScope()
     const items = syncQueue.list()
     const savedPages: Page[] = []
     for (const item of items) {
+      if (scope !== queueScope()) return []
       try {
+        if (item.sourceId !== item.page.storageSourceId) throw new Error('离线记录的目标工作区不一致')
         if (item.operation === 'save') {
           const latest = await this.readLatestPage(item.page).catch(() => null)
+          if (scope !== queueScope()) return []
+          if (!syncQueue.list().some((row) => row.id === item.id)) continue
           if (latest && pageWriteEqual(latest, item.page)) {
             savedPages.push(normalizePageSources({
               ...latest,
@@ -355,8 +369,10 @@ export const storageRegistry = {
             item.pageIds.map((pageId) => ({ ...item.page, id: pageId })),
           )
         }
+        if (scope !== queueScope()) return []
         syncQueue.remove(item.id)
       } catch (error) {
+        if (scope !== queueScope()) return []
         syncQueue.markFailed(item.id, error instanceof Error ? error.message : '同步失败')
       }
     }
@@ -396,6 +412,7 @@ export const storageRegistry = {
   },
 
   canTransfer(fromSourceId: string, toSourceId: string) {
+    if (isPrivateSourceId(fromSourceId) || isPrivateSourceId(toSourceId)) return false
     return canTransferBetweenSources(fromSourceId, toSourceId)
   },
 }

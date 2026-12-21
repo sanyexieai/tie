@@ -3,7 +3,7 @@ import type { Page, StorageSource } from '@/types'
 import { backendService, backendWorkspaceSource, isBackendSourceId, parseBackendWorkspaceId } from '@/services/backend'
 import { isRetryableStorageError, queueFailureMessage } from '@/services/storage/retry'
 import { emptySyncResult, mergeSyncPages } from '@/services/storage/sync-merge'
-import { syncQueue } from '@/services/storage/sync-queue'
+import { queueScope, requireQueueScope, syncQueue } from '@/services/storage/sync-queue'
 import { backendWorkspaceBlobStore } from '@/services/storage/blobs-remote'
 import type { SavePageOptions, StorageAdapter, StorageCapabilities, SyncResult, SyncSourceContext } from '@/services/storage/types'
 
@@ -42,6 +42,7 @@ export const backendStorageAdapter: StorageAdapter = {
   async savePage(page, options?: SavePageOptions) {
     const profile = currentBackendProfile()
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
+    const scope = queueScope(profile)
     const writeId = options?.writeSourceId ?? page.storageSourceId
     try {
       const saved = await backendService.savePage(
@@ -50,11 +51,13 @@ export const backendStorageAdapter: StorageAdapter = {
         page,
         options?.force ? undefined : options?.expectedUpdatedAt,
       )
-      syncQueue.removeForPage(page.id)
+      requireQueueScope(scope)
+      syncQueue.removeForPage(page.id, writeId)
       return { ...saved, storageSourceId: page.storageSourceId, storageSourceIds: page.storageSourceIds }
     } catch (error) {
+      requireQueueScope(scope)
       if (options?.queueOnFailure !== false && isRetryableStorageError(error, 'backend')) {
-        syncQueue.enqueueSave(page, options?.expectedUpdatedAt)
+        syncQueue.enqueueSave({ ...page, storageSourceId: writeId, storageSourceIds: [writeId] }, options?.expectedUpdatedAt)
         throw new Error(queueFailureMessage(error, '保存', 'backend'))
       }
       throw error
@@ -63,14 +66,17 @@ export const backendStorageAdapter: StorageAdapter = {
   async permanentlyDeletePages(sourceId, pages) {
     const profile = currentBackendProfile()
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
+    const scope = queueScope(profile)
     const pageIds = pages.map((page) => page.id)
     try {
       const expectations = Object.fromEntries(pages.map((page) => [page.id, page.updatedAt]))
       await backendService.deletePages(profile, parseBackendWorkspaceId(sourceId), pageIds, expectations)
-      pageIds.forEach((pageId) => syncQueue.removeForPage(pageId))
+      requireQueueScope(scope)
+      pageIds.forEach((pageId) => syncQueue.removeForPage(pageId, sourceId))
     } catch (error) {
+      requireQueueScope(scope)
       if (isRetryableStorageError(error, 'backend')) {
-        syncQueue.enqueueDelete(sourceId, pages)
+        syncQueue.enqueueDelete(sourceId, pages.map((page) => ({ ...page, storageSourceId: sourceId, storageSourceIds: [sourceId] })))
         throw new Error(queueFailureMessage(error, '删除', 'backend'))
       }
       throw error

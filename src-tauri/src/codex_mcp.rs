@@ -763,6 +763,7 @@ fn collect_skill_workspaces(app: &AppHandle) -> Vec<PathBuf> {
 
     if let Ok((sources, _)) = crate::common::workspace_sources(app) {
         for source in sources {
+            if tie_storage::local::private_workspace::private_id(&source.id) { continue; }
             if source.kind == "local" || source.kind == "smb" {
                 push(PathBuf::from(source.path));
             }
