@@ -45,7 +45,7 @@ export function readDeviceCatalog(scope: string): KnowledgeCatalog {
 }
 
 // No local page, original path or personal alias is included in a remote request.
-export function editDeviceCatalog(directory: Directory, action: 'create' | 'rename' | 'link', id: string,
+export function editDeviceCatalog(directory: Directory, action: 'create' | 'rename' | 'link' | 'organize', id: string,
   body: Record<string, unknown>, revision?: string) {
   if (directory.workspaceId) throw new Error('不能在本地替换服务器关系')
   const data: KnowledgeCatalog = directory.nativeRevision
@@ -63,6 +63,24 @@ export function editDeviceCatalog(directory: Directory, action: 'create' | 'rena
     if (!existing || existing.revision !== revision || !name) return changed()
     existing.name = name
     existing.revision = crypto.randomUUID()
+  } else if (action === 'organize') {
+    const { from, to, keep, pages } = body
+    const source = data.entities.find(row => row.id === from && row.kind === 'project')
+    const target = data.entities.find(row => row.id === to && row.kind === 'project')
+    if (!source || !target || source.id === target.id || source.visibility !== target.visibility ||
+        source.revision !== body.fromRevision || target.revision !== body.toRevision || typeof keep !== 'boolean'
+        || !Array.isArray(pages) || !pages.length || pages.length > 200) return changed()
+    const selected = new Set<string>()
+    for (const row of pages) {
+      const current = data.bindings.find(b => b.pageId === row.pageId)
+      if (!current || selected.has(row.pageId) || current.revision !== row.revision || !current.entityIds.includes(source.id)) return changed()
+      selected.add(row.pageId)
+      const ids = new Set(current.entityIds)
+      ids.add(target.id)
+      if (!keep) ids.delete(source.id)
+      current.entityIds = [...ids]
+      current.revision = crypto.randomUUID()
+    }
   } else {
     const previous = data.bindings.find(item => item.pageId === id)
     if ((previous?.revision ?? data.emptyRevision) !== revision) return changed()
@@ -155,7 +173,7 @@ export function useKnowledgeCatalog() {
     } finally { if (turn === generation) busy.value = false }
   }
 
-  async function edit(dir: Directory, action: 'create' | 'rename' | 'link', id: string, body: Record<string, unknown>, revision?: string) {
+  async function edit(dir: Directory, action: 'create' | 'rename' | 'link' | 'organize', id: string, body: Record<string, unknown>, revision?: string) {
     const turn = generation
     if (busy.value || !directories.value.includes(dir)) return false
     notice.value = ''
@@ -180,10 +198,10 @@ export function useKnowledgeCatalog() {
         if (dir.scope !== scope.value) throw new Error('账号已变化')
         const profile = { ...backend.profile }
         const base = '/api/v1/workspaces/' + encodeURIComponent(dir.workspaceId)
-        const suffix = action === 'link' ? '/pages/' + encodeURIComponent(id) + '/bindings'
+        const suffix = action === 'organize' ? '/knowledge/project-bindings' : action === 'link' ? '/pages/' + encodeURIComponent(id) + '/bindings'
           : '/knowledge/entities' + (action === 'rename' ? '/' + encodeURIComponent(id) : '')
         await backendRequest(profile, base + suffix, {
-          method: action === 'create' ? 'POST' : 'PATCH', body: JSON.stringify(body),
+          method: action === 'create' || action === 'organize' ? 'POST' : 'PATCH', body: JSON.stringify(body),
           headers: revision ? { 'If-Match': JSON.stringify(revision) } : {},
         })
         if (turn !== generation) return false

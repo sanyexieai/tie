@@ -67,6 +67,209 @@ test('activation is per feature and per workspace, with no authorization from th
   await call('alice', 'knowledge/catalog', null, 404)
 })
 
+test('project handbooks preserve earlier versions, visibility and exact revision on repeat writes', async t => {
+  const { call, store, team, data, post } = await fixture(t)
+  const { getWorkspacePage, listWorkspaceRevisions, readWorkspaceRevision } = await import('../src/workspace-pages.js')
+  const { hash } = await import('../src/knowledge-catalog.js')
+  const project = (await call('alice', 'knowledge/entities', { name: 'Demo', kind: 'project', visibility: 'workspace' })).id
+  const parent = await post('alice')
+  const { pageId } = await post('alice', randomUUID(), { parentId: parent.pageId, project, tags: ['tag'] })
+  const open = (expected = 200) => call('bob', 'knowledge/handbooks', { project, pageId }, expected)
+  const save = (body, expected = 200) => call('bob', 'knowledge/revisions', body, expected)
+  await open(404)
+  process.env.TIE_KNOWLEDGE_FEATURES += ',revisions'
+  await call('carol', 'knowledge/handbooks', { project }, 404)
+  assert.deepEqual((await call('bob', 'knowledge/handbooks', { project })).items.map(v => v.pageId), [pageId])
+  const first = await open()
+  const build = (original, markdown, mode = 'append') => ({
+    project, pageId, title: original.title, markdown, revision: original.revision, mode, opId: hash(randomUUID()).slice(0, 32), includeDeviceValues: false,
+  })
+  const body = build(first, first.markdown + '\n\none')
+  await save({ ...body, markdown: 'not appending' }, 400)
+  for (const markdown of ['# wrong heading', 'secret=test', '![x](file:///y)', '/home/user/private']) {
+    await save(build(first, markdown, 'revise'), 400)
+  }
+  await save({ ...body, revision: hash(1) }, 412)
+  await call('carol', 'knowledge/revisions', body, 404)
+  const [a, b] = await Promise.all([save(body), save(body)])
+  assert.deepEqual(a, b)
+  assert.equal(a.revision, (await open()).revision)
+  await save({ ...body, markdown: body.markdown + '!' }, 409)
+  await save(build(first, 'stale', 'revise'), 412)
+  const history = listWorkspaceRevisions(team.id, pageId)
+  assert.equal(history.length, 1)
+  assert.equal(readWorkspaceRevision(team.id, pageId, history[0].id).markdown, first.markdown)
+  const receipt = path.join(data, 'knowledge-v1', team.id, 'revision-' + hash(['bob', body.opId]) + '.json')
+  fs.writeFileSync(receipt, JSON.stringify({ ...JSON.parse(fs.readFileSync(receipt)), status: 'pending' }))
+  assert.deepEqual(await save(body), a)
+  assert.equal(listWorkspaceRevisions(team.id, pageId).length, 1)
+  store.saveShares([{ workspaceId: team.id, rootPageId: parent.pageId, members: [{ accountId: 'dave' }] }])
+  await open(404)
+  await save(body, 404)
+  store.saveShares([])
+  const next = build(await open(), 'updated', 'revise')
+  team.members.push({ accountId: 'dave', role: 'reader' })
+  store.saveWorkspaces([team])
+  await save(next, 412)
+  assert.equal((await open()).markdown, body.markdown)
+  await save({ ...next, revision: (await open()).revision })
+  const saved = getWorkspacePage(team.id, pageId)
+  assert.equal(saved.markdown, 'updated')
+  assert.deepEqual(saved.tags, ['tag'])
+  assert.equal(saved.parentId, parent.pageId)
+  assert.equal((await call('alice', 'knowledge/catalog')).bindings[0].entityIds[0], project)
+  assert.deepEqual(await save(body), a)
+  assert.equal((await open()).markdown, 'updated')
+})
+
+test('links require explicit opt-in, original publication, unchanged readership and a current revision', async t => {
+  const { call, post, store, team } = await fixture(t)
+  const published = await post('bob')
+  const route = 'knowledge/links/' + published.opId
+  const read = (who = 'bob', expected = 200) => call(who, route, null, expected)
+  const edit = (body, revision, expected) => call('bob', route, body, expected, 'PUT', revision)
+  await read('bob', 404)
+  process.env.TIE_KNOWLEDGE_FEATURES += ',links'
+  assert.equal((await call('bob', 'knowledge/capabilities')).links, 1)
+  assert.equal((await call('carol', 'knowledge/capabilities')).links, 0)
+  await read('alice', 404)
+  await read('carol', 404)
+  const first = await read()
+  const content = { title: 'Windows', markdown: 'one\ntwo\nthree' }
+  await edit(content, null, 428)
+  await edit({ ...content, parentId: 'pg_unrelated' }, first.revision, 400)
+  await edit({ ...content, markdown: 'password=fixture' }, first.revision, 400)
+  await edit({ ...content, markdown: '/home/fixture/work' }, first.revision, 409)
+  await edit({ ...content, markdown: '![photo](../file)' }, first.revision, 400)
+  const saved = await edit(content, first.revision, 200)
+  assert.equal(saved.pageId, published.pageId)
+  assert.equal(saved.markdown, content.markdown)
+  assert.deepEqual(await read(), saved)
+  await edit({ ...content, title: 'stale' }, first.revision, 412)
+  assert.deepEqual(await edit(content, saved.revision, 200), saved)
+  team.members.push({ accountId: 'dave', role: 'reader' })
+  store.saveWorkspaces([team])
+  await edit({ ...content, title: 'new reader' }, saved.revision, 412)
+  const next = await read()
+  assert.notEqual(next.audience, saved.audience)
+  store.saveShares([{ workspaceId: team.id, rootPageId: published.pageId, members: [{ accountId: 'dave' }] }])
+  await read('bob', 409)
+  store.saveShares([])
+  team.members = []
+  store.saveWorkspaces([team])
+  await edit(content, next.revision, 404)
+})
+
+test('project reorganization changes visible links atomically while retaining hidden bindings', async t => {
+  const { call, post } = await fixture(t)
+  const make = (name, visibility = 'workspace') => call('alice', 'knowledge/entities', { kind: 'project', name, visibility })
+  const a = await make('A'), b = await make('B'), own = await make('Only mine', 'private')
+  const hidden = await call('bob', 'knowledge/entities', { name: 'PC', kind: 'device', visibility: 'private' })
+  const { emptyRevision } = await call('alice', 'knowledge/catalog')
+  const items = []
+  for (let i = 0; i < 2; i++) {
+    const { pageId } = await post('alice')
+    const { revision } = await call('alice', 'pages/' + pageId + '/bindings', { add: [a.id] }, 200, 'PATCH', emptyRevision)
+    items.push({ pageId, revision })
+    await call('bob', 'pages/' + pageId + '/bindings', { add: [hidden.id] }, 200, 'PATCH', revision)
+  }
+  const change = { from: a.id, to: b.id, fromRevision: a.revision, toRevision: b.revision, keep: false, pages: items }
+  const apply = (who, args, code) => call(who, 'knowledge/project-bindings', { ...change, ...args }, code)
+  await apply('bob', {}, 403)
+  await apply('alice', { to: own.id, toRevision: own.revision }, 404)
+  await apply('alice', { pages: [items[0], { ...items[1], revision: 'stale' }] }, 412)
+  assert((await call('alice', 'knowledge/catalog')).bindings.every(b => b.entityIds.join() === a.id))
+  await apply('alice', { keep: true, pages: items.slice(0, 1) }, 200)
+  await apply('alice', {}, 412)
+  const catalog = await call('alice', 'knowledge/catalog')
+  assert.equal(catalog.bindings[0].entityIds.length, 2)
+  const pages = catalog.bindings.map(({ pageId, revision }) => ({ pageId, revision }))
+  await apply('alice', { pages }, 200)
+  assert((await call('alice', 'knowledge/catalog')).bindings.every(row => row.entityIds.join() === b.id))
+  assert((await call('bob', 'knowledge/catalog')).bindings.every(row => row.entityIds.includes(hidden.id)))
+  assert(!JSON.stringify(await call('alice', 'knowledge/catalog')).includes(hidden.id))
+  assert.equal((await call('alice', 'pages')).length, 2)
+})
+
+test('writing preferences and private publications are pinned to the real reader and a verified personal workspace', async t => {
+  const { call, store, team } = await fixture(t)
+  const mine = { id: 'ws_mine', kind: 'personal', ownerId: 'carol', name: 'My notes' }
+  store.saveWorkspaces([team, mine])
+  fs.mkdirSync(store.workspacePagesDir(mine.id), { recursive: true })
+  const { id: project } = await call('alice', 'knowledge/entities', { name: 'Sync', kind: 'project', visibility: 'workspace' })
+  const plan = (user, args = {}, code) => call(user, 'knowledge/writing', { action: 'options', project, ...args }, code)
+  await plan('carol', {}, 404)
+  process.env.TIE_KNOWLEDGE_FEATURES += ',writing'
+  assert.equal((await plan('carol')).personal, null)
+  process.env.TIE_KNOWLEDGE_WORKSPACES += ',ws_mine'
+  const reader = await plan('carol')
+  assert.equal(reader.editable, false)
+  assert.equal(reader.personal.workspaceId, mine.id)
+  assert.equal((await plan('alice')).personal, null)
+  const admin = await plan('alice')
+  assert.equal(admin.choices.guides, 'project')
+  const prefer = { action: 'prefer', choices: { ...reader.choices, preferences: 'personal' }, revision: reader.revision }
+  await plan('carol', { ...prefer, choices: { ...prefer.choices, guides: 'project' } }, 400)
+  await plan('carol', { ...prefer, path: 'C:\\Test' }, 400)
+  const next = await plan('carol', prefer)
+  assert.deepEqual(await plan('carol'), next)
+  await plan('carol', prefer, 412)
+  assert.deepEqual(await plan('alice'), admin)
+  const text = { action: 'personal', revision: next.revision, opId: randomUUID(),
+    title: '习惯', markdown: '请先概述结论', includeDeviceValues: false }
+  await plan('alice', text, 412)
+  await plan('dave', text, 404)
+  await plan('carol', { ...text, markdown: 'C:\\Test' }, 400)
+  await plan('carol', { ...text, workspaceId: team.id }, 400)
+  const saved = await plan('carol', text)
+  assert.deepEqual(await plan('carol', text), saved)
+  assert.equal(saved.workspaceId, mine.id)
+  const { listWorkspacePages } = await import('../src/workspace-pages.js')
+  assert.equal(listWorkspacePages(team.id).length, 0)
+  const pages = listWorkspacePages(mine.id)
+  assert.equal(pages.length, 1)
+  assert.equal(pages[0].id, saved.pageId)
+  assert(!JSON.stringify(pages).includes(project))
+  store.saveWorkspaces([team, { ...mine, name: 'New' }])
+  await plan('carol', text, 412)
+  assert.equal((await plan('carol')).choices.preferences, 'local')
+})
+
+test('personal filters verify every workspace on read and cannot be widened by revocation or stale writes', async t => {
+  const { call, store, team } = await fixture(t)
+  const { createEntity } = await import('../src/knowledge-catalog.js')
+  const other = { ...team, id: 'ws_other', ownerId: 'carol', members: [{ accountId: 'alice', role: 'reader' }] }
+  store.saveWorkspaces([team, other])
+  process.env.TIE_KNOWLEDGE_WORKSPACES += ',ws_other'
+  const project = { name: 'Tie', kind: 'project', visibility: 'workspace' }
+  const first = await call('alice', 'knowledge/entities', project)
+  const second = createEntity(other, 'carol', project)
+  const hidden = createEntity(other, 'carol', { ...project, visibility: 'private' })
+  const path = 'knowledge/filters'
+  const input = { name: '跨库资料', all: false, references: [
+    { workspaceId: team.id, entityId: first.id }, { workspaceId: other.id, entityId: second.id },
+  ] }
+  const { revision } = await call('alice', path)
+  const write = (args, status) => call('alice', path, { ...input, ...args }, status, 'POST', revision)
+  await write({ name: 'C:\\User' }, 400)
+  await write({ references: [{ workspaceId: team.id, entityId: randomUUID() }] }, 400)
+  await write({ references: [input.references[0], { workspaceId: other.id, entityId: hidden.id }] }, 404)
+  await write({ references: [input.references[1]] }, 404)
+  const result = await write({}, 200)
+  assert.deepEqual(result, await call('other', path))
+  assert.equal((await call('bob', path)).filters.length, 0)
+  await write({}, 412)
+  store.saveWorkspaces([team, { ...other, members: [] }])
+  const unavailable = await call('alice', path)
+  const { id } = result.filters[0]
+  assert.deepEqual(unavailable.filters, [{ id, unavailable: true }])
+  await call('alice', path + '/' + id, null, 412, 'DELETE', result.revision)
+  assert.deepEqual((await call('alice', path + '/' + id, null, 200, 'DELETE', unavailable.revision)).filters, [])
+  await write({}, 404)
+  await call('dave', path, null, 404)
+  await call('dave', 'knowledge/review', null, 404)
+})
+
 test('catalog isolates private aliases, keeps stable projects and rejects stale relation writes', async t => {
   const { call, post } = await fixture(t)
   const { pageId } = await post('alice')
@@ -175,9 +378,216 @@ test('joint Tie and Commons desktop flow with authenticated host reader and real
     const { createRequire } = await import('node:module')
     const load = createRequire(path.resolve(process.env.TIE_TEST_COMMONS_ROOT, 'package.json'))
     const verify = load('./tests/fixtures/tie-knowledge-flow.cjs')
-    await verify(t, await fixture(t))
+    const f = await fixture(t)
+    process.env.TIE_KNOWLEDGE_FEATURES += ',assist,delegation,revisions,writing,lookup'
+    process.env.TIE_KNOWLEDGE_WORKSPACES += ',ws_private'
+    f.store.saveWorkspaces([f.team, { id: 'ws_private', ownerId: 'alice', name: 'Private', kind: 'personal' }])
+    fs.mkdirSync(f.store.workspacePagesDir('ws_private'), { recursive: true })
+    await verify(t, f)
+    const { listWorkspacePages } = await import('../src/workspace-pages.js')
+    const notes = listWorkspacePages('ws_private')
+    assert.equal(notes.length, 1)
+    assert.equal(notes[0].markdown, 'My preference')
   })
 
+
+async function transferable(f) {
+  const { call, post } = f
+  const { id: project } = await call('alice', 'knowledge/entities', { name: 'Shared project', kind: 'project', visibility: 'workspace' })
+  const { emptyRevision } = await call('alice', 'knowledge/catalog')
+  const { pageId } = await post('alice')
+  await call('alice', 'pages/' + pageId + '/bindings', { add: [project] }, 200, 'PATCH', emptyRevision)
+  const path = 'pages/' + pageId + '/knowledge/' + project + '?visibility='
+  const verify = async (transfer, who = 'alice', visibility = 'workspace', status = 200) => {
+    const info = await call(who, path + visibility)
+    return call(who, path + visibility, {
+      key: 'sync.git', value: 'required', state: 'verified', evidence: 'project checks', appliesTo: [], transfer,
+      validUntil: new Date(Date.now() + 86400000).toISOString(),
+    }, status, 'PATCH', info.revision)
+  }
+  const preview = (who = 'alice') => call(who, 'knowledge/preview', { project, query: 'Windows' })
+  return { project, pageId, verify, preview }
+}
+
+test('group cards require every human login, fresh server roster and workspace authorization for this exact version',
+  { skip: !process.env.TIE_TEST_CLI, timeout: 90000 }, async t => {
+    const f = await fixture(t)
+    const { call, store, team } = f
+    const { createServer } = await import('node:http')
+    const secret = randomUUID(), tickets = new Map()
+    let revision = 'c'.repeat(64)
+    const members = ['a'.repeat(64), 'b'.repeat(64)]
+    const server = createServer(async (req, res) => {
+      if (req.url !== '/v2/knowledge/group-roster' || req.headers.authorization !== 'Bearer ' + secret) return res.writeHead(403).end()
+      let raw = ''
+      for await (const chunk of req) raw += chunk
+      const { ticket, challenge, scope } = JSON.parse(raw)
+      const row = tickets.get(ticket)
+      tickets.delete(ticket)
+      if (!row || row.challenge !== challenge || row.scope !== scope) return res.writeHead(403).end()
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({ version: 1, challenge, room: 'f'.repeat(64), revision, members, caller: row.caller }))
+    }).listen(0,'127.0.0.1')
+    await once(server, 'listening')
+    const defaults = [process.env.TIE_KNOWLEDGE_COMMONS_KEY,process.env.TIE_KNOWLEDGE_COMMONS_URL]
+    t.after(async () => {
+      for (const [index, key] of ['TIE_KNOWLEDGE_COMMONS_KEY','TIE_KNOWLEDGE_COMMONS_URL'].entries()) {
+        if (defaults[index] === undefined) delete process.env[key]
+        else process.env[key] = defaults[index]
+      }
+      server.closeAllConnections()
+      await new Promise(resolve => server.close(resolve))
+    })
+    process.env.TIE_KNOWLEDGE_FEATURES += ',groups'
+    process.env.TIE_KNOWLEDGE_COMMONS_KEY = secret
+    process.env.TIE_KNOWLEDGE_COMMONS_URL = 'http://outside.test'
+    assert.equal((await call('alice','knowledge/capabilities')).groups, 0)
+    process.env.TIE_KNOWLEDGE_COMMONS_URL = 'http://127.0.0.1:' + server.address().port
+    const { pageId, verify, preview } = await transferable(f)
+    await verify(['group'])
+    const request = async (who, action, extra = {}, caller = who === 'alice' ? members[0] : members[1]) => {
+      const { challenge, scope } = await call(who,'knowledge/groups/challenge',{ action })
+      const ticket = randomUUID().replaceAll('-', '').repeat(2)
+      tickets.set(ticket, { challenge, scope, caller })
+      return { action, ticket, challenge, ...extra }
+    }
+    const group = async (who, action, extra, expected, caller) => call(who, 'knowledge/groups', await request(who, action, extra, caller), expected)
+    const offer = async () => ({ previewId: (await preview()).previewId, selected: [pageId],
+      audience: (await group('alice', 'status')).audience })
+    const join = await request('alice','join')
+    await call('other','knowledge/groups',join,409)
+    assert.equal((await call('alice','knowledge/groups',join)).ready,false)
+    await call('alice','knowledge/groups',join,409)
+    await group('alice','share',await offer(),409)
+    await group('alice','join',{},409,members[1])
+    await group('bob','join',{ members },400)
+    assert.equal((await group('bob','join')).ready,true)
+    const card = await group('alice','share',await offer())
+    const { cardId } = card
+    const list = await group('bob','status')
+    assert.equal(list.cards[0].cardId,cardId)
+    assert(!JSON.stringify(list).includes('Windows'))
+    const content = await group('bob','read',{cardId})
+    assert.match(content.items[0].excerpt,/Windows/)
+    assert(!JSON.stringify(content).includes(pageId))
+    await group('bob','revoke',{cardId},409)
+    await group('alice','revoke',{cardId})
+    await group('bob','read',{cardId},409)
+    const next = await group('alice','share',await offer())
+    await group('bob','leave')
+    await group('bob','join')
+    await group('bob','read',{cardId:next.cardId},409)
+    const old = await group('alice','share',await offer())
+    const pendingShare = await offer()
+    revision = 'd'.repeat(64)
+    assert.equal((await group('alice','status')).confirmed,0)
+    await group('alice','join')
+    await group('bob','join')
+    await group('bob','read',{cardId:old.cardId},409)
+    await group('alice','share',pendingShare,409)
+    const changed = await group('alice','share',await offer())
+    await verify([])
+    await group('bob','read',{cardId:changed.cardId},409)
+    await verify(['group'])
+    const final = await group('alice','share',await offer())
+    store.saveWorkspaces([{...team,members:team.members.filter(m => m.accountId !== 'bob')}])
+    store.saveWorkspaces([team])
+    await group('bob','join')
+    await group('bob','read',{cardId:final.cardId},409)
+  })
+
+test('disposable Commons PostgreSQL API and Tie share only live authorized human group cards',
+  { skip: !process.env.TIE_TEST_CLI || !process.env.TIE_TEST_COMMONS_ROOT ||
+          !process.env.TIE_TEST_COMMONS_PG_BIN || !process.env.TIE_TEST_COMMONS_EXE, timeout: 180000 }, async t => {
+    const { createRequire } = await import('node:module')
+    const load = createRequire(path.resolve(process.env.TIE_TEST_COMMONS_ROOT, 'package.json'))
+    const run = load('./tests/fixtures/tie-knowledge-group.cjs')
+    const f = await fixture(t)
+    process.env.TIE_KNOWLEDGE_FEATURES += ',groups'
+    await run(f, transferable)
+  })
+
+test('only registered on-site checks can be requested, without exposing observations or enabling transfers',
+  { skip: !process.env.TIE_TEST_CLI }, async t => {
+    const f = await fixture(t)
+    process.env.TIE_KNOWLEDGE_FEATURES += ',assist,delegation'
+    const { call } = f
+    const { project, pageId, preview } = await transferable(f)
+    const route = 'pages/' + pageId + '/knowledge/' + project + '?visibility=workspace'
+    const patch = async (requirements, expected, transfer = []) => call('alice', route, {
+      key: 'sync', value: 'required', state: 'verified', evidence: 'fixture checks', appliesTo: [],
+      validUntil: new Date(Date.now() + 86400000).toISOString(), transfer, requirements,
+    }, expected, 'PATCH', (await call('alice', route)).revision)
+    for (const invalid of [['project.root.path'], ['run'], ['sync.git.status', 'sync.git.status'], ['C:/temp'], [{ command: 'echo' }]]) {
+      await patch(invalid, 400)
+    }
+    const checks = ['project.root.status', 'sync.git.status']
+    await patch(checks, 400, ['consult'])
+    await patch(checks, 200)
+    const entry = (await preview('bob')).items[0]
+    assert.deepEqual(entry.requirements, checks)
+    assert.equal(entry.deliverable, true)
+    assert.equal(entry.allowConsult, undefined)
+    assert(!Object.hasOwn(entry, 'observation'))
+    await patch([], 200)
+    assert.equal((await preview('bob')).items[0].requirements, undefined)
+  })
+
+test('consultation requires explicit permission, same-login consent and a fresh verified project excerpt',
+  { skip: !process.env.TIE_TEST_CLI, timeout: 90000 }, async t => {
+    const f = await fixture(t)
+    const { call } = f
+    const { pageId, verify, preview } = await transferable(f)
+    await verify(['consult'], 'alice', 'workspace', 403)
+    await call('alice', 'knowledge/delegate', {}, 404)
+    process.env.TIE_KNOWLEDGE_FEATURES += ',delegation'
+    await verify(['consult'], 'bob', 'workspace', 403)
+    await verify(['consult'], 'alice', 'private', 403)
+    await verify([])
+    const send = (who, { previewId }, expected) => call(who, 'knowledge/delegate',
+      { previewId, selected: [pageId], audience: 'a'.repeat(64) }, expected)
+    await send('bob', await preview('bob'), 409)
+    await verify(['consult'])
+    const first = await preview()
+    assert.equal(first.items[0].allowConsult, true)
+    assert(!first.items[0].allowGroup)
+    await send('other', first, 400)
+    await send('bob', first, 409)
+    const result = await send('alice', first, 200)
+    assert.deepEqual(Object.keys(result.items[0]).sort(), ['excerpt', 'id', 'title'])
+    await send('alice', first, 409)
+    const revoked = await preview('bob')
+    await verify([])
+    await send('bob', revoked, 409)
+    await verify(['consult'])
+    const last = await preview('carol')
+    const attempts = await Promise.all([send('carol', last, [200,409]), send('carol', last, [200,409])])
+    assert.equal(attempts.filter(r => r.items).length, 1)
+  })
+
+test('project suggestions use only the authorized vocabulary, suppress duplicate excerpts and preserve scope',
+  { skip: !process.env.TIE_TEST_CLI, timeout: 90000 }, async t => {
+    const { call, post } = await fixture(t)
+    const { id: project } = await call('alice', 'knowledge/entities', { name: 'Project', kind: 'project', visibility: 'private' })
+    const { emptyRevision } = await call('alice', 'knowledge/catalog')
+    await post('alice', randomUUID(), { title: 'Unrelated', markdown: 'sensitiveoutside' })
+    for (const markdown of ['Windows git sync procedure', 'Windows git sync procedure', '/home/fixture/private-only']) {
+      const { pageId } = await post('alice', randomUUID(), { markdown, includeDeviceValues: true })
+      await call('alice', 'pages/' + pageId + '/bindings', { add: [project] }, 200, 'PATCH', emptyRevision)
+    }
+    await call('alice','knowledge/topics',{ project },404)
+    process.env.TIE_KNOWLEDGE_FEATURES += ',assist'
+    await call('bob', 'knowledge/topics', { project }, 404)
+    const { terms } = await call('alice','knowledge/topics',{ project })
+    assert(terms.includes('windows') && terms.includes('git'))
+    assert(!terms.includes('sensitiveoutside') && !terms.includes('fixture'))
+    const assisted = { project, query: 'git windows', suggest: true }
+    const matches = await call('alice','knowledge/preview',assisted)
+    assert.equal(matches.items.length, 1)
+    await call('alice','knowledge/preview',{...assisted, query:'privateuserinput'},400)
+    await call('alice','knowledge/preview',{...assisted, query:'git /home/fixture'},400)
+    await call('alice','knowledge/preview',{...assisted, project:undefined,root:matches.items[0].id},400)
+  })
 
 test('project and condition groups restrict the Rust search before ranking and are checked again on redemption',
   { skip: !process.env.TIE_TEST_CLI, timeout: 90000 }, async t => {
@@ -255,10 +665,22 @@ test('conflicts consider the complete visible project, including private evidenc
     const { grantId } = await call('alice', 'knowledge/grants', { previewId, selected: [first], audience })
     const before = await read('bob')
     const negative = await create(true)
+    const checks = await call('alice', 'knowledge/review')
+    assert.equal(checks.items.length, 4)
+    assert(checks.items.every(i => i.reason === 'conflict' && i.projectId === project))
+    assert(!JSON.stringify(checks).includes('optional'))
+    assert.deepEqual((await call('bob', 'knowledge/review')).items, [])
     const conflicts = await read('alice')
     assert.equal(conflicts.items.length, 3)
     assert(conflicts.items.every(i => i.reviewState === 'conflict' && !i.deliverable && !i.verifiedAt))
     assert(!JSON.stringify(conflicts).includes(negative))
+    const explain = (who, expected) => call(who, 'knowledge/conflicts', { previewId: conflicts.previewId, pageId: first }, expected)
+    for (const other of ['bob', 'other']) await explain(other, 409)
+    const { sources } = await explain('alice')
+    assert.equal(sources.length, 2)
+    assert.equal(sources[1].id, negative)
+    assert.equal(sources[1].value, 'optional')
+    assert(!JSON.stringify(sources).includes('Different evidence'))
     await call('alice', 'knowledge/grants', { previewId: conflicts.previewId, selected: [first], audience }, 409)
     await call('other', 'knowledge/redeem', { grantId, audience }, 409)
     assert.deepEqual((await read('bob')).items, before.items)
@@ -272,9 +694,60 @@ test('conflicts consider the complete visible project, including private evidenc
     const { saveWorkspacePage, getWorkspacePage } = await import('../src/workspace-pages.js')
     saveWorkspacePage(team.id, { ...getWorkspacePage(team.id, negative), markdown: 'Correction' })
     assert.equal((await call('alice', proof(negative, 'private'))).state, 'changed')
+    await explain('alice', 409)
+    assert.deepEqual((await call('alice', 'knowledge/review')).items, [{ pageId: negative, projectId: project, reason: 'changed' }])
     assert((await read('alice')).items.every(i => i.reviewState === 'verified'))
     saveWorkspacePage(team.id, { ...getWorkspacePage(team.id, first), markdown: 'Updated Windows data' })
     assert.equal((await read('bob')).items.find(item => item.id === first).deliverable, false)
+  })
+
+test('on-demand lookup is limited to a redeemed selection, worker login and unchanged sources',
+  { skip: !process.env.TIE_TEST_CLI, timeout: 90000 }, async t => {
+    const { call, post, sessions, revokeSession, team } = await fixture(t)
+    const { pageId } = await post('alice')
+    await post('alice', randomUUID(), { title: 'Other', markdown: 'Windows other page' })
+    const audience = 'a'.repeat(64)
+    const choose = async () => {
+      const { previewId } = await call('alice', 'knowledge/preview', { query: 'Windows', root: pageId })
+      return { previewId, selected: [pageId], audience, lookup: true }
+    }
+    const selection = await choose()
+    assert.equal((await call('alice', 'knowledge/capabilities')).lookup, 0)
+    await call('alice', 'knowledge/grants', selection, 400)
+    process.env.TIE_KNOWLEDGE_FEATURES += ',lookup'
+    assert.equal((await call('alice', 'knowledge/capabilities')).lookup, 1)
+    const redeem = async input => {
+      const { grantId } = await call('alice', 'knowledge/grants', input)
+      const ticket = await call('other', 'knowledge/redeem', { grantId, audience })
+      assert.deepEqual(Object.keys(ticket).sort(), ['lookupId', 'version'])
+      await call('other', 'knowledge/redeem', { grantId, audience }, 409)
+      return { lookupId: ticket.lookupId, audience }
+    }
+    const token = await redeem(selection)
+    const read = (body, expected, who = 'other') => call(who, 'knowledge/lookup', body, expected)
+    await read(token, 409, 'alice')
+    await read(token, 409, 'bob')
+    await read({ ...token, audience: 'b'.repeat(64) }, 409)
+    await read({ ...token, query: 'Other' }, 400)
+    await read({ ...token, selected: [pageId] }, 400)
+    const concurrent = await Promise.all([1, 2].map(() => read(token, [200, 409])))
+    assert.equal(concurrent.filter(reply => reply.items?.length === 1).length, 1)
+    for (let i = 0; i < 2; i++) {
+      const { items } = await read(token)
+      assert.deepEqual(items.map(row => row.id), [pageId])
+      assert.match(items[0].excerpt, /Windows Git/)
+    }
+    await read(token, 409)
+    const stale = await redeem(await choose())
+    const { saveWorkspacePage, getWorkspacePage } = await import('../src/workspace-pages.js')
+    const page = getWorkspacePage(team.id, pageId)
+    saveWorkspacePage(team.id, { ...page, markdown: 'Windows updated' })
+    await read(stale, 409)
+    saveWorkspacePage(team.id, page)
+    await read(stale, 409)
+    const revoked = await redeem(await choose())
+    revokeSession(sessions.alice.refreshToken)
+    await read(revoked, 409)
   })
 
 test('real search and one-time delivery are bound to a private preview, project, recipient and live sessions',

@@ -100,7 +100,15 @@ export async function openSyncWorkspace(page: Page, options: { platform?: 'linux
           if (command === 'plugin:updater|check') return null
           if (command === 'load_backend_session') return !connected ? null : { endpoint, accessToken: 'fixture-access', refreshToken: '', accessExpiresAt: '', userId: user.id, email: user.email, name: user.name }
           if (command === 'load_workspace' || command === 'load_mobile_workspace') { control.loadCalls += 1; return snapshot }
-          if (command === 'save_page') { control.saveCalls += 1; snapshot.pages[0] = args.page as typeof snapshot.pages[number]; return args.page }
+          if (command === 'save_page') {
+            const draft = args.page as typeof snapshot.pages[number]
+            const index = snapshot.pages.findIndex(row => row.id === draft.id)
+            if (args.expectedUpdatedAt && snapshot.pages[index]?.updatedAt !== args.expectedUpdatedAt) throw new Error('页面已在其他设备更新')
+            control.saveCalls += 1
+            if (index < 0) snapshot.pages.push(draft)
+            else snapshot.pages[index] = draft
+            return draft
+          }
           if (command === 'resolve_backend_sync_conflict') {
             control.resolveCalls += 1
             if (control.failResolution) throw new Error('503 fixture service unavailable')

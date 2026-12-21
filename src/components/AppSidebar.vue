@@ -313,6 +313,7 @@ const syncDetail = computed(() => {
   }
   if (store.backendSyncMode === 'error') return '同步失败'
   if (store.syncConflictsCount) return `${store.syncConflictsCount} 个同步冲突`
+  if (store.linkedIssues) return store.linkedIssues + ' 个副本待核对'
   if (store.viewSyncConflicts.length) return `${store.viewSyncConflicts.length} 个视图待核对`
   return defaultSourceName.value
 })

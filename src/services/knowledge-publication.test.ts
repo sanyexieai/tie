@@ -32,6 +32,23 @@ it('refuses private content before connecting, and checks workspace capability b
   expect(publicationProblem(text.title, text.markdown)).toBe('')
 })
 
+it('only sends selected portable labels and asks separately before disclosing a device or account', async () => {
+  const request = vi.fn().mockResolvedValue(enabled)
+  for (const tags of [['op:run'], ['device:work'], ['account:name'], ['secret:example'], ['../file']]) {
+    await expect(publishText(profile, 'team', 'source', { ...text, tags }, noop, request)).rejects.toThrow()
+  }
+  expect(request).not.toHaveBeenCalled()
+  const raw = { ...text, includeDeviceValues: true, tags: ['project:Tie', 'device:work'], privateAlias: 'never-upload' }
+  const send = vi.fn(async (_: BackendProfile, path: string, init: RequestInit) => {
+    if (path.endsWith('/capabilities')) return enabled
+    const data = JSON.parse(String(init.body))
+    expect(data).toEqual({ ...text, tags: ['device:work', 'project:Tie'], includeDeviceValues: true, opId: expect.any(String) })
+    return { pageId: 'pg_published', status: 'saved', opId: data.opId }
+  })
+  await publishText(profile, 'team', 'source', raw, noop, send as never)
+  expect(send).toHaveBeenCalledTimes(2)
+})
+
 it('publishes reviewed text only and recovers a lost receipt without resubmitting', async () => {
   let opId = ''
   const wire: string[] = []

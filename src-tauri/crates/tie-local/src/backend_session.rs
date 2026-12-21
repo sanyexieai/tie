@@ -94,6 +94,65 @@ pub fn clear_session_at(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Cache only a recent desktop resolver status in app data. The scope changes
+/// upon refresh or logout. No executable path, account or token is serialized.
+pub fn record_git_probe(dir: &std::path::Path, visible: bool) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let Some(s) = read_session_at(dir)? else { return Ok(()); };
+    if s.user_id.is_empty() || s.access_token.is_empty() { return Ok(()); }
+    let subject = serde_json::to_vec(&(s.endpoint, s.user_id, s.access_token)).map_err(|e| e.to_string())?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
+    let receipt = serde_json::json!({
+        "version": 1, "observedAt": now.as_millis() as u64,
+        "scope": format!("{:x}", Sha256::digest(subject)),
+        "status": if visible { "visible" } else { "absent" },
+    });
+    let temp = dir.join(format!(".git-runtime-{}-{}.tmp", std::process::id(), now.as_nanos()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).map_err(|e| e.to_string())?;
+    let result = file.write_all(receipt.to_string().as_bytes());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temp, dir.join("git-runtime-observation.json")));
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result.map_err(|e| e.to_string())
+}
+
+#[test]
+fn git_receipt_is_opaque_and_expires_on_login_change() {
+    let dir = std::env::temp_dir().join(format!("tie-git-status-{}", crate::page::new_page_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("git-runtime-observation.json");
+    record_git_probe(&dir, false).unwrap();
+    assert!(!path.exists());
+    let mut user = BackendSession {
+        endpoint: "https://fixture.test".into(), user_id: "fixture-user".into(),
+        access_token: "fixture-access".into(), refresh_token: "fixture-refresh".into(),
+        access_expires_at: String::new(), name: String::new(), email: String::new(),
+    };
+    write_session_at(&dir, &user).unwrap();
+    record_git_probe(&dir, true).unwrap();
+    let read = || -> serde_json::Value {
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("fixture"));
+        serde_json::from_str(&text).unwrap()
+    };
+    let first = read();
+    assert_eq!(first["status"], "visible");
+    user.access_token = "next-token".into();
+    write_session_at(&dir, &user).unwrap();
+    record_git_probe(&dir, false).unwrap();
+    assert_eq!(read()["status"], "absent");
+    assert_ne!(first["scope"], read()["scope"]);
+    let _ = fs::remove_dir_all(dir);
+}
+
 pub fn write_session(session: &BackendSession) -> Result<(), String> {
     write_session_at(&app_data_dir()?, session)
 }

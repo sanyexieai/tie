@@ -326,7 +326,13 @@ function formatSyncedAt(value: string | null) {
 }
 
 function sourceDetail(source: StorageSource) {
-  if (isPrivateSourceId(source.id)) return '仅此设备和当前账号可见，不通过 Git 或服务器同步'
+  if (isPrivateSourceId(source.id)) {
+    const links = store.pages.filter(p => !p.deletedAt && p.storageSourceId === source.id && store.linkedStatus(p))
+    const issues = links.filter(p => ['conflict', 'error'].includes(store.publicationStates[p.id]?.state ?? '')).length
+    return links.length ? '原件仅在本机 · 已关联 ' + links.length + ' 个云端副本' +
+      (issues ? ' · ' + issues + ' 个待核对，请打开「维度与标签 → 待整理」' : '') :
+      '仅此设备和当前账号可见。单页可另行发布副本。'
+  }
   if (bindings.value[source.id] === 'legacy') return '旧目录需要确认原工作区和账号，已暂停同步'
   if (bindings.value[source.id] === 'unbound') return '尚未绑定个人库，保存在本地'
   if (bindings.value[source.id] === 'paused') return '账号、工作区或服务器不匹配，已暂停同步'

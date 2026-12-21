@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { reviewDeviceLines } from '@/services/knowledge-safety'
 import { isPrivateSourceId } from '@/services/storage-identity'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -265,7 +266,73 @@ function composeStoredMarkdown(cleanTitle: string, body: string) {
   return headingInFile.value ? `# ${cleanTitle}\n\n${body}` : body
 }
 
+// A subscribed workspace can be temporarily offline. Hold the entire
+// editor draft before it enters the file adapter or any later sync queue.
+const approval = ref('')
+const reviewing = ref(false)
+const splitBusy = ref(false)
+const splitStatus = ref('')
+const privateTarget = computed(() => store.allSources.find(source => isPrivateSourceId(source.id)
+  && source.kind === 'local' && !source.temporary && source.available !== false))
+const writeReview = computed(() => {
+  const original = activePage.value
+  if (!original || locked.value || readonlyPage.value || !hasPendingChanges.value || blockSourceDirty.value) return null
+  const page = draft()
+  if (!page || page.id !== original.id) return null
+  const meta = reviewDeviceLines([original.title, ...original.tags].join('\n'), [page.title, ...page.tags].join('\n'))
+  // A protected session encrypts the body before storage. Never copy its
+  // plaintext into the review state, split preview or approval key. Title
+  // and tags remain plaintext and follow the ordinary disclosure policy.
+  const body = props.session ? { selected: [], remaining: '', blocked: false }
+    : reviewDeviceLines(headingInFile.value ? original.markdown.replace(/^# .*(?:\r?\n){0,2}/, '') : original.markdown, bodyMarkdown.value)
+  const blocked = meta.blocked || body.blocked
+  const ids = pageSourceIds(original)
+  const synced = !deviceOnly.value && !rawActiveSource.value?.temporary && ids.some(id =>
+    isCloudStorageSourceId(id) || store.isCollabSourceId(id) || backendService.workspaceMapping(id) || backend.connected)
+  if (!blocked && (!synced || (!meta.selected.length && !body.selected.length))) return null
+  const key = JSON.stringify([original.id, original.updatedAt, ids, backend.profile.endpoint, backend.profile.user?.id, page.title, page.tags, props.session ? null : page.markdown])
+  if (!blocked && approval.value === key) return null
+  const names = store.allSources.filter(s => ids.includes(s.id)).map(s => s.name)
+  const audience = ids.some(id => store.isTeamSourceId(id)) ? '团队库成员' :
+    ids.some(id => store.isSharedSourceId(id)) ? '共享页面的读者' : '该页的读者与其他同步设备'
+  const split = !meta.selected.length && !props.session && privateTarget.value && !hasContentConflict.value
+  return { key, blocked, names, audience, lines: [...meta.selected, ...body.selected], remaining: body.remaining,
+    excerpt: body.selected.join('\n'), destination: split ? privateTarget.value : null }
+})
+async function approveDeviceValues() {
+  const request = writeReview.value
+  if (!request || request.blocked || splitBusy.value) return
+  approval.value = request.key
+  reviewing.value = false
+  if (!hasContentConflict.value) await saveNow()
+}
+async function splitDeviceValues() {
+  const request = writeReview.value
+  if (!request?.destination || request.blocked || splitBusy.value || !reviewing.value) return
+  splitBusy.value = true
+  splitStatus.value = ''
+  const id = activePage.value?.id
+  try {
+    await store.saveDeviceExcerpt(request.destination.id, request.excerpt)
+    if (disposed || id !== activePage.value?.id) return
+    if (writeReview.value?.key !== request.key) {
+      splitStatus.value = '本机记录已保存。编辑内容已变，原稿未自动改动。'
+      return
+    }
+    bodyMarkdown.value = request.remaining
+    reviewing.value = false
+    splitStatus.value = '已保存本机记录，余下正文按原工作区的保存状态显示。'
+    onInput()
+    await saveNow()
+  } catch (reason) {
+    if (id === activePage.value?.id) splitStatus.value = saveFailureMessage(reason)
+  } finally { splitBusy.value = false }
+}
+
 function loadActivePage() {
+  approval.value = ''
+  reviewing.value = false
+  splitStatus.value = ''
   const page = activePage.value
   loadedPage = page ? { ...page, tags: [...page.tags] } : null
   const markdown = page?.markdown ?? ''
@@ -367,7 +434,7 @@ async function flushAutoSave() {
       const revision = changeRevision
       // 紧挨写入前再取草稿，避免手动保存之后仍用旧快照回写。
       const page = draft()
-      if (!page) break
+      if (!page || writeReview.value) break
       try {
         await persistDocument(page)
         if (!disposed && loadedPage?.id === page.id) {
@@ -437,6 +504,7 @@ async function persistDocument(page: Page) {
 }
 
 function onInput() {
+  approval.value = ''
   const page = draft()
   if (!page) return
   const current = activePage.value
@@ -493,7 +561,7 @@ async function reloadRemotePage() {
 async function forceOverwriteRemote() {
   if (!(richEditor.value?.flushSource?.({ close: false }) ?? true)) return
   const page = draft()
-  if (!page) return
+  if (!page || writeReview.value) return
   if (!conflictConfirm(`将用本地草稿覆盖${remoteConflictLabel.value}版本，其他设备上的修改会丢失。是否继续？`)) return
   cancelAutoSave()
   try {
@@ -1081,6 +1149,31 @@ defineExpose({ saveNow })
       <div class="save-state" :inert="locked || protectionBusy"><button v-if="session && !locked" type="button" class="history-button" aria-label="锁定页面" title="锁定页面" @click="lockDocument"><LockKeyhole :size="14" /></button><div v-if="activeSource" class="document-source-badge" :class="activeSource.kind"><span class="source-select-trigger is-label" :title="workspaceBadgeTitle">{{ sourceShortLabel(activeSource.name) }}</span></div><span class="save-dot" :class="{ saving: store.saving, pending: status === '未同步', synced: status === '已同步', conflict: status === '冲突', local: status === '本地' || status === '云端', error: Boolean(saveError) }" :title="statusTitle"></span><span v-if="status !== '已同步' && status !== '未同步' && status !== '冲突'" :title="statusTitle">{{ status }}</span><button v-if="hasRemoteConflict" class="save-retry-button" :disabled="conflictLoading"  :title="hasProtectionConflict ? '处理页面保护状态' : '查看本地草稿与远程当前版本'" @click="loadConflictPreview">{{ conflictLoading ? '读取中…' : hasProtectionConflict ? '处理保护状态' : '查看差异' }}</button><button v-else-if="saveError" class="save-retry-button" :disabled="store.saving" :title="saveError || '重新尝试保存当前页面'" @click="saveNow">重试</button> <button class="history-button" :disabled="refreshing" title="从工作区刷新当前页面（Ctrl/Cmd + R）" @click="refreshCurrentPage">↻</button><button v-if="isDesktop && !isBackendRemoteSourceId(activeSource?.id ?? '')" class="history-button" title="在文件管理器中定位当前 Markdown 文件" @click="revealPageFile">⌖</button><button class="history-button" title="页面版本历史" @click="openHistory">◷</button><button v-if="!isDesktop" class="copy-link-button" title="导入 .tiez" @click="store.importTiezBrowser()">导入</button><button v-if="!isDesktop" class="copy-link-button" title="导出当前工作区为 .tiez" @click="store.exportTiezBrowser()">.tiez</button><button class="copy-link-button" title="导出 .tie，以当前页面为根" @click="exportTie">⇩</button><button v-if="isDesktop" class="copy-link-button" title="导出此页及引用（闭包）" @click="exportPageClosure">⇪</button><button class="copy-link-button" title="复制 Markdown 页面链接" @click="copyPageLink">↗</button><button class="favorite-button" :class="{ active: isFavorite }" :title="isFavorite ? '取消收藏页面' : '收藏页面'" @click="store.toggleFavorite(activePage.id)">{{ isFavorite ? '★' : '☆' }}</button></div>
       <PageProtectionControl v-if="protectionPage" ref="protectionControl" :page="protectionPage" :prepare="saveNow" :locked="locked" @busy="protectionBusy = $event" />
     </header>
+    <section v-if="writeReview || splitStatus" class="knowledge-write-notice" aria-label="核对写入范围">
+      <p v-if="splitStatus" role="status">{{ splitStatus }} <button type="button" @click="splitStatus = ''">知道了</button></p>
+      <template v-if="writeReview">
+        <strong v-if="writeReview.blocked" role="alert">疑似包含凭据，已暂停保存。请移除密码、密钥或令牌。</strong>
+        <template v-else>
+          <strong>新内容含有设备路径或地址，已暂停保存。</strong>
+          <span>保存到「{{ writeReview.names.join('、') }}」后，{{ writeReview.audience }}可能看到这些内容。</span>
+          <div class="knowledge-write-choices">
+            <button type="button" :disabled="splitBusy" @click="reviewing = !reviewing">{{ reviewing ? '收起预览' : '查看并拆分' }}</button>
+            <button type="button" :disabled="splitBusy" @click="approveDeviceValues">确认在当前工作区保留设备信息</button>
+          </div>
+          <div v-if="reviewing">
+            <b>含设备值的新增或修改行</b>
+            <pre>{{ writeReview.lines.join('\n') }}</pre>
+            <template v-if="writeReview.destination">
+              <b>原页将保留的正文</b>
+              <pre>{{ writeReview.remaining || '（空正文）' }}</pre>
+              <p>先把上面的设备信息单独保存到「{{ writeReview.destination.name }}」，核对成功后再保存原页。标题、标签和既有历史不变。</p>
+              <button type="button" :disabled="splitBusy" @click="splitDeviceValues">{{ splitBusy ? '正在核对本机记录…' : '分开保存两份' }}</button>
+            </template>
+            <span v-else>请手动调整内容，或确认保留在当前工作区。自动拆分需要可用的本地工作区，且仅支持正文。</span>
+          </div>
+        </template>
+      </template>
+    </section>
     <aside v-if="showingHistory" class="history-popover">
       <div class="history-popover-heading"><strong>页面历史</strong><button aria-label="关闭页面历史" @click="showingHistory = false">×</button></div>
       <p v-if="historyLoading" class="muted">正在读取历史版本…</p>
@@ -1172,3 +1265,20 @@ defineExpose({ saveNow })
     </div>
   </main>
 </template>
+
+<style scoped>
+.knowledge-write-notice {
+  flex: 0 1 auto; max-height: 42%; overflow: auto; padding: 10px 18px; line-height: 1.55;
+  font-size: 13px; background: color-mix(in srgb, #d39212 11%, var(--bg-main));
+  border-block-end: 1px solid var(--border); overflow-wrap: anywhere;
+}
+.knowledge-write-notice p { margin: 4px 0; }
+.knowledge-write-notice strong { margin-inline-end: 8px; }
+.knowledge-write-notice pre {
+  white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 10px;
+  padding: 8px; border-radius: 6px; background: var(--bg-main);
+}
+.knowledge-write-choices { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+.knowledge-write-notice button { border: 1px solid var(--border); padding: 5px 10px; border-radius: 6px; background: var(--bg-main); color: inherit; }
+.knowledge-write-notice button:hover { text-decoration: underline; }
+</style>

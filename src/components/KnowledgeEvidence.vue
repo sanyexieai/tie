@@ -12,6 +12,7 @@ interface Term { field: string; op: 'eq'; value: string }
 interface Evidence {
   version: number; revision: string; visibility: Visibility; contentDigest: string; pageUpdatedAt: string
   key: string; value: string; state: string; evidence: string; appliesTo: Term[][]
+  transfer?: string[]; transferOptions?: string[]; requirements?: string[]
   validUntil: string | null; verifiedAt: string | null; canEdit: boolean; canVerify: boolean
 }
 const fields = new Map([
@@ -83,6 +84,9 @@ async function request(action?: Action) {
       }
       options = { method: 'PATCH', headers: { 'If-Match': JSON.stringify(current.revision) },
         body: JSON.stringify({ key, value, appliesTo, state: action, evidence,
+          ...(current.requirements ? { requirements: current.requirements } : {}),
+          ...(current.transferOptions?.length ? { transfer: action === 'verified'
+            ? current.requirements?.length ? [] : current.transfer?.filter(v => current.transferOptions?.includes(v)) ?? [] : [] } : {}),
           validUntil: expires > Date.now() ? new Date(expires).toISOString() : null }) }
     }
     const data = await backendRequest<Evidence>(profile, path.value, options)
@@ -161,6 +165,23 @@ function remove(group: Term[], index: number) {
         </div>
         <label>核实依据 <input v-model="record.evidence" maxlength="300" placeholder="例如 已在测试环境复查" /></label>
         <label>有效至 <input v-model="until" type="datetime-local" /></label>
+        <div v-if="record.requirements">
+          <strong>使用前需在目标设备核对</strong>
+          <label><input v-model="record.requirements" type="checkbox" value="project.root.status" /> 项目目录是否匹配</label>
+          <label><input v-model="record.requirements" type="checkbox" value="sync.git.status" /> Tie 进程能否使用 Git</label>
+          <p>勾选只添加检查清单。实际检查仍需授权，未取得目标回执时显示为未核实。</p>
+          <p v-if="record.requirements.length">保存后不再允许向群聊或其他账号的模型转交此条。</p>
+        </div>
+        <div v-if="record.transferOptions?.length && record.transfer && !record.requirements?.length">
+          <strong>允许读者转交本版摘录</strong>
+          <label v-if="record.transferOptions.includes('consult')">
+            <input v-model="record.transfer" type="checkbox" value="consult" /> 可经逐次确认交给其他账号提供的模型
+          </label>
+          <label v-if="record.transferOptions.includes('group')">
+            <input v-model="record.transfer" type="checkbox" value="group" /> 可向同一团队库内已授权的群成员展示
+          </label>
+          <p>点击“确认已核实”后生效。取消勾选并重新核实可停止后续转交，已读副本仍可能保留。</p>
+        </div>
         <div class="line">
           <button type="button" @click="request('draft')">保存为待核实</button>
           <button v-if="record.canVerify" type="button" @click="request('verified')">确认已核实</button>

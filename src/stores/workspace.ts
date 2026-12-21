@@ -4,10 +4,14 @@ import { backendService, backendWorkspaceSource, isBackendRemoteSourceId, isBack
 import { backendSyncScope, changedManifestIds, holdBrowserManifest, rememberBrowserManifest, rememberedBrowserManifest, removedManifestIds, type LocalSyncVersions } from '@/services/backend-sync'
 import { invalidateRegisteredFiles } from '@/services/files'
 import { mergePageSourceIds, mergePagesById, normalizePageSources, pageBoundToSource, pageContentEqual, pageSourceIds, pageWriteEqual, prunePageSources, remapPageSourceIds, withPageSources } from '@/services/page-sources'
+import { connectPublication, linkedCopy, synchronizePublication, type LinkResult, type Resolution } from '@/services/knowledge-links'
+import { sameText, type TextPair } from '@/services/knowledge-merge'
+import type { PublicationReceipt } from '@/services/knowledge-publication'
 import { reconcileSaveAgainstRemote } from '@/services/save-reconcile'
 import { isLocalWinningConflict } from '@/services/storage/sync-merge'
 import { loadLocalS3Providers, loadS3ProviderMetadata, refreshS3Providers, s3StorageSource, takeS3SourceIdRemap, buildS3SourceIdHealingRemap } from '@/services/s3'
 import { captureStartupPages, mergeStartupPages, pageChangedSinceStartup } from '@/services/startup-pages'
+import { containsCredential } from '@/services/knowledge-safety'
 import { isPrivateSourceId, isCloudStorageSourceId, isLocalStorageSourceId, isTemporaryStorageSourceId } from '@/services/storage-identity'
 import { dedupeStorageSources, isWorkspaceFileSource, uniqueSourceIds } from '@/services/storage-sources'
 import { sourceStatusStore, syncQueue, storageRegistry } from '@/services/storage'
@@ -166,6 +170,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   watch(protectionAccountKey, (_, previous) => {
     const fromGuest = !JSON.parse(previous)[2]
     accountEpoch++
+    publicationStates.value = {}
     for (const holds of pagesChangingProtection.values()) for (const release of holds) release()
     pagesChangingProtection.clear()
     if (backendSyncTimer) window.clearTimeout(backendSyncTimer)
@@ -840,6 +845,72 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return saved
   }
 
+  const publicationStates = ref<Record<string, { state: string; message: string }>>({})
+  const syncingPublications = new Set<string>()
+
+  function linkedStatus(page: Page) {
+    if (!isPrivateSourceId(page.storageSourceId)) return null
+    try { return linkedCopy(backend.profile, page) } catch { return null }
+  }
+
+  async function syncPublication(id: string, options: {
+    activation?: { workspaceId: string; receipt: PublicationReceipt }; resolution?: Resolution; inspect?: boolean
+  } = {}): Promise<LinkResult> {
+    const epoch = accountEpoch
+    const profile = { ...backend.profile }
+    const source = pages.value.find(p => p.id === id)
+    if (!source || !isPrivateSourceId(source.storageSourceId) || syncingPublications.has(id))
+      throw new Error('当前原件不可用或正在同步')
+    const initial = { ...source }
+    let expected = initial
+    const check = () => {
+      const current = pages.value.find(p => p.id === id)
+      if (epoch !== accountEpoch || !backend.connected || !current || current.deletedAt || pageChangedSinceStartup(current, expected) ||
+          pagesChangingProtection.has(id) || activePageId.value === id && editorHasUnsavedChanges?.())
+        throw new Error('账号或本地原件有变化，请保存后核对')
+    }
+    const run = { profile, page: initial, check, apply: async (text: TextPair) => {
+      check()
+      await persist({ ...initial, ...text }, { onlyIfUnchanged: initial, sync: false, guard: check })
+      const saved = pages.value.find(p => p.id === id)
+      if (!saved || saved.storageSourceId !== initial.storageSourceId || !sameText(saved, text)) throw new Error('本地写入未确认')
+      expected = { ...saved }
+    } }
+    syncingPublications.add(id)
+    try {
+      check()
+      const result = options.activation
+        ? await connectPublication(run, options.activation.workspaceId, options.activation.receipt)
+        : await synchronizePublication(run, options.resolution, options.inspect)
+      check()
+      if (result.state !== 'review') publicationStates.value[id] = {
+        state: result.state, message: result.state === 'conflict' ? '两边修改重叠，请对照处理' : result.state === 'paused' ? '已暂停' :
+          result.action === 'merge' ? '已合并两侧修改' : result.action === 'pull' ? '已接收云端修改' : result.action === 'push' ? '已送达云端' : '已同步',
+      }
+      return result
+    } catch (error) {
+      if (accountEpoch === epoch) publicationStates.value[id] = { state: 'error', message: error instanceof Error ? error.message : '暂时无法同步' }
+      throw error
+    } finally { syncingPublications.delete(id) }
+  }
+
+  async function syncLinkedPublications(epoch: number) {
+    for (const page of [...pages.value]) {
+      if (epoch !== accountEpoch) break
+      if (page.deletedAt || !isPrivateSourceId(page.storageSourceId)) continue
+      const link = linkedStatus(page)
+      if (!link || link.paused || syncingPublications.has(page.id)) continue
+      if (!backend.workspaces.some(w => w.id === link.workspaceId)) {
+        publicationStates.value[page.id] = { state: 'error', message: '原目标库不可用，请核对成员权限或解除关联' }
+        continue
+      }
+      await syncPublication(page.id).catch(() => { /* each page keeps its own visible status */ })
+    }
+  }
+
+  const linkedIssues = computed(() => pages.value.filter(p => !p.deletedAt &&
+    ['conflict', 'error'].includes(publicationStates.value[p.id]?.state ?? '') && linkedStatus(p) && !linkedStatus(p)?.paused).length)
+
   function syncBackendNow(options?: { quiet?: boolean }): Promise<{ pushed: number; pulled: number; conflicts: string[] }> {
     if (backendSyncFlight) return backendSyncFlight
     const epoch = accountEpoch
@@ -995,6 +1066,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const workspaces = await backendService.listWorkspaces(profile)
       if (!currentAccount()) return empty
       backend.workspaces = workspaces
+      await syncLinkedPublications(epoch)
+      if (!currentAccount()) return empty
       void refreshTeamPages().catch((error) => { console.warn('团队库刷新失败', error) })
       const target = pickPersonalWorkspace(workspaces)
       if (!target) return empty
@@ -1817,6 +1890,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return true
   }
 
+  async function saveDeviceExcerpt(sourceId: string, excerpt: string) {
+    const epoch = accountEpoch
+    const valid = () => epoch === accountEpoch && isPrivateSourceId(sourceId) && allSources.value.some(
+      source => source.id === sourceId && source.available !== false && !source.temporary && source.kind === 'local')
+    if (!valid() || !excerpt.trim() || containsCredential(excerpt)) throw new Error('请检查本地工作区及内容')
+    const title = '设备记录 ' + new Date().toLocaleString('zh-CN', { hour12: false })
+    const markdown = '# ' + title + '\n\n' + excerpt
+    const page = await workspaceService.createPage(null, sourceId, { title, markdown })
+    if (!valid() || page.storageSourceId !== sourceId) throw new Error('本地身份已变化，请在原工作区核对')
+    const saved = await workspaceService.readLatestPage(page)
+    if (!valid() || saved?.storageSourceId !== sourceId || saved.markdown !== markdown) {
+      throw new Error('请核对本机记录，未改动原稿')
+    }
+    pages.value = mergePagesById([...pages.value, saved])
+    return saved.id
+  }
+
   async function createEncryptedPage(title: string, markdown: string, sourceId: string) {
     if (!isEncryptedMarkdown(markdown)) throw new Error('加密页面只能保存密文')
     if (!allSources.value.some((source) => source.id === sourceId && !source.temporary)) throw new Error('请先选择一个正式工作区')
@@ -2017,7 +2107,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   /** 同一页面的保存串行化，避免自动保存重叠时误用旧 expectedUpdatedAt。 */
   const persistChains = new Map<PageId, Promise<void>>()
 
-  async function persist(page: Page, options?: { force?: boolean; restore?: boolean; sync?: boolean; onlyIfUnchanged?: Page }) {
+  async function persist(page: Page, options?: { force?: boolean; restore?: boolean; sync?: boolean; onlyIfUnchanged?: Page; guard?: () => void }) {
+    const epoch = accountEpoch
     const prior = persistChains.get(page.id) ?? Promise.resolve()
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
@@ -2026,10 +2117,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     await prior.catch(() => undefined)
     saving.value = true
     try {
+      if (epoch !== accountEpoch) throw new Error('保存前账号已变化，请先核对原账号')
       if (options?.onlyIfUnchanged) {
         const current = pages.value.find((item) => item.id === page.id)
         if (!current || pageChangedSinceStartup(current, options.onlyIfUnchanged)) return
       }
+      options?.guard?.()
       await persistUnlocked(page, options)
     } finally {
       saving.value = false
@@ -2071,7 +2164,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  async function persistUnlocked(page: Page, options?: { force?: boolean; restore?: boolean; sync?: boolean }) {
+  async function persistUnlocked(page: Page, options?: { force?: boolean; restore?: boolean; sync?: boolean; guard?: () => void }) {
+    const epoch = accountEpoch
+    const sameAccount = () => {
+      if (epoch !== accountEpoch) throw new Error('保存期间账号发生变化，请在原账号下核对')
+    }
     const previous = pages.value.find((item) => item.id === page.id)
     if (previous && isEncryptedMarkdown(previous.markdown) && !isEncryptedMarkdown(page.markdown)) throw new Error('加密页面不能保存为普通明文')
     // Re-check after acquiring the per-page save lock: queued editor drafts
@@ -2089,7 +2186,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const draft = { ...contentDraft, updatedAt: new Date().toISOString() }
     let expectedUpdatedAt = options?.force ? undefined : previous?.updatedAt
     let forceWrite = Boolean(options?.force)
-    const localOnly = !temporary && pageIsLocalOnly(previous ?? draft) && !backendConflictIds.has(page.id)
+    const localOnly = !options?.guard && !linkedStatus(previous ?? draft) && !temporary && pageIsLocalOnly(previous ?? draft) && !backendConflictIds.has(page.id)
     const conflictMessage = temporary
       ? '页面文件已在磁盘上被修改，请重新载入后再保存'
       : '页面已在其他设备更新，请重新载入后再保存'
@@ -2112,6 +2209,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     if (!forceWrite && previous) {
       const latest = await workspaceService.readLatestPage(previous).catch(() => null)
+      sameAccount()
+      if (options?.guard && (!latest || !pageWriteEqual(previous, latest) || latest.updatedAt !== previous.updatedAt)) throw new Error('原件已被外部修改，请刷新页面')
       if (latest) {
         const result = reconcileSaveAgainstRemote(previous, draft, latest)
         if (result.action === 'skip') {
@@ -2141,31 +2240,51 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     if (!forceWrite && backendConflictIds.has(page.id) && syncConflicts.value.get(page.id)?.kind !== 'protection') throw new Error(conflictMessage)
     try {
+      options?.guard?.()
       const saved = await workspaceService.savePage(
         draft,
         { expectedUpdatedAt, force: forceWrite },
       )
+      // The browser demo store and standalone files survive sign-in and
+      // do not belong to an account. Reflect a completed file write only
+      // on the retained, unchanged page. Never schedule sync or restore a
+      // private page or an unlock permission from an old session.
+      if (epoch !== accountEpoch && previous && saved.storageSourceId === previous.storageSourceId &&
+          pageSourceIds(saved).every(id => id === 'source-demo-local' || isTemporaryStorageSourceId(id))) {
+        const retained = pages.value.findIndex(p => p.id === previous.id && p.storageSourceId === previous.storageSourceId &&
+          !pageChangedSinceStartup(p, previous))
+        if (retained >= 0) { pages.value[retained] = saved; return }
+      }
+      sameAccount()
+      options?.guard?.()
       const index = pages.value.findIndex((item) => item.id === saved.id)
       if (index === -1) pages.value.push(saved)
       else pages.value[index] = saved
       clearLocalSaveConflict(saved.id)
-      if (options?.sync !== false && !isTemporaryStorageSourceId(saved.storageSourceId) && !isPrivateSourceId(saved.storageSourceId)) scheduleBackendSync()
-      if (previous && previous.title !== saved.title) {
+      if (options?.sync !== false && !isTemporaryStorageSourceId(saved.storageSourceId)) {
+        const link = linkedStatus(saved)
+        if (link && !link.paused) publicationStates.value[saved.id] = { state: 'pending', message: '本机已保存，副本待同步' }
+        if (!isPrivateSourceId(saved.storageSourceId) || link && !link.paused) scheduleBackendSync()
+      }
+      if (!options?.guard && previous && previous.title !== saved.title) {
         const linkPattern = pageLinkPattern(saved.id)
         const targetUrl = `tie://page/${saved.id}`
-        const updates = pages.value.filter((item) => item.id !== saved.id && !item.deletedAt && item.markdown.includes(targetUrl)).map((item) => ({ ...item, markdown: item.markdown.replace(linkPattern, markdownLink(saved.title, saved.id)), updatedAt: new Date().toISOString() }))
+        const updates = pages.value.filter((item) => item.id !== saved.id && !item.deletedAt && isPrivateSourceId(item.storageSourceId) === isPrivateSourceId(saved.storageSourceId) && item.markdown.includes(targetUrl)).map((item) => ({ ...item, markdown: item.markdown.replace(linkPattern, markdownLink(saved.title, saved.id)), updatedAt: new Date().toISOString() }))
         if (updates.length) {
           const savedLinks = await Promise.all(updates.map((item) => workspaceService.savePage(item, { force: forceWrite })))
+          sameAccount()
           pages.value = pages.value.map((item) => savedLinks.find((candidate) => candidate.id === item.id) ?? item)
         }
       }
     } catch (error) {
+      sameAccount()
       if (!forceWrite && previous && error instanceof Error && (
         error.message.includes('其他设备')
         || error.message.includes('其他程序')
         || error.message.includes('磁盘上')
       )) {
         const latest = await workspaceService.readLatestPage(previous).catch(() => null)
+        sameAccount()
         if (latest && pageContentEqual(latest, draft)) {
           adoptRemotePage(latest, previous)
           clearLocalSaveConflict(latest.id)
@@ -2174,6 +2293,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (localOnly && !backendConflictIds.has(page.id)) {
           // 乐观锁失败：纯本地直接强制覆盖，不再登记「远端冲突」。
           const saved = await workspaceService.savePage(draft, { force: true })
+          sameAccount()
           const index = pages.value.findIndex((item) => item.id === saved.id)
           if (index === -1) pages.value.push(saved)
           else pages.value[index] = saved
@@ -2735,7 +2855,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       .slice(0, 8)
   }
 
-  return { canEditView, pageSelectionMode, selectedPageIds, viewPickerPageIds, viewPickerTargetId, viewNotice, viewError, viewSyncConflicts, lastViewExclusion, treeCollapsedPageIds, clearPageSelection, togglePageSelection, openViewPicker, openViewPagePicker, createViewFromPages, addPagesToView, excludePagesFromView, undoViewExclusion, restoreViewPages, pinPagesInView, unpinPagesInView, locatePageInWorkspace, viewNote, pageOriginPath, createPageInView, workspace, allSources, pages, activePageId, activePage, treeRevealRequest, revealActivePageInTree, defaultStorageSourceId, activeStorageSourceId, skillsWorkspaceSource, storageSourceOrder, pendingSyncCount, syncConflictsCount, syncConflictPages, registerEditorSaveHandler, holdPageForProtectionChange, sourceRuntimeStatus, syncConflicts, pageHasPendingRemoteSave, pageBackendSync, saving, reloading, initialized, initializationStage, backgroundStarted, tree, trashedPages, trashNotice, dismissTrashNotice, showingTrash, showingSearch, showingTags, showingGraph, showingRecent, showingFavorites, showingSkills, showingEncryptedDraft, encryptedDraftSourceId, showingSkillManager, activeSkillId, activeSkill, skillConnections, skillsLoading, showingCommandPalette, selectedTag, tagStorageSourceId, tagIndex, dimensionPages, taggedPages, searchQuery, searchStorageSourceId, commandQuery, outlineScrollTarget, outlineScrollRequest, searchResults, searchHistory, searchOutsideView, searchPagesByTitle, recordSearchOpen, removeSearchHistoryQuery, clearSearchHistory, views, activeViewId, activeView, viewMembers, pageInActiveView, setActiveView, createViewFromPage, renameActiveView, addViewAnchor, removeViewAnchor, setActiveViewScope, saveViewChanges, toggleViewMembership, deleteViewById, deleteActiveView, refreshViews, links, favoritePageIds, favoritePages, recentPageIds, recentPages, collapsedPageIds, spellcheckEnabled, sourceMode, liveMarkdownEnabled, skillsSectionCollapsed, viewsSectionCollapsed, initialize, initializeBackground, reloadWorkspace, teamSources, isTeamSourceId, teamRole, canEditSource, refreshTeamPages, copyPageTree, publicationPage, sharedSources, isSharedSourceId, isCollabSourceId, canEditPage, pageRole, isSharedRoot, shareList, openSharedPage, syncBackendSources, syncBackendNow, scheduleBackendSync, backendSyncMode, backendSyncRunning, backendSyncProgress, backendSyncLastCompletedAt, syncSource, syncRemoteSources, flushOfflineQueue, addStorageSource, openTieEntry, importTiez, packCurrentSourceTiez, importTiezBrowser, exportTiezBrowser, importMarkdownFiles, openFromFiles, removeStorageSource, renameStorageSource, renameWorkspace, canMoveStorageSource, moveStorageSource, reorderStorageSource, scrollToOutlineHeading, createPage, openEncryptedPage, createEncryptedPage, createChildPage, createChildFromText, createLinkedPage, duplicatePage, renamePage, linkUnlinkedMention, unlinkPageReference, persist, transferPage, canTransferPageTo, transferHistoryNotice, listPageRevisions, readPageRevision, restorePageRevision, exportPageMarkdown, readLatestPage, refreshPage, clearSyncConflict, adoptRemotePage, resolveConflictOverwriteLocal, resolveConflictLoadRemote, trashPage, restorePage, permanentlyDeletePage, emptyTrash, renameTag, deleteTag, movePage, reorderPage, toggleFavorite, toggleSpellcheck, toggleSourceMode, toggleLiveMarkdown, toggleSkillsSectionCollapsed, toggleViewsSectionCollapsed, togglePageCollapsed, expandPage, expandPageAncestors, openPage, openMobileHome, openTrash, openSearch, openTags, openGraph, openRecent, openFavorites, openSkills, openSkillManager, selectSkill, refreshSkills, connectScannedSkill, disconnectManagedSkill, openCommandPalette, closeCommandPalette, outgoingLinks, backlinks, unlinkedMentions }
+  return { canEditView, pageSelectionMode, selectedPageIds, viewPickerPageIds, viewPickerTargetId, viewNotice, viewError, viewSyncConflicts, lastViewExclusion, treeCollapsedPageIds, clearPageSelection, togglePageSelection, openViewPicker, openViewPagePicker, createViewFromPages, addPagesToView, excludePagesFromView, undoViewExclusion, restoreViewPages, pinPagesInView, unpinPagesInView, locatePageInWorkspace, viewNote, pageOriginPath, createPageInView, workspace, allSources, pages, activePageId, activePage, treeRevealRequest, revealActivePageInTree, defaultStorageSourceId, activeStorageSourceId, skillsWorkspaceSource, storageSourceOrder, pendingSyncCount, syncConflictsCount, syncConflictPages, registerEditorSaveHandler, holdPageForProtectionChange, sourceRuntimeStatus, syncConflicts, pageHasPendingRemoteSave, pageBackendSync, saving, reloading, initialized, initializationStage, backgroundStarted, tree, trashedPages, trashNotice, dismissTrashNotice, showingTrash, showingSearch, showingTags, showingGraph, showingRecent, showingFavorites, showingSkills, showingEncryptedDraft, encryptedDraftSourceId, showingSkillManager, activeSkillId, activeSkill, skillConnections, skillsLoading, showingCommandPalette, selectedTag, tagStorageSourceId, tagIndex, dimensionPages, taggedPages, searchQuery, searchStorageSourceId, commandQuery, outlineScrollTarget, outlineScrollRequest, searchResults, searchHistory, searchOutsideView, searchPagesByTitle, recordSearchOpen, removeSearchHistoryQuery, clearSearchHistory, views, activeViewId, activeView, viewMembers, pageInActiveView, setActiveView, createViewFromPage, renameActiveView, addViewAnchor, removeViewAnchor, setActiveViewScope, saveViewChanges, toggleViewMembership, deleteViewById, deleteActiveView, refreshViews, links, favoritePageIds, favoritePages, recentPageIds, recentPages, collapsedPageIds, spellcheckEnabled, sourceMode, liveMarkdownEnabled, skillsSectionCollapsed, viewsSectionCollapsed, initialize, initializeBackground, reloadWorkspace, teamSources, isTeamSourceId, teamRole, canEditSource, refreshTeamPages, copyPageTree, publicationPage, publicationStates, linkedIssues, syncPublication, linkedStatus, sharedSources, isSharedSourceId, isCollabSourceId, canEditPage, pageRole, isSharedRoot, shareList, openSharedPage, syncBackendSources, syncBackendNow, scheduleBackendSync, backendSyncMode, backendSyncRunning, backendSyncProgress, backendSyncLastCompletedAt, syncSource, syncRemoteSources, flushOfflineQueue, addStorageSource, openTieEntry, importTiez, packCurrentSourceTiez, importTiezBrowser, exportTiezBrowser, importMarkdownFiles, openFromFiles, removeStorageSource, renameStorageSource, renameWorkspace, canMoveStorageSource, moveStorageSource, reorderStorageSource, scrollToOutlineHeading, createPage, saveDeviceExcerpt, openEncryptedPage, createEncryptedPage, createChildPage, createChildFromText, createLinkedPage, duplicatePage, renamePage, linkUnlinkedMention, unlinkPageReference, persist, transferPage, canTransferPageTo, transferHistoryNotice, listPageRevisions, readPageRevision, restorePageRevision, exportPageMarkdown, readLatestPage, refreshPage, clearSyncConflict, adoptRemotePage, resolveConflictOverwriteLocal, resolveConflictLoadRemote, trashPage, restorePage, permanentlyDeletePage, emptyTrash, renameTag, deleteTag, movePage, reorderPage, toggleFavorite, toggleSpellcheck, toggleSourceMode, toggleLiveMarkdown, toggleSkillsSectionCollapsed, toggleViewsSectionCollapsed, togglePageCollapsed, expandPage, expandPageAncestors, openPage, openMobileHome, openTrash, openSearch, openTags, openGraph, openRecent, openFavorites, openSkills, openSkillManager, selectSkill, refreshSkills, connectScannedSkill, disconnectManagedSkill, openCommandPalette, closeCommandPalette, outgoingLinks, backlinks, unlinkedMentions }
 })
 
 if (import.meta.hot) {

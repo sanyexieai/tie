@@ -68,6 +68,19 @@ function projectedLinks(data, user) {
   const ids = new Set(data.entities.filter(row => visible(row, user)).map(row => row.id))
   return data.links.filter(row => ids.has(row.entityId))
 }
+export function entityIds(workspaceId, user) {
+  return new Set(readCatalog(workspaceId).entities.filter(row => visible(row, user)).map(row => row.id))
+}
+
+// The same revision used by projection({ project }) for a single binding.
+export function projectLinkRevisions(workspaceId, user) {
+  const data = readCatalog(workspaceId)
+  const allowed = new Map(data.entities.filter(row => row.kind === 'project' && visible(row, user)).map(row => [row.id, new Map()]))
+  for (const { pageId, entityId, revision } of data.links) {
+    allowed.get(entityId)?.set(pageId, hash([[entityId, revision]]))
+  }
+  return allowed
+}
 export function projects(workspace, user) {
   const source = readCatalog(workspace.id)
   return source.entities.filter(row => row.kind === 'project' && visible(row, user))
@@ -147,6 +160,46 @@ export function renameEntity(workspace, user, req) {
   commit(workspace.id, data)
   return visibleEntity(entity, user, workspace)
 }
+// A batch only changes explicit, visible project links. All revisions are
+// checked before replacing the catalog once. Dropping a project association
+// never copies evidence, edits a page, changes an ACL or deletes the project.
+export function organizeProjects(workspace, user, input) {
+  fields(input, ['from', 'to', 'fromRevision', 'toRevision', 'keep', 'pages'])
+  const { from, to, fromRevision, toRevision, keep, pages } = input
+  if (typeof keep !== 'boolean' || from === to || !Array.isArray(pages) || !pages.length || pages.length > 200)
+    fail(400, '选择两个项目和一至二百个页面')
+  const data = readCatalog(workspace.id)
+  const lookup = id => data.entities.find(e => e.id === id && e.kind === 'project' && visible(e, user))
+  const source = lookup(from), target = lookup(to)
+  if (!source || !target || source.visibility !== target.visibility) fail(404, '请选择同一可见范围内的项目')
+  if (source.visibility === 'workspace' && !allows(memberRole(workspace, user), 'admin')) fail(403, '整理共享项目需要管理员权限')
+  if (!fromRevision || !toRevision) fail(428, '请先核对项目')
+  if (source.revision !== fromRevision || target.revision !== toRevision) fail(412, '项目已变化，请重新核对')
+  const byPage = new Map()
+  for (const row of projectedLinks(data, user)) {
+    if (!byPage.has(row.pageId)) byPage.set(row.pageId, [])
+    byPage.get(row.pageId).push(row)
+  }
+  const ids = new Set()
+  const additions = []
+  for (const item of pages) {
+    fields(item, ['pageId', 'revision'])
+    const { pageId, revision } = item
+    if (ids.has(pageId) || typeof pageId !== 'string') fail(400, '页面重复或无效')
+    if (!revision) fail(428, '请先核对页面关联')
+    const links = byPage.get(pageId)
+    if (!links?.some(link => link.entityId === from) || revision !== linksRevision(links))
+      fail(412, '关联已变化，未批量修改')
+    readablePage(workspace.id, pageId)
+    ids.add(pageId)
+    if (!links.some(link => link.entityId === to)) additions.push({ pageId, entityId: to, revision: randomUUID() })
+  }
+  if (!keep) data.links = data.links.filter(link => link.entityId !== from || !ids.has(link.pageId))
+  data.links.push(...additions)
+  if (additions.length || !keep) commit(workspace.id, data)
+  return { version: 1, from, to, keep, count: ids.size }
+}
+
 export function changeBinding(workspace, user, req) {
   fields(req.body, ['add', 'remove'])
   const { add = [], remove = [] } = req.body

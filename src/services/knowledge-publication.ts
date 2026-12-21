@@ -8,10 +8,33 @@ export { containsDeviceValue }
 export function publicationProblem(title: string, markdown: string) {
   if (!title.trim() || title.length > 200 || !markdown.trim() || markdown.length > 256000) return '请填写标题和正文，正文不超过 256000 字符。'
   if (containsCredential(title + '\n' + markdown)) return '请先移除疑似凭据。'
-  if (isEncryptedMarkdown(markdown) || /(?:!\[|<(?:a|img|video|source|audio|iframe|script|object|embed|svg)\b|(?:tie|asset|file|content|data|blob|javascript):|(?:^|\s)(?:\.{1,2}\/)?assets\/|\]\s*[(\[]|\[\[|^\s*\[[^\]]+\]:)/im.test(markdown)) return '请先移除加密内容、链接和附件，只发布整理好的文本。'
+  const heading = markdown.replace(/^\uFEFF/, '').split(/\r?\n/).find(line => line.startsWith('# '))?.slice(2).trim()
+  if (heading && heading !== title.trim()) return '请让标题与正文的第一个一级标题保持一致。'
+  if (isEncryptedMarkdown(markdown) || markdown.includes('-----BEGIN TIE ENCRYPTED MARKDOWN-----') || /(?:!\[|<(?:a|img|video|source|audio|iframe|script|object|embed|svg)\b|(?:tie|asset|file|content|data|blob|javascript):|(?:^|\s)(?:\.{1,2}\/)?assets\/|\]\s*[(\[]|\[\[|^\s*\[[^\]]+\]:)/im.test(markdown)) return '请先移除加密内容、链接和附件，只发布整理好的文本。'
   return ''
 }
-interface Publication { title: string; markdown: string; includeDeviceValues: boolean }
+type Source = { storageSourceId: string; id: string }
+function reminderKey(profile: BackendProfile, page: Source) {
+  return 'tie-publish-later:' + JSON.stringify([knowledgeScope(profile), page.storageSourceId, page.id])
+}
+export function publicationMarked(profile: BackendProfile, page: Source) {
+  return localStorage.getItem(reminderKey(profile, page)) === '1'
+}
+export function markForPublication(profile: BackendProfile, page: Source, mark: boolean) {
+  const key = reminderKey(profile, page)
+  if (mark) localStorage.setItem(key, '1')
+  else localStorage.removeItem(key)
+}
+
+export function portableTag(tag: string) {
+  return typeof tag === 'string' && tag.trim() === tag && /^[\p{L}\p{N}_ .@:-]{1,80}$/u.test(tag) &&
+    !/^(?:op|run):/i.test(tag) && !containsCredential(tag)
+}
+export function privateTagValue(tag: string) {
+  return /^(?:device|account):/i.test(tag) || containsDeviceValue(tag)
+}
+
+interface Publication { title: string; markdown: string; includeDeviceValues: boolean; tags?: string[] }
 export interface PublicationReceipt { status: 'pending' | 'saved'; opId: string; pageId: string; updatedAt?: string }
 
 // Keep a device-local recovery handle, never the source text, path or credentials.
@@ -19,8 +42,13 @@ export async function publishText(profile: BackendProfile, workspaceId: string, 
   check: () => void, request = backendRequest) {
   const error = publicationProblem(input.title, input.markdown)
   if (error) throw new Error(error)
-  if (!input.includeDeviceValues && containsDeviceValue(input.title + '\n' + input.markdown)) throw new Error('请先核对设备信息')
-  const bytes = new TextEncoder().encode(JSON.stringify([knowledgeScope(profile), workspaceId, sourceId, input]))
+  const tags = input.tags ?? []
+  if (!Array.isArray(tags) || tags.length > 30 || !tags.every(portableTag)) throw new Error('请只选择可公开的普通标签，最多 30 项')
+  if (!input.includeDeviceValues && (containsDeviceValue(input.title + '\n' + input.markdown) || tags.some(privateTagValue)))
+    throw new Error('请先核对设备或账号信息')
+  const payload = { title: input.title, markdown: input.markdown, includeDeviceValues: input.includeDeviceValues,
+    ...(tags.length ? { tags: [...new Set(tags)].sort() } : {}) }
+  const bytes = new TextEncoder().encode(JSON.stringify([knowledgeScope(profile), workspaceId, sourceId, payload]))
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
   const key = 'tie-publication:' + Array.from(digest, n => n.toString(16).padStart(2, '0')).join('')
   const root = '/api/v1/workspaces/' + encodeURIComponent(workspaceId) + '/knowledge/'
@@ -53,7 +81,7 @@ export async function publishText(profile: BackendProfile, workspaceId: string, 
   check()
   localStorage.setItem(key, opId)
   const result = await request<PublicationReceipt>(profile, path, {
-    method: 'POST', body: JSON.stringify({ ...input, opId }),
+    method: 'POST', body: JSON.stringify({ ...payload, opId }),
   }, false)
   return confirmed(result)
 }

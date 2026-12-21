@@ -462,6 +462,8 @@ onBeforeUnmount(() => {
         <span class="page-glyph" :title="isEncryptedMarkdown(node.markdown) ? '加密 Markdown' : undefined">{{ isEncryptedMarkdown(node.markdown) ? '🔒' : DEFAULT_PAGE_ICON }}</span>
         <span class="tree-title">
           <span class="tree-name">{{ node.title || '无标题' }}</span>
+          <small v-if="deviceOnly && store.publicationStates[node.id] && store.linkedStatus(livePage)"
+            :title="store.publicationStates[node.id]?.message">{{ ['error','conflict'].includes(store.publicationStates[node.id]?.state ?? '') ? '同步待核对' : store.publicationStates[node.id]?.state === 'paused' ? '已暂停' : '⇄' }}</small>
           <small v-if="originPath" class="tree-origin" :title="originPath">{{ originPath }}</small>
         </span>
         <small v-if="subtitle" class="tree-subtitle" :title="`${subtitle} 分享给你`">{{ subtitle }}</small>
@@ -501,7 +503,7 @@ onBeforeUnmount(() => {
                 <button v-if="editable" type="button" title="重命名页面" @click="actionsOpen = false; emit('rename', node.id)">✎ 重命名</button>
                 <button v-if="!temporary && editable && !sharedRoot" type="button" title="复制页面" @click="actionsOpen = false; emit('duplicate', node.id)">⧉ 复制页面</button>
                 <button v-for="target in copyTargets" :key="target.id" type="button" title="连同子页面复制一份到团队库，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, target.id)">⇢ 复制到团队「{{ target.name }}」</button>
-                <button v-if="deviceOnly && backend.connected" type="button" title="预览后发布独立副本到个人或团队库" @click="actionsOpen = false; emit('copy', node.id, null)">复制本页到云端…</button>
+                <button v-if="deviceOnly && backend.connected" type="button" title="预览后发布独立副本到个人或团队库" @click="actionsOpen = false; emit('copy', node.id, null)">{{ store.linkedStatus(livePage) ? '持续同步与副本…' : '复制本页到云端…' }}</button>
                 <button v-if="inCollab" type="button" title="连同子页面复制一份到我的页面，之后两边各自修改" @click="actionsOpen = false; emit('copy', node.id, null)">⇠ 复制到我的页面</button>
                 <button v-if="!deviceOnly && !temporary && !inCollab" type="button" title="邀请别人查看、评论或编辑这一页和它的子页面" @click="actionsOpen = false; emit('share', node.id)">分享页面</button>
                 <button v-if="!temporary && !inShared && (!inTeam || store.teamRole(livePage.storageSourceId) === 'owner')" type="button" role="menuitem" @click="convertPageProtection">{{ isEncryptedMarkdown(livePage.markdown) ? '转为普通页面' : '转为加密页面' }}</button>

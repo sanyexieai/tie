@@ -127,9 +127,13 @@ pub fn http_with_workspace(url: &Url, token: &str, workspace: Option<&str>) -> M
 }
 
 pub fn local(cli: &Path, workspace: &Path) -> McpVerification {
+    local_with_data(cli, workspace, None)
+}
+
+fn local_with_data(cli: &Path, workspace: &Path, app_data: Option<&Path>) -> McpVerification {
     let mut result = initial("local");
     let outcome = (|| {
-        let mut session = StdioSession::start(cli, workspace)?;
+        let mut session = StdioSession::start(cli, workspace, app_data)?;
         verify(&mut result, |request| session.request(request))
     })();
     finish(result, outcome)
@@ -317,8 +321,11 @@ struct StdioSession {
 }
 
 impl StdioSession {
-    fn start(cli: &Path, workspace: &Path) -> Result<Self, String> {
+    fn start(cli: &Path, workspace: &Path, app_data: Option<&Path>) -> Result<Self, String> {
         let mut command = Command::new(cli);
+        if let Some(dir) = app_data {
+            command.env("TIE_APP_DATA", dir);
+        }
         command
             .arg("mcp")
             .env("TIE_WORKSPACE", workspace)
@@ -412,6 +419,8 @@ mod tests {
                         thread::sleep(Duration::from_millis(2));
                         continue;
                     };
+                    // Accepted sockets inherit the listener mode on Windows.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .unwrap();
@@ -571,8 +580,12 @@ mod tests {
     fn stdio_probe_reads_a_real_workspace_through_the_actual_cli() {
         use tie_storage::local::{LocalWorkspace, WritePageInput};
         let cli = std::env::var_os("TIE_TEST_CLI").expect("set TIE_TEST_CLI");
-        let directory =
-            std::env::temp_dir().join(format!("tie-real-onboarding-probe-{}", std::process::id()));
+        let fixture = std::env::temp_dir().join(format!(
+            "tie-real-onboarding-probe-{}",
+            tie_storage::local::new_page_id()
+        ));
+        let directory = fixture.join("workspace");
+        let profile = fixture.join("profile");
         std::fs::create_dir_all(directory.join("pages")).unwrap();
         let workspace = LocalWorkspace::open(&directory, None).unwrap();
         workspace
@@ -588,8 +601,17 @@ mod tests {
             r#"{"engine":"backend","url":"http://127.0.0.1:1","workspaceId":"ws_unreachable"}"#,
         )
         .unwrap();
-        let result = local(Path::new(&cli), &directory);
-        std::fs::remove_dir_all(directory).unwrap();
+        let result = local_with_data(Path::new(&cli), &directory, Some(&profile));
+        // An unowned legacy binding must not bypass a signed-in account.
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("backend-session.json"),
+            r#"{"endpoint":"http://127.0.0.1:1","accessToken":"fixture-only","userId":"other-user","name":"Other","email":""}"#,
+        )
+        .unwrap();
+        let blocked = local_with_data(Path::new(&cli), &directory, Some(&profile));
+        std::fs::remove_dir_all(fixture).unwrap();
+        assert!(!blocked.ok);
         assert!(result.ok, "{:?}", result.error);
         assert!(result.page_read);
         assert_eq!(result.transport, "local");

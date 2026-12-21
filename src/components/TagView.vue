@@ -3,12 +3,15 @@ import { computed, ref, watch } from 'vue'
 import { displayTag, parseDimension, matchesDimensions } from '@/services/knowledge-dimensions'
 import { useKnowledgeCatalog, relationKinds } from '@/services/knowledge-catalog'
 import TieSelect from '@/components/TieSelect.vue'
+import KnowledgeProjects from './KnowledgeProjects.vue'
+import KnowledgeFilters from './KnowledgeFilters.vue'
+import KnowledgeReview from './KnowledgeReview.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 const store = useWorkspaceStore()
 const selected = ref<string[]>([])
 const all = ref(false)
-const { directories, busy, notice, load, scope } = useKnowledgeCatalog()
+const { directories, busy, notice, load, edit, scope } = useKnowledgeCatalog()
 const directoryKey = computed(() => JSON.stringify([scope.value, store.allSources.map(s => [s.id, s.available]),
   store.tagStorageSourceId, store.activeViewId, store.teamSources.map(s => store.teamRole(s.id))]))
 watch(directoryKey, () => {
@@ -59,8 +62,14 @@ const groups = computed(() => {
 })
 const ordinary = computed(() => store.tagIndex.filter(t => !parseDimension(t.name)))
 const found = computed(() => (store.selectedTag ? store.taggedPages : store.dimensionPages)
-  .filter(p => matchesDimensions([...p.tags, ...(associations.value.byPage.get(JSON.stringify([p.storageSourceId, p.id])) ?? [])], selected.value, all.value))
+  .filter(p => matchesDimensions([...p.tags.filter(parseDimension), ...(associations.value.byPage.get(JSON.stringify([p.storageSourceId, p.id])) ?? [])], selected.value, all.value))
   .sort((a,b) => b.updatedAt.localeCompare(a.updatedAt)))
+function applyFilter(keys: string[], requireAll: boolean) {
+  selected.value = keys
+  store.selectedTag = null
+  all.value = requireAll
+  filterNotice.value = ''
+}
 function toggle(tag: string) {
   selected.value = selected.value.includes(tag) ? selected.value.filter(t => t !== tag) : [...selected.value, tag]
 }
@@ -135,6 +144,11 @@ async function deleteSelectedTag() {
           <button v-if="selected.length || store.selectedTag" @click="selected = []; store.selectedTag = null">清除筛选</button>
         </div>
       </section>
+      <KnowledgeFilters :directories="directories" :selected="selected" :all="all" :keys="[...associations.rows.keys()]"
+        :restricted="!!(store.activeViewId || store.selectedTag)" @apply="applyFilter" />
+      <KnowledgeProjects :directories="directories" :busy="busy" :pages="found"
+        :organize="(dir, input) => edit(dir, 'organize', '', input)" />
+      <KnowledgeReview :directories="directories" :busy="busy" :pages="found" :key-scope="directoryKey" />
       <div v-if="ordinary.length || !groups.length" class="tag-index">
         <button :class="{ active: !store.selectedTag }" @click="store.selectedTag = null">全部标签 <span>{{ ordinary.length }}</span></button>
         <button v-for="tag in ordinary" :key="tag.name" :class="{ active: store.selectedTag === tag.name }" @click="store.selectedTag = tag.name"># {{ tag.name }} <span>{{ tag.count }}</span></button>
