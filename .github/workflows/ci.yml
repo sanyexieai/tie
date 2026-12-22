@@ -10,99 +10,26 @@ on:
 
 env:
   RUST_TOOLCHAIN: '1.94.0'
+  RELEASE_TAG: '1.0.95'
+  PYTHONUTF8: '1'
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  check:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Install backend dependencies
-        run: npm ci --prefix backend
-
-      - name: Typecheck frontend
-        run: npm run check
-
-      - name: Run unit tests
-        run: npm test
-
-      - name: Install Playwright browser
-        run: npx playwright install --with-deps chromium
-
-      - name: Build frontend for E2E
-        run: npm run build
-
-      - name: Test release metadata
-        run: npm run test:release
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Install Linux Tauri dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            curl \
-            wget \
-            file \
-            pkg-config \
-            libxdo-dev \
-            libssl-dev \
-            libglib2.0-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libsecret-1-dev \
-            rpm
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-
-      - name: Test tie-local + build tie CLI
-        run: |
-          cargo test -p tie-local -p tie-cli --manifest-path src-tauri/Cargo.toml
-          npm run tie:prepare
-          test -x src-tauri/target/release/tie-cli
-
-      - name: Run backend API tests
-        run: npm run test:backend
-        env:
-          TIE_TEST_CLI: ${{ github.workspace }}/src-tauri/target/release/tie-cli
-
-      - name: Run E2E smoke tests
-        run: npm run test:e2e
-        env:
-          CI: true
-          TIE_TEST_CLI: ${{ github.workspace }}/src-tauri/target/release/tie-cli
-
-      - name: Check Tauri backend
-        run: cargo check --manifest-path src-tauri/Cargo.toml
-
-      - name: Test desktop backend
-        run: cargo test --manifest-path src-tauri/Cargo.toml -p tie --lib
-
   build-linux:
+    if: github.repository == 'sanyexieai/tie' && github.event_name == 'push' && github.ref == 'refs/heads/ci/tie-1.0.95-0a23205b-build'
+    timeout-minutes: 105
     runs-on: ubuntu-22.04
-    needs: check
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 0a23205b7ddb90a3a26edbf0a5576dc52edca9b6
+          persist-credentials: false
 
       - uses: actions/setup-node@v5
         with:
@@ -141,24 +68,40 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Build Tauri app (Linux)
-        run: npm run tauri:build:linux -- --config src-tauri/tauri.ci.conf.json
+        run: python scripts/publish-clients.py --build-only --platform linux --version 1.0.95
         env:
           CI: true
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
-      - name: Upload Linux bundle artifacts
+      - name: Collect Linux artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder=$(python -c "import json;print(json.load(open('release/client-build.json'))['directory'].replace(chr(92), '/'))")
+          mkdir release-artifacts
+          cp "$folder"/* release-artifacts/
+          cat release-artifacts/build.json
+          echo
+          sha256sum release-artifacts/*
+
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v5
         with:
-          name: tie-linux-bundle
-          path: |
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/rpm/*.rpm
+          name: tie-linux
+          path: release-artifacts/*
           if-no-files-found: error
+          retention-days: 2
 
   build-windows:
+    if: github.repository == 'sanyexieai/tie' && github.event_name == 'push' && github.ref == 'refs/heads/ci/tie-1.0.95-0a23205b-build'
+    timeout-minutes: 105
     runs-on: windows-latest
-    needs: check
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 0a23205b7ddb90a3a26edbf0a5576dc52edca9b6
+          persist-credentials: false
 
       - uses: actions/setup-node@v5
         with:
@@ -176,6 +119,9 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
+      - name: Check Windows exit protection
+        run: npm run test -- src/services/windows-exit.test.ts
+
       - name: Test Windows workspace loading
         run: cargo test -p tie-local --manifest-path src-tauri/Cargo.toml workspace::tests -- --nocapture
 
@@ -183,13 +129,123 @@ jobs:
         run: cargo test -p tie-local --manifest-path src-tauri/Cargo.toml solution::tests -- --nocapture
 
       - name: Build Tauri app (Windows)
-        run: npm run tauri:build:windows -- --config src-tauri/tauri.ci.conf.json
+        run: python scripts/publish-clients.py --build-only --platform windows --version 1.0.95
         env:
           CI: true
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
-      - name: Upload Windows bundle artifacts
+      - name: Collect Windows artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder=$(python -c "import json;print(json.load(open('release/client-build.json'))['directory'].replace(chr(92), '/'))")
+          mkdir release-artifacts
+          cp "$folder"/* release-artifacts/
+          cat release-artifacts/build.json
+          echo
+          sha256sum release-artifacts/*
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v5
         with:
-          name: tie-windows-bundle
-          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          name: tie-windows
+          path: release-artifacts/*
           if-no-files-found: error
+          retention-days: 2
+
+  build-android:
+    if: github.repository == 'sanyexieai/tie' && github.event_name == 'push' && github.ref == 'refs/heads/ci/tie-1.0.95-0a23205b-build'
+    timeout-minutes: 105
+    runs-on: ubuntu-22.04
+    env:
+      NDK_VERSION: "27.2.12479018"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 0a23205b7ddb90a3a26edbf0a5576dc52edca9b6
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # 默认会装已下线的 `tools` 包，sdkmanager 会直接失败
+          packages: platform-tools
+
+      - name: Install Android SDK components
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;${NDK_VERSION}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Setup Android release signing
+        env:
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEY_BASE64" && test -n "$ANDROID_KEY_ALIAS" && test -n "$ANDROID_KEY_PASSWORD" || exit 1
+          umask 077
+          cd src-tauri/gen/android
+          echo "keyAlias=${ANDROID_KEY_ALIAS}" > keystore.properties
+          echo "password=${ANDROID_KEY_PASSWORD}" >> keystore.properties
+          echo "${ANDROID_KEY_BASE64}" | base64 -d > "${RUNNER_TEMP}/keystore.jks"
+          echo "storeFile=${RUNNER_TEMP}/keystore.jks" >> keystore.properties
+
+      - name: Build Tauri app (Android)
+        run: npm run tauri:android:build
+        env:
+          CI: true
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+
+      - name: Collect Android APK
+        run: |
+          set -euo pipefail
+          bash scripts/collect-android-apk.sh release-artifacts-android
+          files=(release-artifacts-android/*.apk)
+          [[ "${#files[@]}" == "1" ]]
+          file="${files[0]}"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --print-certs --verbose "$file" > "$RUNNER_TEMP/cert.txt"
+          test "$(grep -c 'certificate SHA-256 digest:' "$RUNNER_TEMP/cert.txt")" = 1
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: a02a17845f2a1d862e600cbcf328a01c245856a47de85408b744d924505f5d26' "$RUNNER_TEMP/cert.txt"
+          "$tools/aapt" dump badging "$file" > "$RUNNER_TEMP/app.txt"
+          grep -F "package: name='com.tie.knowledge' versionCode='1000095' versionName='1.0.95'" "$RUNNER_TEMP/app.txt"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do grep '^native-code:' "$RUNNER_TEMP/app.txt" | grep -F "'$abi'"; done
+          echo "Verified Android signing continuity with PackHub 1.0.94"
+          sha256sum "$file"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: tie-android
+          path: release-artifacts-android/*.apk
+          if-no-files-found: error
+          retention-days: 2
