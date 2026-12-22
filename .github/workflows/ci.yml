@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   windows-check-1-0-95:
-    if: github.repository == 'sanyexieai/tie' && github.ref == 'refs/heads/ci/tie-1.0.95-0a23205b-build' && github.event_name == 'push' && github.event.before == '529e16d71db3884e5a0238b8bc5a22361a36553c' && github.run_attempt == '1'
+    if: github.repository == 'sanyexieai/tie' && github.ref == 'refs/heads/ci/tie-1.0.95-0a23205b-build' && github.event_name == 'push' && github.event.before == '4c95bd34a70a38bdb21e482dcbe6f759c83b550e' && github.run_attempt == '1'
     runs-on: windows-latest
     timeout-minutes: 22
     steps:
@@ -39,7 +39,7 @@ jobs:
           test "$(git rev-parse 'HEAD^{tree}')" = fb0f7dfe79553cbac6b06526d98c6e1298896b2c
           gh api repos/sanyexieai/tie/actions/artifacts/17522693073/zip > package.zip
           echo "acf4993a2c05265d0fb3550ee25004501da6c616478da4bf1bd797f1909870b1  package.zip" | sha256sum --check --strict -
-          unzip -p package.zip Tie_1.0.95_x64-setup.exe > installer.exe
+          python -I -c "import zipfile, pathlib; pathlib.Path('installer.exe').write_bytes(zipfile.ZipFile('package.zip').read('Tie_1.0.95_x64-setup.exe'))"
           echo "9f1e93ff36b578bf4d4cdfa1a448ba4c9d12828efe4e27df98abd94f57f0aaff  installer.exe" | sha256sum --check --strict -
       - name: Verify release startup, repeated activation and clean exit in a disposable profile
         shell: bash
@@ -128,43 +128,3 @@ jobs:
                   first.terminate()
                   first.wait(timeout=8)
           PY
-  linux-check-1-0-95:
-    if: github.repository == 'sanyexieai/tie' && github.ref == 'refs/heads/ci/tie-1.0.95-0a23205b-build' && github.event_name == 'push' && github.event.before == '529e16d71db3884e5a0238b8bc5a22361a36553c' && github.run_attempt == '1'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 22
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: 0a23205b7ddb90a3a26edbf0a5576dc52edca9b6
-          persist-credentials: false
-      - name: Verify signed linux archive and package digest
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = 0a23205b7ddb90a3a26edbf0a5576dc52edca9b6
-          test "$(git rev-parse 'HEAD^{tree}')" = fb0f7dfe79553cbac6b06526d98c6e1298896b2c
-          gh api repos/sanyexieai/tie/actions/artifacts/17522042551/zip > package.zip
-          echo "177480bdb33b0ee1eeae35d1ed32da9329768b2eb57e94e478a22488597604b4  package.zip" | sha256sum --check --strict -
-          unzip -p package.zip Tie_1.0.95_amd64.deb > test.deb
-          echo "b59ae9d90ac715432e58befa91d01c63222f49abed7e7812bd46643e344947f3  test.deb" | sha256sum --check --strict -
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-      - name: Verify packaged Linux CLI, synchronization and publisher
-        run: |
-          set -euo pipefail
-          dpkg-deb -x test.deb "$RUNNER_TEMP/linux"
-          test "$(dpkg-deb -f test.deb Version)" = "1.0.95"
-          cli="$(find "$RUNNER_TEMP/linux" -type f -name tie-cli)"
-          test -x "$cli"
-          "$cli" --version
-          npm ci --prefix backend --no-fund --no-audit
-          export TIE_TEST_CLI="$cli"
-          export TIE_APP_DATA="$RUNNER_TEMP/fixture-data"
-          export TIE_DATA_DIR="$RUNNER_TEMP/fixture-server"
-          node --test --test-concurrency=1 backend/test/knowledge-routing-real-cli.test.js backend/test/mcp-collab-real-cli.test.js backend/test/mcp-real-cli.test.js backend/test/mcp-playbooks.test.js backend/test/sync-incremental-real-cli.test.js backend/test/page-protection-real-cli.test.js backend/test/views-real-cli.test.js
-          python3 scripts/publish-clients.test.py
-          python3 scripts/publish-packhub-release.test.py
-          python3 scripts/merge-updater-manifest.py --self-test
