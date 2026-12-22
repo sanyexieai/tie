@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "tie"
-version = "1.0.94"
+version = "1.0.95"
 description = "A local-first knowledge editor"
 authors = ["Tie contributors"]
 edition = "2021"
@@ -35,7 +35,16 @@ tokio = { version = "1", features = ["fs", "io-util"] }
 toml_edit = "=0.25.13"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 tauri-plugin-updater = "2"
+
+[target.'cfg(not(any(windows, target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security",
+  "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug",
+  "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

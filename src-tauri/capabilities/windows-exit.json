@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "windows-exit",
+  "description": "Finish closing Tie after the Windows editor save guard succeeds",
+  "windows": ["main"],
+  "platforms": ["windows"],
+  "permissions": ["core:window:allow-destroy"]
+}

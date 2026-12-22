@@ -28,6 +28,8 @@ mod desktop;
 mod skills;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod launch_files;
+#[cfg(windows)]
+mod windows_instance;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::Manager;
@@ -48,20 +50,22 @@ fn set_desktop_window_icon(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let Some(instance) = windows_instance::claim(&context.config().identifier) else {
+        return;
+    };
     let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.manage(instance);
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder
         .manage(launch_files::PendingOpenFiles::default())
-        .manage(desktop::temporary::TemporaryWorkspaces::default())
-        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            launch_files::enqueue(app, &args, std::path::Path::new(&cwd));
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }));
+        .manage(desktop::temporary::TemporaryWorkspaces::default());
+
+    #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(activate));
 
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
@@ -81,6 +85,8 @@ pub fn run() {
 
     builder
         .setup(|_app| {
+            #[cfg(windows)]
+            windows_instance::listen(_app.handle().clone())?;
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 set_desktop_window_icon(_app);
@@ -91,6 +97,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            windows_instance::report_restart_state,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             launch_files::consume_open_file_paths,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -262,7 +270,7 @@ pub fn run() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             skills::write_skill_file,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Tie app")
         .run(|_app, _event| {
             #[cfg(target_os = "macos")]
@@ -274,4 +282,14 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn activate(app: &tauri::AppHandle, args: Vec<String>, cwd: String) {
+    launch_files::enqueue(app, &args, std::path::Path::new(&cwd));
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }

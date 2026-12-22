@@ -5607,7 +5607,7 @@ dependencies = [
 
 [[package]]
 name = "tie"
-version = "1.0.94"
+version = "1.0.95"
 dependencies = [
  "futures-util",
  "jni 0.21.1",
@@ -5629,6 +5629,7 @@ dependencies = [
  "tie-storage",
  "tokio",
  "toml_edit 0.25.13+spec-1.1.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { installWindowsExit } from '@/services/windows-exit'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import AppSidebar from '@/components/AppSidebar.vue'
 import ContextPanel from '@/components/ContextPanel.vue'
@@ -370,6 +371,7 @@ function onWindowResize() {
 }
 
 let unlistenOpenFiles: UnlistenFn | undefined
+let stopWindowsExit: (() => void) | undefined
 let nativeWorkspaceReady = false
 let consumeOpenFilesFlight: Promise<void> = Promise.resolve()
 
@@ -407,6 +409,15 @@ onMounted(async () => {
   await initPlatform()
   if (isTauriDesktop() && !isMobileClient.value) {
     unlistenOpenFiles = await listen('tie:open-files', consumeOpenFiles)
+    try {
+      stopWindowsExit = await installWindowsExit({
+        initialized: () => store.initialized,
+        busy: () => store.saving || store.reloading || store.showingEncryptedDraft,
+        notify: reason => { store.viewError = reason },
+      })
+    } catch {
+      store.viewError = '无法启动退出保护，请在关闭窗口前确认修改已保存。'
+    }
   }
   syncViewportHeight()
   syncMobileLayout()
@@ -493,6 +504,7 @@ onBeforeUnmount(() => {
   clearProtectedPages()
   nativeWorkspaceReady = false
   unlistenOpenFiles?.()
+  stopWindowsExit?.()
   document.body.classList.remove('panel-resizing')
   window.removeEventListener('hashchange', syncWebReadMode)
   mobileLayoutQuery?.removeEventListener('change', syncMobileLayout)

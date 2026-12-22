@@ -3,6 +3,7 @@ import { reviewDeviceLines } from '@/services/knowledge-safety'
 import { isPrivateSourceId } from '@/services/storage-identity'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { registerExitEditor } from '@/services/windows-exit'
 import { useBackendStore } from '@/stores/backend'
 import type { Page, PageRevision, StorageSource } from '@/types'
 import TiptapEditor from '@/components/TiptapEditor.vue'
@@ -1337,6 +1338,7 @@ function saveWhenHidden() {
 }
 
 let unregisterEditorSave: (() => void) | undefined
+let unregisterExit: (() => void) | undefined
 let unregisterEditorLeave: (() => void) | undefined
 let unlistenNativeDrop: (() => void) | undefined
 watch(statusBar, (bar, _previous, onCleanup) => {
@@ -1362,6 +1364,14 @@ onMounted(() => {
     })
   }
   unregisterEditorSave = store.registerEditorSaveHandler(saveNow, () => hasPendingChanges.value)
+  unregisterExit = registerExitEditor({
+    pending: () => hasPendingChanges.value || protectionBusy.value || Boolean(props.session?.busy),
+    save: async () => {
+      if (protectionBusy.value || props.session?.busy) return false
+      if (autoSaveFlushing) await autoSaveFlushDone
+      return saveNow()
+    },
+  })
   unregisterEditorLeave = store.registerEditorLeaveHandler(prepareMobileLeave)
   window.addEventListener('keydown', onShortcut)
   document.addEventListener('visibilitychange', saveWhenHidden)
@@ -1377,6 +1387,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unlistenNativeDrop?.()
   unregisterEditorSave?.()
+  unregisterExit?.()
   unregisterEditorLeave?.()
   if (hasPendingChanges.value && !leavingWithDraft) void saveNow().finally(() => { bodyMarkdown.value = ''; selectedRevision.value = null; conflictRemotePage.value = null })
   disposed = true

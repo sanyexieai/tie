@@ -14,6 +14,7 @@ import {
 } from '@/services/codex-mcp'
 import { shortenDisplayPath } from '@/services/local-path'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { registerExitEditor, trackExitWrite } from '@/services/windows-exit'
 import type { Page } from '@/types'
 
 const store = useWorkspaceStore()
@@ -35,9 +36,12 @@ const scanRoots = ref<string[]>([])
 const customRoots = ref<string[]>([])
 const rootsOpen = ref(false)
 const sourceEditor = ref<HTMLTextAreaElement | null>(null)
-const richEditor = ref<{ undo: () => void; redo: () => void } | null>(null)
+const richEditor = ref<{ undo: () => void; redo: () => void; flushSource: (options: { close: boolean }) => boolean } | null>(null)
+const blockSourceDirty = ref(false)
+let writing: Promise<void> | undefined
 let autoSaveTimer: number | undefined
 let changeRevision = 0
+let unregisterExit: (() => void) | undefined
 
 const active = computed(() => store.activeSkill)
 const status = computed(() => (
@@ -183,12 +187,23 @@ function onSourceChange(value: string) {
 }
 
 async function saveNow() {
-  if (!loadedPath.value || !hasUnsavedChanges.value) return
+  while (writing) await writing
+  const path = loadedPath.value
+  if (!path || !hasUnsavedChanges.value) return
+  if (autoSaveTimer) window.clearTimeout(autoSaveTimer)
+  writing = trackExitWrite(() => writeCurrentSkill(path))
+  try { await writing }
+  finally { writing = undefined }
+}
+
+async function writeCurrentSkill(path: string) {
+  const revision = changeRevision
   busy.value = true
   saveError.value = null
   try {
     const content = store.sourceMode ? fullMarkdown.value : composeMarkdown()
-    await writeSkillFile(loadedPath.value, content)
+    await writeSkillFile(path, content)
+    if (path !== loadedPath.value || revision !== changeRevision) return
     fullMarkdown.value = content
     hasUnsavedChanges.value = false
   } catch (error) {
@@ -272,6 +287,7 @@ async function createLinkedPage(title: string): Promise<Page> {
 
 function toggleSourceMode() {
   if (!store.sourceMode) {
+    if (blockSourceDirty.value && !richEditor.value?.flushSource({ close: true })) return
     fullMarkdown.value = composeMarkdown()
   } else {
     const parts = splitSkillMarkdown(fullMarkdown.value)
@@ -285,6 +301,15 @@ function toggleSourceMode() {
 }
 
 onMounted(() => {
+  unregisterExit = registerExitEditor({
+    pending: () => busy.value || hasUnsavedChanges.value || blockSourceDirty.value,
+    save: async () => {
+      if (busy.value) return false
+      if (blockSourceDirty.value && !richEditor.value?.flushSource({ close: false })) return false
+      await saveNow()
+      return !hasUnsavedChanges.value && !blockSourceDirty.value && !saveError.value
+    },
+  })
   void store.refreshSkills()
   if (store.showingSkillManager || !store.activeSkillId) void refreshScan()
   else void loadActive()
@@ -299,6 +324,7 @@ watch(() => store.showingSkillManager, (open) => {
 })
 
 onBeforeUnmount(() => {
+  unregisterExit?.()
   if (autoSaveTimer) window.clearTimeout(autoSaveTimer)
   if (hasUnsavedChanges.value) void saveNow()
 })
@@ -415,6 +441,7 @@ onBeforeUnmount(() => {
             :spellcheck="store.spellcheckEnabled"
             :create-linked-page="createLinkedPage"
             @update:model-value="onBodyChange"
+            @source-dirty="blockSourceDirty = $event"
             @navigate="store.openPage($event)"
           >
             <template #meta>

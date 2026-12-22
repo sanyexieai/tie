@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { Page, StorageSource } from '@/types'
+import { trackExitWrite } from '@/services/windows-exit'
 import { embedImageFile, isImageFile, normalizeImageFile } from '@/services/attachments'
 import type { UploadItem } from '@/services/dropped-files'
 import { copyUploadedFile } from '@/services/file-copy-upload'
@@ -41,7 +42,11 @@ async function imageFile(item: UploadItem, title: string) {
   return named
 }
 
-export async function uploadPageFile(
+export function uploadPageFile(...args: Parameters<typeof performUpload>) {
+  return trackExitWrite(() => performUpload(...args))
+}
+
+async function performUpload(
   page: Page | null,
   sources: StorageSource[],
   input: File | UploadItem,
