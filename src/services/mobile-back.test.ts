@@ -64,7 +64,7 @@ describe('mobile-back handler contract', () => {
     let atHome = true
     installMobileBackHandler({
       onHome: () => atHome,
-      goBack: () => true,
+      goBack: () => !atHome,
       showLeaveHint,
     })
     expect(backWindow().__tieHandleAndroidBack?.()).toBe(false)
@@ -74,6 +74,31 @@ describe('mobile-back handler contract', () => {
     atHome = true
     expect(backWindow().__tieHandleAndroidBack?.()).toBe(false)
     expect(showLeaveHint).toHaveBeenCalledTimes(2)
+    uninstallMobileBackHandler()
+  })
+
+  it('closes a home screen mode before leaving and clears a previously armed exit', async () => {
+    const { installMobileBackHandler, uninstallMobileBackHandler } = await import('@/services/mobile-back')
+    const showLeaveHint = vi.fn()
+    let modeOpen = false
+    installMobileBackHandler({
+      onHome: () => true,
+      goBack: () => {
+        if (!modeOpen) return false
+        modeOpen = false
+        return true
+      },
+      showLeaveHint,
+    })
+    expect(backWindow().__tieHandleAndroidBack?.()).toBe(false)
+    expect(showLeaveHint).toHaveBeenCalledOnce()
+    modeOpen = true
+    expect(backWindow().__tieHandleAndroidBack?.()).toBe(false)
+    expect(modeOpen).toBe(false)
+    expect(showLeaveHint).toHaveBeenCalledOnce()
+    expect(backWindow().__tieHandleAndroidBack?.()).toBe(false)
+    expect(showLeaveHint).toHaveBeenCalledTimes(2)
+    expect(backWindow().__tieHandleAndroidBack?.()).toBe(true)
     uninstallMobileBackHandler()
   })
 })

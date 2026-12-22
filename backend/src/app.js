@@ -36,8 +36,8 @@ import { deleteWorkspaceView, getWorkspaceView, listWorkspaceViews, saveWorkspac
 import { allows, memberRole, presentWorkspace, workspaceKind } from './access.js'
 import {
   SHARE_ROLES, addShareMember, assertSharedDelete, assertSharedWrite, deleteShare, deleteWorkspaceShares, getShare,
-  hasSharesIn, listSharesFor, removeShareMember, setShareMemberRole, shareByLinkToken, shareDetail, shareForPage, shareRoleForChain,
-  sharedPagesFor, updateShareLink,
+  hasSharesIn, listSharesFor, publicShareDocument, removeShareMember, setShareMemberRole, shareByLinkToken, shareDetail, shareForPage, shareRoleFor,
+  sharedPagesFor, updateShareLink, updateShareView,
 } from './shares.js'
 import {
   acquireLease, addMember, assertCanGrant, assertTeamDelete, assertTeamWrite, createTeam, readLease, releaseLease,
@@ -52,8 +52,10 @@ export function createApp(options = {}) {
   const jwtSecret = resolveJwtSecret(options)
   assertProductionReady({ jwtSecret })
   const app = express()
-  const adminDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'admin')
-  const meDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'me')
+  const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public')
+  const adminDir = path.join(publicDir, 'admin')
+  const meDir = path.join(publicDir, 'me')
+  const shareDir = path.join(publicDir, 'share')
 
   app.use(createCorsMiddleware())
   app.use((req, res, next) => {
@@ -117,7 +119,7 @@ function findPageWorkspace(req, minRole, pageId = req.params.pageId) {
   const member = memberRole(workspace, req.user.sub)
   if (member) return allows(member, minRole) ? workspace : null
   if (workspaceKind(workspace) === 'team') return null
-  return allows(shareRoleForChain(workspace.id, pageId, req.user.sub), minRole) ? workspace : null
+  return allows(shareRoleFor(workspace.id, pageId, req.user.sub), minRole) ? workspace : null
 }
 
 function sharedAccess(workspace, userId) {
@@ -157,6 +159,23 @@ app.use((req, res, next) => {
   next()
 })
 app.use('/me', express.static(meDir, { index: 'index.html', redirect: false }))
+app.use('/share', express.static(shareDir, { index: false, redirect: false }))
+app.get('/s/:token', (req, res) => {
+  res.redirect(302, `/#/s/${encodeURIComponent(req.params.token)}`)
+})
+app.get('/api/v1/public/shares/:token', (req, res) => {
+  try {
+    res.set('cache-control', 'no-store')
+    res.json(publicShareDocument(req.params.token))
+  } catch (error) { handleError(res, error) }
+})
+app.get('/api/v1/public/shares/:token/pages/:pageId', (req, res) => {
+  try {
+    assertResourceId(req.params.pageId)
+    res.set('cache-control', 'no-store')
+    res.json(publicShareDocument(req.params.token, req.params.pageId))
+  } catch (error) { handleError(res, error) }
+})
 
 app.get('/health', (req, res) => {
   const mcp = mcpStatus()
@@ -593,7 +612,13 @@ app.put('/api/v1/workspaces/:workspaceId/files/:fileId/blob/:blobName', auth, ex
   if (!workspace) return res.status(404).json({ message: '工作区不存在' })
   try {
     const data = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body ?? [])
-    const blobName = saveWorkspaceFileBlob(workspace.id, req.params.fileId, req.params.blobName, data)
+    const offsetHeader = req.get('x-tie-offset')
+    const totalHeader = req.get('x-tie-total')
+    if ((offsetHeader == null) !== (totalHeader == null)) {
+      return res.status(400).json({ message: '分片需要同时提供偏移和总大小' })
+    }
+    const range = offsetHeader == null ? undefined : { offset: Number(offsetHeader), total: Number(totalHeader) }
+    const blobName = saveWorkspaceFileBlob(workspace.id, req.params.fileId, req.params.blobName, data, range)
     res.status(201).json({ blobName })
   } catch (error) { handleError(res, error) }
 })
@@ -764,6 +789,14 @@ app.delete('/api/v1/shares/:shareId/members/:accountId', auth, (req, res) => {
   try {
     removeShareMember(req.params.shareId, req.user.sub, req.params.accountId)
     res.status(204).end()
+  } catch (error) { handleError(res, error) }
+})
+
+app.patch('/api/v1/shares/:shareId/view', auth, (req, res) => {
+  try {
+    const body = req.body ?? {}
+    updateShareView(ownedShare(req).id, req.user.sub, { includeSubtree: body.includeSubtree, linkDepth: body.linkDepth })
+    res.json(shareDetail(getShare(req.params.shareId), req.user.sub))
   } catch (error) { handleError(res, error) }
 })
 

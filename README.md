@@ -112,7 +112,7 @@ MCP 开关、`tie-cli` 路径和标签建议的接口写在管理后台「服务
 
 ### 桌面端（推荐）
 
-1. 从 Release 下载对应平台的 `.deb` / `.rpm` / `.msi` / `.dmg` 安装包。
+1. 从 [PackHub 版本信息](https://3ye.co:32810/v1/tie/latest.json) 获取对应平台的安装包；默认桌面发布提供 Linux `.deb` 和 Windows NSIS `.exe`，GitHub Release 保留手动发布渠道。
 2. 首次启动会自动在应用数据目录创建工作区与欢迎页。
 3. 在「存储设置」中添加本地目录、SMB 挂载路径、S3 或自定义后台。
 
@@ -123,7 +123,7 @@ npm install
 npm run tauri:build
 ```
 
-产物位于 `src-tauri/target/release/bundle/`。
+上述单平台构建产物位于 `src-tauri/target/release/bundle/`。正式客户端批次使用 `npm run build:clients`，构建并核验 Linux DEB 和 Windows NSIS，产物归档到 `release/clients/<版本>-<时间>/`；详见 [客户端发布说明](docs/publish-clients.md)。
 
 ### 浏览器演示模式
 
@@ -165,9 +165,9 @@ Tie 内的页面 ID 与跨源链接写在 Markdown Frontmatter 中；迁移目�
 - 不支持后台工作区 ↔ backend-s3 Provider 互迁，也不支持两个 backend-s3 Provider 互迁
 - 涉及后台源的页面迁移**不保留**历史版本（file ↔ S3 迁移会保留）
 - 浏览器模式不支持 `tie://asset/` 真实附件存储
-- Linux AppImage 安装包尚未提供（当前 Release 为 deb/rpm；Windows 为 msi/nsis）
-- 桌面版支持应用内自动更新（默认 PackHub，GitHub 为回退；需 Release 已签名）；浏览器演示模式与 Android 精简版不支持
-- Agent 知识库：在设置里按客户端一键检查、配置和验证。云端可用且已登录时直接配置 HTTP；未配置云端或未登录时使用明确本地模式，云端降级需要确认。无应用的远程 Agent 使用 HTTP 和 MCP token。详见 [Agent 接入](docs/agent-mcp.md)。`packages/tie-mcp` 只放 Skill 模板
+- Linux AppImage 安装包尚未提供；默认客户端发布为 Linux DEB 和 Windows NSIS，单平台构建仍可生成 RPM / MSI
+- 桌面版支持应用内自动更新；Android 支持检查更新、下载 APK 并调用系统安装器。默认使用 PackHub 更新清单，GitHub 为备用源；浏览器演示模式不支持安装更新。
+- Agent 知识库：在设置里验证连接并复制通用 MCP 接入提示词，也可展开快捷配置，为实际发现的客户端一键配置。云端可用且已登录时直接配置 HTTP；未配置云端或未登录时使用明确本地模式，云端降级需要确认。无应用的远程 Agent 使用 HTTP 和 MCP token。详见 [Agent 接入](docs/agent-mcp.md)。`packages/tie-mcp` 只放 Skill 模板
 
 ## 运行
 
@@ -196,10 +196,22 @@ Windows 需已安装 [WebView2](https://developer.microsoft.com/microsoft-edge/w
 npm run tauri:build
 # 或显式指定：
 npm run tauri:build:linux    # deb + rpm
-npm run tauri:build:windows  # msi + nsis
+npm run tauri:build:windows  # Windows x64 NSIS（显式 MSVC target）
 ```
 
-推送版本 tag（如 `v1.0.0`）后，GitHub Actions 会自动构建 Linux / Windows 安装包并发布到 [Releases](../../releases)。详见 [`RELEASE.md`](RELEASE.md)。
+正式客户端发布在本机构建、核验后上传 PackHub：
+
+```bash
+npm run version:prepare -- patch   # 需要升级版本时执行，仅同步源码版本
+npm run build:clients              # 构建 Linux DEB + Windows x64 NSIS 并核验，不上传
+npm run release -- --skip-build --notes-file release-notes.md
+# 也可一次完成构建、核验与上传：
+npm run publish:clients -- --notes-file release-notes.md
+```
+
+`release` 与 `publish:clients` 是同一入口，默认包含 Linux / Windows，不包含 Android 或后台。`--platform linux|windows` 可选择单端；`--dry-run` 只显示计划，不构建、不联网、不写文件。版本在构建前确定，源码、包内与 Tauri 更新清单保持相同稳定语义版本，保留更新签名。
+
+发布不自动提交、打 tag 或推送 Git。GitHub Actions 的 `release.yml` 仅保留 `workflow_dispatch` 手动备用入口，必须先有远端 tag，再填写该 tag 触发；所有 job 都检出这个 tag 的源码，推送 `v*` tag 本身不触发发布。完整步骤见 [客户端发布说明](docs/publish-clients.md)和[发布验收清单](RELEASE.md)。
 
 Linux 构建需要 WebKitGTK、libsoup 和相关 GTK 开发库；缺少这些依赖时，前端的浏览器开发模式仍可使用。
 
@@ -213,7 +225,7 @@ npm run tauri:dev
 
 ### Android 精简版（S3 / 后台同步）
 
-Android 版**不包含**本地目录、SMB、Agent Skills、MCP 接入、应用内 OTA 更新；页面通过 **S3** 或 **自定义后台** 同步。Rust 侧按平台拆分：`common/` + `s3/` 为双端共用，`desktop/`、`credentials`、`ai_cli`、`codex_mcp`、`skills` 仅桌面编译进包。
+Android 版支持应用内检查更新、下载 APK 并调用系统安装器；不包含 SMB、Agent Skills 和 MCP 接入。Rust 侧按平台拆分：`common/` + `s3/` 为双端共用，`desktop/`、`credentials`、`ai_cli`、`codex_mcp`、`skills` 仅桌面编译进包。
 
 **环境要求：**
 
@@ -323,15 +335,18 @@ npm run tauri:android:build
 
 首次 Gradle 构建可能需 10–30 分钟。产物通常在 `src-tauri/gen/android/app/build/outputs/apk/`。
 
-推送 `v*` tag 时，GitHub Actions（`release.yml`）会自动构建并上传 `tie-<版本>-android-universal.apk` 到 Release；需在仓库 Secrets 配置 `ANDROID_KEY_*` 才会产出可安装的已签名 APK（见 [`RELEASE.md`](RELEASE.md)）。
+Android 使用上述本机脚本独立构建，完成正式签名和安装验收后再明确发布；默认桌面 `release` 不包含 Android。`app-universal-release-unsigned.apk` 不能直接安装，`android:debug -- --install-only` 使用 debug.keystore 签名只供调试。GitHub 手动备用工作流可显式启用 `include_android`，需配置 `ANDROID_KEY_*` 才能生成正式签名 APK；推送 tag 不再自动发布。见 [发布验收清单](RELEASE.md)。
+
+公共更新清单已包含 Android 后，新版本必须包含同版本 Android 包，发布器会在上传前拒绝缺失平台；同版本补发 Android 时会保留桌面条目。不要用 `--skip-manifest` 发布需要应用内发现的 Android 更新。
 
 在应用里登录自定义后台。页面先写在本地工作副本，再由 `tie sync` 对齐到该用户在后台上的工作区。
 
-### 可选：Agent 知识库（Codex / Cursor / Claude Code）
+### 可选：Agent 知识库（支持 MCP 的 Agent）
 
-- **已安装 Tie**：设置 →「Agent 知识库」→「一键检查并配置」。云端正常且已登录时，直接配置 HTTP 和每个 Agent 的独立授权；只有绑定同一云端工作区的本地目录才能保留为备用。没有可用云端登录时，选择本地工作区，以 `TIE_MCP_LOCAL_ONLY=1` 明确使用本地。
+- **已安装 Tie**：设置 →「Agent 知识库」可验证连接、复制通用接入提示词；展开「快捷配置已发现的客户端」后可一键配置检测到的客户端。云端正常且已登录时，直接配置 HTTP 和每个 Agent 的独立授权；只有绑定同一云端工作区的本地目录才能保留为备用。没有可用云端登录时，选择本地工作区，以 `tie --workspace <工作区路径> mcp --local-only` 明确使用本地。
+- **运行环境**：安装后的首次启动及后续启动、登录时，在应用数据目录更新 `runtime-environment.json`，由 CLI 自动加载共享非敏感环境到当前进程，无需在每个 MCP 配置中重复填写，也不修改系统全局环境。登录凭据和独立 MCP token 保留在私有会话或客户端凭据中。
 - **已有云端配置故障**：不会自动覆盖成本地；确认所用副本后再切换。旧版云端优先的 stdio 桥接同样需要确认。切回 HTTP 前必须完成原本地工作区的同步并处理冲突。
-- **没有本地应用**：网页中填写 MCP 地址和令牌可验证真实 HTTP 连接，按 Codex/Cursor/Claude Code 复制接入提示词。令牌不进入提示词，客户端通过凭据设置或私有环境变量取得。已有有效配置时提示词只要求重连验收，不覆盖授权。
+- **没有本地应用**：网页中填写 MCP 地址和令牌可验证真实 HTTP 连接，复制通用接入提示词供当前 Agent 使用。令牌不进入提示词，由客户端通过自己的凭据入口取得，不预设环境变量名称。已有有效配置时提示词只要求重连验收，不覆盖授权。
 - **验收**：配置写入、Tie 服务验证和 Agent 当前会话验收分别显示。检查实际握手、工具、`tie_doctor.transport`、分类树及可读普通页；空库或只有加密页时说明未验收正文。Tie 内检查不代表其他 Agent 的当前会话已经加载工具。
 - **命令行**：
 
@@ -368,4 +383,4 @@ cargo check --manifest-path src-tauri/Cargo.toml
 npm run tauri:build
 ```
 
-CI 在 push / PR 时自动运行上述检查（含后台 API 测试、浏览器 E2E，以及 Linux / Windows 桌面构建）。发布前请对照 [`RELEASE.md`](RELEASE.md)。
+CI 在 push / PR 时自动运行检查（含后台 API 测试、浏览器 E2E，以及 Linux / Windows 桌面构建），与本机发布入口独立。发布脚本的实包检查不能替代测试与目标设备运行验收；发布前请对照 [`RELEASE.md`](RELEASE.md)。

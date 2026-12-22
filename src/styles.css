@@ -1142,7 +1142,9 @@ body.storage-source-reordering * { cursor: grabbing !important; user-select: non
   background: color-mix(in srgb, #c45c4a 18%, var(--bg-elevated));
 }
 .backend-dialog { display: grid; gap: 14px; width: min(440px, 100%); max-height: calc(100vh - 40px); overflow: auto; border: 1px solid var(--border-strong); border-radius: 10px; padding: 17px; color: var(--text-secondary); background: var(--bg-elevated); box-shadow: 0 20px 50px var(--shadow); }
-.backend-dialog.storage-settings-dialog { width: min(560px, 100%); }
+.backend-dialog.storage-settings-dialog { display: flex; flex-direction: column; gap: 0; width: min(560px, 100%); overflow: hidden; padding: 0; }
+.storage-settings-dialog > header { flex-shrink: 0; padding: 17px; }
+.storage-settings-body { display: grid; gap: 14px; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 17px 17px; }
 .backend-dialog header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }.backend-dialog header div { display: grid; gap: 3px; }.backend-dialog header strong { color: var(--text); font-size: 15px; }.backend-dialog header small { color: var(--text-subtle); font-size: 11px; }.backend-dialog header > button, .backend-link-button, .backend-workspace-heading button, .backend-account button { border: 0; border-radius: 5px; color: var(--text-subtle); background: transparent; }.backend-dialog header > button { padding: 0 3px; font-size: 19px; line-height: 1; }.backend-dialog header > button:hover, .backend-link-button:hover, .backend-workspace-heading button:hover { color: var(--text-secondary); background: var(--bg-hover); }
 .backend-mode-tabs { display: flex; gap: 4px; border-bottom: 1px solid #ebe6de; padding-bottom: 8px; }.backend-mode-tabs button { border: 0; border-radius: 5px; padding: 5px 9px; color: #837b72; background: transparent; font-size: 12px; }.backend-mode-tabs button.selected { color: #4f5f4f; background: #eaf1e7; }
 .backend-temp-choice { display: grid; gap: 12px; border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border)); border-radius: 8px; padding: 12px; background: color-mix(in srgb, var(--accent-soft) 70%, var(--bg-elevated)); }
@@ -1523,6 +1525,20 @@ body.storage-source-reordering * { cursor: grabbing !important; user-select: non
 .tiptap-content a.file-link-relative::before {
   border-radius: 2px;
   background: #5f7a66;
+}
+.tiptap-content a[href^="tie://upload/"],
+.tiptap-content a.file-link-uploading {
+  opacity: 0.78;
+}
+.file-upload-meter {
+  margin-left: 4px;
+  color: #6d8a74;
+  font-size: 0.75em;
+  font-variant-numeric: tabular-nums;
+  vertical-align: baseline;
+}
+.file-upload-meter.is-error {
+  color: var(--danger, #b42318);
 }
 /* 本机登记 / absolute：空心圆 */
 .tiptap-content a[href^="tie://file/"],
@@ -2684,9 +2700,18 @@ body.page-tree-reordering { touch-action: none; }
 }
 .app-shell.mobile-notion .mobile-editor-pane .editor-statusbar {
   flex-shrink: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
   min-height: calc(44px + var(--mobile-bottom-inset));
   padding: 8px calc(10px + var(--safe-right)) var(--mobile-bottom-inset) calc(10px + var(--safe-left));
   gap: 8px;
+}
+.app-shell.mobile-notion .mobile-editor-pane .editor-statusbar > button,
+.app-shell.mobile-notion .mobile-editor-pane .editor-statusbar > .word-count,
+.app-shell.mobile-notion .mobile-editor-pane .editor-statusbar > .status-divider {
+  flex: 0 0 auto;
+  margin: 0;
+  white-space: nowrap;
 }
 .app-shell.mobile-notion .mobile-editor-pane .editor-statusbar button {
   min-height: 40px;
@@ -2695,6 +2720,8 @@ body.page-tree-reordering { touch-action: none; }
   font-size: 13px;
   border-radius: 8px;
 }
+.statusbar-overflow-menu p { margin: 0; padding: 8px 10px; color: var(--text-subtle); font-size: 13px; }
+.statusbar-overflow-menu button { min-height: 40px; font-size: 14px; }
 .app-shell.mobile-notion .mobile-editor-pane .editor-statusbar .word-count {
   padding: 8px 6px;
   font-size: 12px;

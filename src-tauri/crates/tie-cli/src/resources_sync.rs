@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 use tie_local::{merge_file_metadata, page_asset_dir, LocalWorkspace};
@@ -192,6 +193,39 @@ fn check_file(meta: &Value) -> Result<&str, String> {
     Ok(id)
 }
 
+fn upload_copy_blob(client: &Client, url: &str, token: &str, path: &Path) -> Result<(), String> {
+    const CHUNK: u64 = 8 * 1024 * 1024;
+    let total = fs::metadata(path).map_err(|error| format!("文件副本尚未同步：{error}"))?.len();
+    let name = path.file_name().and_then(|item| item.to_str()).ok_or("文件副本名称无效")?;
+    let mut file = fs::File::open(path).map_err(|error| format!("文件副本尚未同步：{error}"))?;
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; CHUNK as usize];
+    loop {
+        let want = std::cmp::min(CHUNK, total.saturating_sub(offset)) as usize;
+        let body = if want == 0 {
+            Vec::new()
+        } else {
+            file.read_exact(&mut buf[..want]).map_err(|error| format!("文件副本尚未同步：{error}"))?;
+            buf[..want].to_vec()
+        };
+        checked(
+            client
+                .put(format!("{url}/blob/{name}"))
+                .bearer_auth(token)
+                .header("content-type", "application/octet-stream")
+                .header("x-tie-offset", offset.to_string())
+                .header("x-tie-total", total.to_string())
+                .body(body)
+                .send(),
+        )?;
+        offset += want as u64;
+        if offset >= total {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn upload_file(
     client: &Client,
     base: &str,
@@ -204,20 +238,7 @@ fn upload_file(
     let id = field(meta, "id");
     let url = format!("{base}/files/{id}");
     if field(meta, "mode") == "copy" {
-        let path = copy_path(root, meta)?;
-        let bytes = fs::read(&path).map_err(|error| format!("文件副本尚未同步：{error}"))?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or("文件副本名称无效")?;
-        checked(
-            client
-                .put(format!("{url}/blob/{name}"))
-                .bearer_auth(token)
-                .header("content-type", "application/octet-stream")
-                .body(bytes)
-                .send(),
-        )?;
+        upload_copy_blob(client, &url, token, &copy_path(root, meta)?)?;
     }
     checked(client.put(url).bearer_auth(token).json(meta).send())?;
     Ok(())

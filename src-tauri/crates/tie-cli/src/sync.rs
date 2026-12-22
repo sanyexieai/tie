@@ -28,6 +28,12 @@ pub fn account(
     } else {
         backend_sync::login(url, email, password)?
     };
+    if let Err(error) = tie_local::runtime_environment::prepare(
+        &tie_local::backend_session::app_data_dir()?,
+        std::env::current_exe().ok().as_deref(),
+    ) {
+        eprintln!("[tie] CLI environment refresh skipped: {error}");
+    }
     print_status(&Some(value))
 }
 

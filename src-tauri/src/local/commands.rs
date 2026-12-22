@@ -3,10 +3,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, Manager};
 use tie_storage::fs_path;
 use tie_storage::file_meta;
 use tie_storage::identity::load_or_create_device_identity;
@@ -704,8 +705,118 @@ pub(crate) fn read_native_file_bytes(path: String) -> Result<Vec<u8>, String> {
     fs::read(&abs).map_err(|error| error.to_string())
 }
 
+const UPLOAD_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+fn require_upload_file_id(file_id: &str) -> Result<&str, String> {
+    let id = file_id.trim();
+    if !id.starts_with("file_") || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        return Err("fileId 无效".into());
+    }
+    Ok(id)
+}
+
 #[tauri::command]
-pub(crate) fn write_temp_file_bytes(file_name: String, data: Vec<u8>) -> Result<String, String> {
+pub(crate) async fn import_workspace_copy(
+    app: AppHandle,
+    root: String,
+    path: String,
+    title: Option<String>,
+    source_id: Option<String>,
+    upload_id: String,
+) -> Result<WorkspaceFileResource, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        import_workspace_copy_blocking(app, root, path, title, source_id, upload_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn import_workspace_copy_blocking(
+    app: AppHandle,
+    root: String,
+    path: String,
+    title: Option<String>,
+    source_id: Option<String>,
+    upload_id: String,
+) -> Result<WorkspaceFileResource, String> {
+    let root_path = PathBuf::from(root.trim());
+    if root_path.as_os_str().is_empty() {
+        return Err("工作区根目录无效".into());
+    }
+    let abs = resolve_abs_path(&path)?;
+    let meta = FileRegistry::new(&root_path, source_id.as_deref()).ingest_reporting(
+        "copy",
+        &abs,
+        title.as_deref(),
+        |loaded, total| {
+            let _ = app.emit(
+                "file-upload-progress",
+                json!({ "id": &upload_id, "loaded": loaded, "total": total }),
+            );
+        },
+    )?;
+    resource_from_meta(&root_path, &meta).ok_or_else(|| "写入文件资源后读取失败".to_string())
+}
+
+#[tauri::command]
+pub(crate) fn begin_workspace_upload(root: String, ext: String, source_id: Option<String>) -> Result<String, String> {
+    let root_path = PathBuf::from(root.trim());
+    if root_path.as_os_str().is_empty() {
+        return Err("工作区根目录无效".into());
+    }
+    FileRegistry::new(&root_path, source_id.as_deref()).begin_copy(ext.trim())
+}
+
+#[tauri::command]
+pub(crate) fn write_workspace_upload_chunk(
+    root: String,
+    file_id: String,
+    offset: u64,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    if data.len() as u64 > UPLOAD_CHUNK_BYTES {
+        return Err("分片不能超过 8 MB".into());
+    }
+    let root_path = PathBuf::from(root.trim());
+    let id = require_upload_file_id(&file_id)?;
+    FileRegistry::new(&root_path, None).append_copy(id, offset, &data)
+}
+
+#[tauri::command]
+pub(crate) fn finish_workspace_upload(
+    root: String,
+    file_id: String,
+    title: String,
+    source_name: String,
+    source_id: Option<String>,
+) -> Result<WorkspaceFileResource, String> {
+    let root_path = PathBuf::from(root.trim());
+    let id = require_upload_file_id(&file_id)?;
+    let meta = FileRegistry::new(&root_path, source_id.as_deref()).finish_copy(id, title.trim(), source_name.trim())?;
+    resource_from_meta(&root_path, &meta).ok_or_else(|| "写入文件资源后读取失败".to_string())
+}
+
+#[tauri::command]
+pub(crate) fn read_native_file_range(path: String, offset: u64, length: u64) -> Result<Vec<u8>, String> {
+    if length > UPLOAD_CHUNK_BYTES {
+        return Err("分片不能超过 8 MB".into());
+    }
+    if crate::saf::is_content_uri(&path) {
+        return Err("该路径不能分片读取".into());
+    }
+    let abs = resolve_abs_path(&path)?;
+    let mut file = fs::File::open(&abs).map_err(|error| error.to_string())?;
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(offset)).map_err(|error| error.to_string())?;
+    let mut buf = vec![0u8; length as usize];
+    file.read_exact(&mut buf).map_err(|error| error.to_string())?;
+    Ok(buf)
+}
+
+#[tauri::command]
+pub(crate) fn write_temp_file_bytes(app: AppHandle, file_name: String, data: Vec<u8>) -> Result<String, String> {
     if data.len() > 20 * 1024 * 1024 {
         return Err("缓存文件不能超过 20 MB".into());
     }
@@ -715,7 +826,12 @@ pub(crate) fn write_temp_file_bytes(file_name: String, data: Vec<u8>) -> Result<
         .filter(|name| !name.is_empty() && *name != "." && *name != "..")
         .unwrap_or("download.bin")
         .to_owned();
-    let dir = std::env::temp_dir().join("tie-open-files");
+    // Android cannot share std::env::temp_dir(); the app cache is covered by FileProvider.
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| error.to_string())?
+        .join("tie-open-files");
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let dest = dir.join(format!(
         "{}_{safe}",

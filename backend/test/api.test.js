@@ -341,6 +341,31 @@ describe('tie backend api', { concurrency: 1 }, () => {
     assert.equal(Buffer.from(blob.body).toString(), '%PDF')
   })
 
+  it('appends workspace file blobs in order and rejects a gap', async () => {
+    const fileId = 'file_0011223344556677'
+    const put = (offset, total, body) => request(`/api/v1/workspaces/${workspaceId}/files/${fileId}/blob/original.bin`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/octet-stream',
+        'x-tie-offset': String(offset),
+        'x-tie-total': String(total),
+      },
+      body,
+    })
+    const first = await put(0, 6, Buffer.from('abc'))
+    assert.equal(first.response.status, 201)
+    const second = await put(3, 6, Buffer.from('def'))
+    assert.equal(second.response.status, 201)
+    const blob = await request(`/api/v1/workspaces/${workspaceId}/files/${fileId}/blob`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    assert.equal(blob.response.status, 200)
+    assert.equal(Buffer.from(blob.body).toString(), 'abcdef')
+    const gap = await put(9, 12, Buffer.from('zzz'))
+    assert.equal(gap.response.status, 409)
+  })
+
   it('rejects new duplicate names and keeps legacy duplicates usable by email', async () => {
     for (const [email, status] of [['one@example.com', 200], ['two@example.com', 409]]) {
       const created = await request('/api/v1/auth/register', {

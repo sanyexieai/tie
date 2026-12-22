@@ -198,7 +198,10 @@ def self_test() -> int:
             assert result.returncode == 0, result.stderr
             assert json.loads(generated.read_text())["version"] == "1.0.51"
             publisher = Path(__file__).with_name("publish-packhub-release.py")
-            command = [sys.executable, str(publisher), str(root), "--dry-run", "--platform", "linux", "--skip-manifest"]
+            windows = root / "Tie_1.0.51_x64-setup.exe"
+            windows.write_bytes(b"MZ" + b"metadata fixture")
+            windows.with_name(windows.name + ".sig").write_text("signature fixture")
+            command = [sys.executable, str(publisher), str(root), "--dry-run", "--platform", "windows", "--skip-manifest"]
             result = subprocess.run(command, env=env, capture_output=True, text=True)
             assert result.returncode == 0, result.stderr
             assert json.loads(result.stdout)["version"] == "1.0.51"

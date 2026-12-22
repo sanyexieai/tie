@@ -68,7 +68,7 @@ test('reports native sync conflicts without pretending the workspace is synchron
   await openSyncWorkspace(page, { platform: 'android' })
   const status = page.getByRole('status', { name: '同步状态', exact: true })
   await page.evaluate(() => window.__tieSyncTest.finish({ pushed: 0, pulled: 0, conflicts: ['pg_progress'] }))
-  await expect(status).toContainText('1 个同步冲突')
+  await expect(status).toContainText('1 项需处理')
   await expect(status).not.toContainText('已同步')
   await expect(status.getByRole('button', { name: '刷新', exact: true })).toBeEnabled()
 })

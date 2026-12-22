@@ -27,6 +27,10 @@ pub fn app_data_dir() -> Result<PathBuf, String> {
             return Ok(path);
         }
     }
+    default_app_data_dir()
+}
+
+pub fn default_app_data_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         let appdata = std::env::var("APPDATA").map_err(|_| "找不到应用数据目录".to_owned())?;

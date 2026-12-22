@@ -3,8 +3,6 @@ import path from 'node:path'
 import { store } from './store.js'
 import { indexEntryFromMeta, mergeFileMetadata, normalizeFileMeta, resourceFromMeta } from '../../shared/file-meta.js'
 
-const MAX_REMOTE_COPY_BYTES = 20 * 1024 * 1024
-
 export { indexEntryFromMeta, normalizeFileMeta, resourceFromMeta }
 
 export function sanitizeFileId(fileId) {
@@ -111,22 +109,41 @@ export function upsertWorkspaceFileMeta(workspaceId, raw) {
   })
 }
 
-export function saveWorkspaceFileBlob(workspaceId, fileId, blobName, data) {
+function blobError(message, status) {
+  const error = new Error(message)
+  error.status = status
+  return error
+}
+
+export function saveWorkspaceFileBlob(workspaceId, fileId, blobName, data, range) {
   const id = sanitizeFileId(fileId)
   const name = sanitizeBlobName(blobName)
-  if (!data?.length) {
-    const error = new Error('导入内容为空')
-    error.status = 400
-    throw error
-  }
-  if (data.length > MAX_REMOTE_COPY_BYTES) {
-    const error = new Error('远程导入不能超过 20 MB，请改用登记或缩小文件')
-    error.status = 413
-    throw error
-  }
+  const bytes = data ?? Buffer.alloc(0)
   const dir = path.join(filesRoot(workspaceId), id)
   fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(path.join(dir, name), data)
+  const dest = path.join(dir, name)
+  if (!range) {
+    if (!bytes.length) throw blobError('导入内容为空', 400)
+    fs.writeFileSync(dest, bytes)
+    return name
+  }
+  const offset = Number(range.offset)
+  const total = Number(range.total)
+  if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(total) || total < 0 || offset + bytes.length > total) {
+    throw blobError('分片范围无效', 400)
+  }
+  if (total === 0) {
+    fs.writeFileSync(dest, Buffer.alloc(0))
+    return name
+  }
+  if (!bytes.length) throw blobError('导入内容为空', 400)
+  if (offset === 0) {
+    fs.writeFileSync(dest, bytes)
+    return name
+  }
+  const current = fs.existsSync(dest) ? fs.statSync(dest).size : 0
+  if (current !== offset) throw blobError('分片偏移不连续', 409)
+  fs.appendFileSync(dest, bytes)
   return name
 }
 

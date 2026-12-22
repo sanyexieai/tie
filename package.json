@@ -1,7 +1,7 @@
 {
   "name": "tie",
   "private": true,
-  "version": "1.0.79",
+  "version": "1.0.93",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -18,7 +18,7 @@
     "tauri:dev": "node scripts/tauri-dev.mjs",
     "tauri:build": "node scripts/tauri-build.mjs",
     "tauri:build:linux": "node scripts/tauri-build.mjs --bundles deb,rpm",
-    "tauri:build:windows": "node scripts/tauri-build.mjs --bundles msi,nsis",
+    "tauri:build:windows": "node scripts/tauri-build.mjs --target x86_64-pc-windows-msvc --bundles nsis",
     "tauri:android:dev": "node scripts/tauri-android-dev.mjs",
     "tauri:android:build": "tauri android build",
     "android:emulator:setup": "bash scripts/setup-android-emulator.sh",
@@ -29,7 +29,11 @@
     "test:tie-local": "cargo test -p tie-local --manifest-path src-tauri/Cargo.toml",
     "tie": "cargo run -q -p tie-cli --manifest-path src-tauri/Cargo.toml --",
     "tie:prepare": "node scripts/prepare-tie-cli.mjs",
-    "release": "node scripts/release-version.mjs",
+    "release": "python3 scripts/publish-clients.py",
+    "publish:clients": "python3 scripts/publish-clients.py",
+    "build:clients": "python3 scripts/publish-clients.py --build-only",
+    "version:prepare": "node scripts/release-version.mjs --prepare-only",
+    "test:release": "python3 scripts/publish-clients.test.py && python3 scripts/publish-packhub-release.test.py && python3 scripts/merge-updater-manifest.py --self-test",
     "packhub:publish": "python3 scripts/publish-packhub-release.py"
   },
   "dependencies": {

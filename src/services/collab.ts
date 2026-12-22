@@ -20,9 +20,13 @@ export function inviteLink(token: string) {
   return `${window.location.origin}${window.location.pathname}#/invite/${token}`
 }
 
+export function shareWebLink(endpoint: string, token: string) {
+  return `${endpoint.replace(/\/+$/, '')}/s/${token}`
+}
+
 export function parseInviteToken(input: string) {
   const text = input.trim()
-  const fromLink = text.match(/#\/invite\/([A-Za-z0-9_-]{16,128})/)
+  const fromLink = text.match(/(?:#\/invite\/|\/s\/)([A-Za-z0-9_-]{16,128})/)
   if (fromLink) return fromLink[1]!
   return /^[A-Za-z0-9_-]{16,128}$/.test(text) ? text : null
 }

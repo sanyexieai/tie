@@ -90,7 +90,7 @@ pub fn pick_native_resource(app: AppHandle, kind: String) -> Result<Option<SafPi
 }
 
 #[tauri::command]
-pub fn open_native_resource(path: String) -> Result<(), String> {
+pub fn open_native_resource(path: String, title: Option<String>) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("路径不能为空".into());
@@ -98,6 +98,24 @@ pub fn open_native_resource(path: String) -> Result<(), String> {
     if is_content_uri(trimmed) {
         return android_open(trimmed);
     }
+    android_open_file(trimmed, title.unwrap_or_default().trim())
+}
+
+#[cfg(target_os = "android")]
+fn android_open_file(path: &str, title: &str) -> Result<(), String> {
+    let file = std::path::Path::new(path);
+    if !file.is_file() {
+        return Err(if file.is_dir() {
+            "Android 不能直接打开目录".into()
+        } else {
+            "找不到文件".into()
+        });
+    }
+    android_jni::open_file(path, title)
+}
+
+#[cfg(not(target_os = "android"))]
+fn android_open_file(_path: &str, _title: &str) -> Result<(), String> {
     Err("请使用系统打开器打开本机路径".into())
 }
 
@@ -264,6 +282,26 @@ mod android_jni {
                 "open",
                 "(Landroid/content/Context;Ljava/lang/String;)V",
                 &[JValue::Object(&context), JValue::Object(&uri_obj)],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn open_file(path: &str, title: &str) -> Result<(), String> {
+        with_env(|env, context| {
+            let class = env.find_class(BRIDGE).map_err(|error| error.to_string())?;
+            let path_obj = string_arg(env, path)?;
+            let title_obj = string_arg(env, title)?;
+            env.call_static_method(
+                &class,
+                "openPath",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(&context),
+                    JValue::Object(&path_obj),
+                    JValue::Object(&title_obj),
+                ],
             )
             .map_err(|error| error.to_string())?;
             Ok(())

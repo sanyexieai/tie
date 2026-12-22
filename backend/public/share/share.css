@@ -1,0 +1,21 @@
+:root { color-scheme: light; }
+body { margin: 0; background: #f6f3ec; color: #1c1917; }
+.layout { display: grid; grid-template-columns: 16rem minmax(0, 1fr); min-height: 100vh; }
+.layout.single { grid-template-columns: minmax(0, 1fr); }
+nav { padding: 1.25rem 1rem; border-right: 1px solid #e4dccf; background: #fbf8f3; }
+nav strong { display: block; margin-bottom: .75rem; }
+nav button { display: block; width: 100%; text-align: left; font: inherit; border: 0; background: transparent; color: inherit; padding: .35rem .5rem; border-radius: 6px; cursor: pointer; }
+nav button.on { background: #efe6d8; }
+article { max-width: 44rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; font-family: "Iowan Old Style", Palatino, Georgia, serif; line-height: 1.65; }
+article h1 { font-size: 2rem; margin: 0 0 1rem; }
+.body :is(h2, h3) { margin: 1.4rem 0 .4rem; }
+.body p { margin: .6rem 0; }
+.body pre { overflow: auto; padding: .75rem 1rem; background: #fffdf8; border: 1px solid #e4dccf; border-radius: 8px; }
+.body a { color: #9a3412; }
+.note, .empty { color: #78716c; }
+.note { margin-top: 2rem; font-size: .9rem; }
+.empty { padding: 3rem 1.25rem; text-align: center; }
+@media (max-width: 720px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  nav { border-right: 0; border-bottom: 1px solid #e4dccf; }
+}

@@ -1,13 +1,24 @@
 import {
   cachedFileKind,
   cachedFileMode,
+  cachedFileResource,
   fileLinkClass as workspaceFileLinkClass,
   ingestRegisteredFile,
   openRegisteredFile,
   resourceAvailability,
 } from '@/services/files'
 import { getPlatformAccess } from '@/services/platform-access'
+import {
+  backendService,
+  isBackendManagedS3SourceId,
+  isBackendSourceId,
+  parseBackendProviderId,
+  parseBackendWorkspaceId,
+} from '@/services/backend'
+import { currentBackendProfile } from '@/services/backend-profile'
 import { blobStoreFor } from '@/services/storage/blobs'
+import { basenameOf, fileIdFromFilesRelative } from '@/services/storage/blobs-path'
+import { openDownloadedCopy } from '@/services/storage/blobs-remote'
 import { isCrossSourceLink, sourceChipLabel } from '@/services/link-actions'
 import {
   buildFileUrl,
@@ -147,27 +158,49 @@ export async function openLocalLink(
   if (link.kind === 'absolute') throw new Error('旧绝对路径尚未绑定设备，请选择本机路径登记后再打开。')
 
   if (link.kind === 'workspace-file') {
-    const source = sourceById(options?.sources, resolvedSourceId(link, options))
+    const sourceId = resolvedSourceId(link, options)
+    const source = sourceById(options?.sources, sourceId)
     if (!source) {
+      if (sourceId && await openUnlistedCloudCopy(sourceId, link.fileId!)) return link
       throw new Error('当前链接所属存储源不是本地或 SMB，无法在本机打开登记文件。')
     }
     await openRegisteredFile(source, link.fileId!)
     return link
   }
 
-  const source = sourceById(options?.sources, resolvedSourceId(link, options))
+  const sourceId = resolvedSourceId(link, options)
+  const source = sourceById(options?.sources, sourceId)
   if (source) {
     const store = blobStoreFor(source)
     if (store.openRelative) {
       await store.openRelative(source, link.relativePath!)
       return link
     }
+  } else {
+    const fileId = fileIdFromFilesRelative(link.relativePath!)
+    if (sourceId && fileId && await openUnlistedCloudCopy(sourceId, fileId)) return link
   }
   const root = resolveFileRoot(link, options)
   if (!root) throw new Error('当前链接所属存储源不是本地或 SMB，无法打开相对路径。')
   const full = resolveRelativeToWorkspace(root, link.relativePath!)
-  await getPlatformAccess().openNative(full)
+  const fileId = fileIdFromFilesRelative(link.relativePath!)
+  const title = fileId ? cachedFileResource(source?.id, fileId)?.title : ''
+  await getPlatformAccess().openNative(full, title || undefined)
   return link
+}
+
+async function openUnlistedCloudCopy(sourceId: string, fileId: string) {
+  if (!isBackendSourceId(sourceId) && !isBackendManagedS3SourceId(sourceId)) return false
+  const profile = currentBackendProfile()
+  if (!profile.accessToken) throw new Error('请先登录后再打开云端文件')
+  const resource = isBackendSourceId(sourceId)
+    ? await backendService.getWorkspaceFile(profile, parseBackendWorkspaceId(sourceId), fileId).catch(() => null)
+    : await backendService.getProviderFile(profile, parseBackendProviderId(sourceId), fileId).catch(() => null)
+  const data = isBackendSourceId(sourceId)
+    ? await backendService.readWorkspaceFileBlob(profile, parseBackendWorkspaceId(sourceId), fileId)
+    : await backendService.readProviderFileBlob(profile, parseBackendProviderId(sourceId), fileId)
+  await openDownloadedCopy(basenameOf(resource?.title || 'download.bin'), new Uint8Array(data), resource?.mime)
+  return true
 }
 
 export function isLocalLinkHref(href: string) {

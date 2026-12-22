@@ -122,107 +122,6 @@ fn installed_mcp_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(directory)
 }
 
-fn path_separator() -> char {
-    if cfg!(windows) { ';' } else { ':' }
-}
-
-fn command_path_env() -> String {
-    let sep = path_separator();
-    let mut parts = Vec::new();
-    if let Ok(current) = std::env::var("PATH") {
-        for item in current.split(sep) {
-            if !item.is_empty() && !parts.iter().any(|existing| existing == item) {
-                parts.push(item.to_owned());
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        let extra = [
-            r"C:\Program Files\nodejs",
-            r"C:\Program Files (x86)\nodejs",
-        ];
-        for item in extra {
-            if Path::new(item).is_dir() && !parts.iter().any(|existing| existing == item) {
-                parts.push(item.to_owned());
-            }
-        }
-        if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-            for item in [
-                format!(r"{profile}\AppData\Roaming\npm"),
-                format!(r"{profile}\AppData\Local\fnm_multishells"),
-                format!(r"{profile}\.fnm\current"),
-                format!(r"{profile}\scoop\apps\nodejs\current"),
-                format!(r"{profile}\scoop\shims"),
-                format!(r"{profile}\.volta\bin"),
-                format!(r"{profile}\.asdf\shims"),
-            ] {
-                if Path::new(&item).is_dir() && !parts.iter().any(|existing| existing == &item) {
-                    parts.push(item);
-                }
-            }
-            // nvm-windows: %NVM_SYMLINK% or latest under %NVM_HOME%
-            if let Ok(nvm_symlink) = std::env::var("NVM_SYMLINK") {
-                if Path::new(&nvm_symlink).is_dir()
-                    && !parts.iter().any(|existing| existing == &nvm_symlink)
-                {
-                    parts.push(nvm_symlink);
-                }
-            }
-            if let Ok(nvm_home) = std::env::var("NVM_HOME") {
-                if !parts.iter().any(|existing| existing == &nvm_home) {
-                    parts.push(nvm_home);
-                }
-            }
-            let local_programs = format!(r"{profile}\AppData\Local\Programs\node");
-            if Path::new(&local_programs).is_dir()
-                && !parts.iter().any(|existing| existing == &local_programs)
-            {
-                parts.push(local_programs);
-            }
-        }
-        if let Ok(program_files) = std::env::var("ProgramFiles") {
-            let nodejs = PathBuf::from(&program_files).join("nodejs");
-            let text = nodejs.to_string_lossy().into_owned();
-            if nodejs.is_dir() && !parts.iter().any(|existing| existing == &text) {
-                parts.push(text);
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        for item in [
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/snap/bin",
-            "/opt/homebrew/bin",
-            "/home/linuxbrew/.linuxbrew/bin",
-        ] {
-            if !parts.iter().any(|existing| existing == item) {
-                parts.push(item.to_owned());
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            for item in [
-                format!("{home}/.local/bin"),
-                format!("{home}/.nvm/current/bin"),
-                format!("{home}/.fnm/current/bin"),
-                format!("{home}/.volta/bin"),
-                format!("{home}/.asdf/shims"),
-            ] {
-                if Path::new(&item).is_dir() && !parts.iter().any(|existing| existing == &item) {
-                    parts.push(item);
-                }
-            }
-        }
-    }
-
-    parts.join(&sep.to_string())
-}
-
 fn mcp_package_marker(dir: &Path) -> PathBuf {
     dir.join("SKILL.md")
 }
@@ -242,17 +141,29 @@ fn codex_tie_entry(config: &str) -> Option<toml_edit::Item> {
 }
 
 fn parse_configured_workspace_toml(config: &str) -> Option<String> {
-    codex_tie_entry(config)?.get("env")?.get("TIE_WORKSPACE")?.as_str()
-        .filter(|value| !value.is_empty()).map(str::to_owned)
+    let entry = codex_tie_entry(config)?;
+    let args: Vec<_> = entry.get("args").and_then(toml_edit::Item::as_array)
+        .map(|args| args.iter().filter_map(toml_edit::Value::as_str).collect()).unwrap_or_default();
+    workspace_arg(&args).or_else(|| entry.get("env")?.get("TIE_WORKSPACE")?.as_str()
+        .filter(|value| !value.is_empty()).map(str::to_owned))
 }
 
 fn parse_configured_workspace_json(config: &str) -> Option<String> {
     let value: Value = serde_json::from_str(config).ok()?;
-    let env = value.get("mcpServers")?.get(SERVER_NAME)?.get("env")?;
-    env.get("TIE_WORKSPACE")
+    let entry = value.get("mcpServers")?.get(SERVER_NAME)?;
+    let args: Vec<_> = entry.get("args").and_then(Value::as_array)
+        .map(|args| args.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    workspace_arg(&args).or_else(|| entry.get("env")?.get("TIE_WORKSPACE")
         .and_then(|item| item.as_str())
         .filter(|item| !item.is_empty())
-        .map(|item| item.to_owned())
+        .map(|item| item.to_owned()))
+}
+
+fn workspace_arg(args: &[&str]) -> Option<String> {
+    args.iter().enumerate().find_map(|(index, argument)| {
+        if *argument == "--workspace" { args.get(index + 1).copied() }
+        else { argument.strip_prefix("--workspace=") }
+    }).filter(|path| !path.is_empty()).map(str::to_owned)
 }
 
 fn parse_mcp_url_toml(config: &str) -> Option<String> {
@@ -311,65 +222,25 @@ fn tie_entry_uses_command_json(config: &str) -> bool {
 }
 
 
-fn change_actor_label(agent: &str) -> String {
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_default();
-    let host = host.trim();
-    if host.is_empty() {
-        agent.to_owned()
-    } else {
-        format!("{agent} · {host}")
-    }
+fn local_mcp_args(workspace: &Path) -> Vec<String> {
+    vec!["--workspace".into(), path_for_external_config(workspace).to_string_lossy().into_owned(), "mcp".into(), "--local-only".into()]
 }
 
-fn local_mcp_env(workspace: &Path, actor: &str) -> Vec<(String, String)> {
-    let mut env = vec![(
-        "TIE_WORKSPACE".to_owned(),
-        path_for_external_config(workspace).to_string_lossy().into_owned(),
-    )];
-    env.push(("TIE_MCP_LOCAL_ONLY".into(), "1".into()));
-    let actor = actor.trim();
-    if !actor.is_empty() {
-        env.push(("TIE_ACTOR".to_owned(), actor.to_owned()));
-    }
-    env.push(("PATH".into(), command_path_env()));
-    #[cfg(windows)]
-    {
-        for key in ["SystemRoot", "SYSTEMROOT", "windir", "WINDIR"] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.is_empty() {
-                    env.push((key.to_owned(), value));
-                }
-            }
-        }
-    }
-    env
+fn local_mcp_block(command: &str, workspace: &Path) -> String {
+    format!(
+        "[mcp_servers.tie]\ncommand = {}\nargs = {}\nenabled = true\n",
+        escape_toml_string(command),
+        serde_json::to_string(&local_mcp_args(workspace)).expect("string arguments"),
+    )
 }
 
-fn local_mcp_block(command: &str, workspace: &Path, actor: &str) -> String {
-    let mut block = format!(
-        "[mcp_servers.tie]\ncommand = {}\nargs = [\"mcp\"]\nenabled = true\n\n[mcp_servers.tie.env]\n",
-        escape_toml_string(command)
-    );
-    for (key, value) in local_mcp_env(workspace, actor) {
-        block.push_str(&format!("{} = {}\n", key, escape_toml_string(&value)));
-    }
-    block
-}
-
-fn local_mcp_json(command: &str, workspace: &Path, actor: &str, with_type: bool) -> Value {
+fn local_mcp_json(command: &str, workspace: &Path, with_type: bool) -> Value {
     let mut entry = Map::new();
     if with_type {
         entry.insert("type".into(), json!("stdio"));
     }
     entry.insert("command".into(), json!(command));
-    entry.insert("args".into(), json!(["mcp"]));
-    let mut env_map = Map::new();
-    for (key, value) in local_mcp_env(workspace, actor) {
-        env_map.insert(key, json!(value));
-    }
-    entry.insert("env".into(), Value::Object(env_map));
+    entry.insert("args".into(), json!(local_mcp_args(workspace)));
     Value::Object(entry)
 }
 
@@ -396,7 +267,7 @@ fn look_like_tie_cli_name(name: &str) -> bool {
 
 fn binary_serves_mcp(path: &Path) -> bool {
     let mut command = Command::new(path);
-    command.arg("--help");
+    command.args(["mcp", "--help"]);
     let Ok(output) = crate::ai_cli::run_with_timeout(command, None, MCP_PROBE_TIMEOUT) else {
         return false;
     };
@@ -408,7 +279,7 @@ fn binary_serves_mcp(path: &Path) -> bool {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    text.lines().any(|line| line.trim().starts_with("mcp"))
+    text.contains("--local-only")
 }
 
 fn find_tie_cli_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -435,11 +306,11 @@ fn find_tie_cli_in_dir(dir: &Path) -> Option<PathBuf> {
     found.into_iter().find(|path| binary_serves_mcp(path))
 }
 
-fn resolve_tie_cli_binary(app: Option<&AppHandle>) -> Option<PathBuf> {
+pub(crate) fn resolve_tie_cli_binary(app: Option<&AppHandle>) -> Option<PathBuf> {
     let running_app = current_app_exe();
     if let Ok(from_env) = std::env::var("TIE_CLI") {
         let path = PathBuf::from(from_env.trim());
-        if path.is_file() && running_app.as_ref().is_none_or(|exe| !same_file(&path, exe)) {
+        if path.is_file() && running_app.as_ref().is_none_or(|exe| !same_file(&path, exe)) && binary_serves_mcp(&path) {
             return Some(path);
         }
     }
@@ -508,7 +379,6 @@ enum TieMcpLaunch<'a> {
     Local {
         command: &'a str,
         workspace: &'a Path,
-        actor: &'a str,
     },
     Http { url: &'a str, token: &'a str },
 }
@@ -529,7 +399,7 @@ fn write_codex_config_at(config_path: &Path, launch: TieMcpLaunch<'_>) -> Result
     };
     let mut document = existing.parse::<toml_edit::DocumentMut>().map_err(|_| "Codex 配置不是有效 TOML，未覆盖原文件".to_owned())?;
     let block = match launch {
-        TieMcpLaunch::Local { command, workspace, actor } => local_mcp_block(command, workspace, actor),
+        TieMcpLaunch::Local { command, workspace } => local_mcp_block(command, workspace),
         TieMcpLaunch::Http { url, token } => format!("[mcp_servers.tie]\nurl = {}\nenabled = true\n\n[mcp_servers.tie.http_headers]\nAuthorization = {}", escape_toml_string(url), escape_toml_string(&format!("Bearer {token}"))),
     };
     let generated = block.parse::<toml_edit::DocumentMut>().map_err(|_| "无法生成 Codex MCP 配置".to_owned())?;
@@ -587,7 +457,7 @@ fn upsert_json_mcp_config(
 
     let servers = servers.as_object_mut().unwrap();
     let entry = match launch {
-        TieMcpLaunch::Local { command, workspace, actor } => local_mcp_json(command, workspace, actor, with_type),
+        TieMcpLaunch::Local { command, workspace } => local_mcp_json(command, workspace, with_type),
         TieMcpLaunch::Http { url, token } => {
             let mut entry = json!({ "url": url, "headers": { "Authorization": format!("Bearer {token}") } });
             if with_type { entry["type"] = json!("http"); }
@@ -775,6 +645,9 @@ fn collect_skill_workspaces(app: &AppHandle) -> Vec<PathBuf> {
 /// 启动 / 更新后：刷新 MCP 运行时，并用安装包模板覆盖各工作区打包 Skill（tie-memory + skills/*），再同步到 Agent Skill 目录。
 /// Skill 文件可用 ≠ 每次更新都要跑；Agent 收尾由版本化 migration 目录决定（见 tie-update）。
 fn refresh_mcp_and_skills_on_startup(app: &AppHandle) -> Result<(), String> {
+    if let Err(error) = crate::runtime_environment::prepare(app, resolve_tie_cli_binary(Some(app)).as_deref()) {
+        eprintln!("[tie] MCP environment preparation failed: {error}");
+    }
     match refresh_installed_mcp_runtime(app) {
         Ok(true) => eprintln!("[tie] MCP runtime refreshed from package"),
         Ok(false) => {}
@@ -1009,7 +882,7 @@ fn status_for(app: &AppHandle) -> Result<AgentMcpStatus, String> {
     let mcp_error = if mcp_ready {
         None
     } else {
-        Some("未找到 tie CLI".into())
+        Some("未找到支持当前 MCP 接入参数的 tie CLI，请更新 Tie".into())
     };
 
     let mut clients = Vec::new();
@@ -1032,9 +905,17 @@ fn configured_url(client: AgentClient, content: &str) -> Option<String> {
 
 fn local_only_configured(client: AgentClient, content: &str) -> bool {
     if client == AgentClient::Codex {
-        return codex_tie_entry(content).and_then(|entry| entry.get("env")?.get("TIE_MCP_LOCAL_ONLY")?.as_str().map(str::to_owned)).as_deref() == Some("1");
+        return codex_tie_entry(content).is_some_and(|entry| {
+            entry.get("args").and_then(toml_edit::Item::as_array)
+                .is_some_and(|args| args.iter().any(|arg| arg.as_str() == Some("--local-only")))
+                || entry.get("env").and_then(|env| env.get("TIE_MCP_LOCAL_ONLY")).and_then(toml_edit::Item::as_str) == Some("1")
+        });
     }
-    serde_json::from_str::<Value>(content).ok().and_then(|value| value.pointer("/mcpServers/tie/env/TIE_MCP_LOCAL_ONLY").and_then(Value::as_str).map(str::to_owned)).as_deref() == Some("1")
+    serde_json::from_str::<Value>(content).ok().is_some_and(|value| {
+        value.pointer("/mcpServers/tie/args").and_then(Value::as_array)
+            .is_some_and(|args| args.iter().any(|arg| arg.as_str() == Some("--local-only")))
+            || value.pointer("/mcpServers/tie/env/TIE_MCP_LOCAL_ONLY").and_then(Value::as_str) == Some("1")
+    })
 }
 
 fn cloud_bridge_workspace(client: AgentClient, content: &str) -> Option<PathBuf> {
@@ -1081,7 +962,7 @@ fn workspace_matches_server(workspace: &Path, url: &reqwest::Url, workspace_id: 
         })
 }
 
-fn backend_base(url: &reqwest::Url) -> reqwest::Url {
+pub(crate) fn backend_base(url: &reqwest::Url) -> reqwest::Url {
     let mut base = url.clone();
     let path = url.path().trim_end_matches('/');
     let path = path.strip_suffix("/mcp").unwrap_or(path);
@@ -1322,7 +1203,7 @@ struct AgentToken {
     created: Option<(reqwest::Url, String, String)>,
 }
 
-fn api_client() -> Result<reqwest::blocking::Client, String> {
+pub(crate) fn api_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15)).build().map_err(|_| "无法创建服务器授权连接".into())
 }
@@ -1335,6 +1216,16 @@ fn agent_token(app: &AppHandle, client: AgentClient, url: &reqwest::Url, workspa
 }
 
 fn provision_agent_token(client: AgentClient, url: &reqwest::Url, workspace_id: &str, name: &str, access_token: &str) -> Result<AgentToken, String> {
+    let token = provision_mcp_token(url, workspace_id, name, access_token)?;
+    Ok(AgentToken { client, value: token.value, created: token.created })
+}
+
+pub(crate) struct ProvisionedToken {
+    pub value: String,
+    created: Option<(reqwest::Url, String, String)>,
+}
+
+pub(crate) fn provision_mcp_token(url: &reqwest::Url, workspace_id: &str, name: &str, access_token: &str) -> Result<ProvisionedToken, String> {
     let endpoint = backend_base(url).join("api/v1/me/mcp-tokens").map_err(|_| "服务器授权地址无效".to_owned())?;
     let http = api_client()?;
     let response = http.get(endpoint.clone()).bearer_auth(access_token).send()
@@ -1348,7 +1239,7 @@ fn provision_agent_token(client: AgentClient, url: &reqwest::Url, workspace_id: 
             if response.status().is_success() {
                 if let Ok(body) = response.json::<Value>() {
                     if let Some(value) = body["token"].as_str().filter(|value| !value.is_empty()) {
-                        return Ok(AgentToken { client, value: value.to_owned(), created: None });
+                        return Ok(ProvisionedToken { value: value.to_owned(), created: None });
                     }
                 }
             }
@@ -1361,7 +1252,7 @@ fn provision_agent_token(client: AgentClient, url: &reqwest::Url, workspace_id: 
     let body: Value = response.json().map_err(|_| "服务器 MCP 授权响应无效".to_owned())?;
     let value = body["token"].as_str().filter(|value| !value.is_empty()).ok_or("服务器没有返回 MCP 授权")?.to_owned();
     let id = body.pointer("/record/id").and_then(Value::as_str).ok_or("服务器没有返回授权标识")?.to_owned();
-    Ok(AgentToken { client, value, created: Some((endpoint, access_token.to_owned(), id)) })
+    Ok(ProvisionedToken { value, created: Some((endpoint, access_token.to_owned(), id)) })
 }
 
 fn revoke_new_tokens(tokens: &[AgentToken]) {
@@ -1477,14 +1368,13 @@ fn configure_for_clients(
             } else {
                 let workspace = workspace.as_ref().expect("validated local workspace");
                 let cli = cli.as_ref().expect("validated CLI");
-                let actor = change_actor_label(client.label());
-                write_client(app, *client, TieMcpLaunch::Local { command: &path_for_external_config(cli).to_string_lossy(), workspace, actor: &actor })?;
+                write_client(app, *client, TieMcpLaunch::Local { command: &path_for_external_config(cli).to_string_lossy(), workspace })?;
                 let text = fs::read_to_string(config_path_for(app, *client)?).map_err(|_| "无法回读 Agent 配置".to_owned())?;
                 let valid = match client {
                     AgentClient::Codex => tie_entry_is_local_mcp_toml(&text),
                     _ => tie_entry_is_local_mcp_json(&text),
                 };
-                if !valid || !text.contains("TIE_MCP_LOCAL_ONLY") { return Err("Agent 本地模式配置回读失败".into()); }
+                if !valid || !local_only_configured(*client, &text) { return Err("Agent 本地模式配置回读失败".into()); }
             }
         }
         if mode == "local" {
@@ -1670,7 +1560,7 @@ mod tests {
 
     #[test]
     fn slow_cli_probe_keeps_the_async_executor_responsive() {
-        let fixture = CliFixture::new("sleep 0.5\nprintf '  mcp  Serve MCP\\n'");
+        let fixture = CliFixture::new("sleep 0.5\nprintf '  --local-only  Local MCP\\n'");
         let directory = fixture.0.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1695,6 +1585,12 @@ mod tests {
     }
 
     #[test]
+    fn cli_probe_rejects_old_binaries_without_explicit_local_mode() {
+        let fixture = CliFixture::new("printf '  mcp  Serve MCP\\n'");
+        assert!(find_tie_cli_in_dir(&fixture.0).is_none());
+    }
+
+    #[test]
     fn http_and_local_configs_preserve_other_servers_and_keep_credentials_private() {
         let fixture = CliFixture::new("exit 0");
         let workspace = fixture.0.join("notes with spaces");
@@ -1707,9 +1603,11 @@ mod tests {
         assert!(!text.contains("old.js"));
         assert_eq!(parse_mcp_url_toml(&text).as_deref(), Some("https://example.test/mcp"));
         assert_eq!(stored_http_token(AgentClient::Codex, &text).as_deref(), Some("fixture-private-token"));
-        write_codex_config_at(&config, TieMcpLaunch::Local { command: "/opt/Tie CLI/tie-cli", workspace: &workspace, actor: "Codex" }).unwrap();
+        write_codex_config_at(&config, TieMcpLaunch::Local { command: "/opt/Tie CLI/tie-cli", workspace: &workspace }).unwrap();
         let text = fs::read_to_string(&config).unwrap();
-        assert!(text.contains("TIE_MCP_LOCAL_ONLY = \"1\""));
+        assert!(local_only_configured(AgentClient::Codex, &text));
+        assert_eq!(parse_configured_workspace_toml(&text), Some(workspace.to_string_lossy().into_owned()));
+        assert!(codex_tie_entry(&text).unwrap().get("env").is_none());
         assert!(!text.contains("fixture-private-token"));
         assert!(text.contains("command = \"keep-me\""));
         for (name, with_type) in [("cursor.json", false), ("claude.json", true)] {
@@ -1721,9 +1619,12 @@ mod tests {
             assert_eq!(value["font"], 14);
             assert!(value.pointer("/mcpServers/tie/command").is_none());
             assert_eq!(value.pointer("/mcpServers/tie/type").and_then(Value::as_str), with_type.then_some("http"));
-            upsert_json_mcp_config(&path, TieMcpLaunch::Local { command: "/opt/tie-cli", workspace: &workspace, actor: "Fixture" }, with_type).unwrap();
+            upsert_json_mcp_config(&path, TieMcpLaunch::Local { command: "/opt/tie-cli", workspace: &workspace }, with_type).unwrap();
             let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(value.pointer("/mcpServers/tie/env/TIE_MCP_LOCAL_ONLY"), Some(&json!("1")));
+            assert_eq!(value.pointer("/mcpServers/tie/args"), Some(&json!(local_mcp_args(&workspace))));
+            assert_eq!(parse_configured_workspace_json(&value.to_string()), Some(workspace.to_string_lossy().into_owned()));
+            assert!(local_only_configured(AgentClient::Cursor, &value.to_string()));
+            assert!(value.pointer("/mcpServers/tie/env").is_none());
             assert!(value.pointer("/mcpServers/tie/headers").is_none());
         }
         for path in fs::read_dir(&fixture.0).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_file() && path.file_name().unwrap() != "tie-cli") {
@@ -1783,18 +1684,21 @@ mod tests {
         fs::create_dir_all(workspace.join("pages")).unwrap();
         fs::create_dir_all(workspace.join(".tie")).unwrap();
         fs::write(workspace.join(".tie/sync.json"), r#"{"engine":"backend","url":"https://example.test","workspaceId":"ws_fixture"}"#).unwrap();
-        let mut old = local_mcp_json("/opt/tie-cli", &workspace, "Cursor", false);
-        old["env"].as_object_mut().unwrap().remove("TIE_MCP_LOCAL_ONLY");
+        let old = json!({"command":"/opt/tie-cli","args":["mcp"],"env":{"TIE_WORKSPACE":workspace}});
         let text = json!({"mcpServers":{"tie":old}}).to_string();
         let old_root = cloud_bridge_workspace(AgentClient::Cursor, &text).unwrap();
         assert!(validate_bridge_switch(&old_root, &workspace, false).unwrap_err().contains("CONFIRMATION_REQUIRED"));
         assert!(validate_bridge_switch(&old_root, &workspace, true).is_ok());
         assert!(validate_bridge_switch(&old_root, &fixture.0, true).is_err());
-        let local = json!({"mcpServers":{"tie":local_mcp_json("/opt/tie-cli", &workspace, "Cursor", false)}}).to_string();
+        let local = json!({"mcpServers":{"tie":local_mcp_json("/opt/tie-cli", &workspace, false)}}).to_string();
         assert!(cloud_bridge_workspace(AgentClient::Cursor, &local).is_none());
-        let old_toml = local_mcp_block("/opt/tie-cli", &workspace, "Codex").replace("TIE_MCP_LOCAL_ONLY = \"1\"\n", "");
+        let old_toml = format!("[mcp_servers.tie]\ncommand = '/opt/tie-cli'\nargs = ['mcp']\n[mcp_servers.tie.env]\nTIE_WORKSPACE = {}\n", escape_toml_string(&workspace.to_string_lossy()));
         assert!(cloud_bridge_workspace(AgentClient::Codex, &old_toml).is_some());
-        assert!(cloud_bridge_workspace(AgentClient::Codex, &local_mcp_block("/opt/tie-cli", &workspace, "Codex")).is_none());
+        assert!(cloud_bridge_workspace(AgentClient::Codex, &local_mcp_block("/opt/tie-cli", &workspace)).is_none());
+        assert!(local_only_configured(AgentClient::Codex, &format!("{old_toml}TIE_MCP_LOCAL_ONLY = \"1\"\n")));
+        let legacy_local = json!({"mcpServers":{"tie":{"command":"/opt/tie-cli","args":["mcp"],"env":{"TIE_WORKSPACE":workspace,"TIE_MCP_LOCAL_ONLY":"1"}}}}).to_string();
+        assert!(local_only_configured(AgentClient::Cursor, &legacy_local));
+        assert!(cloud_bridge_workspace(AgentClient::Cursor, &legacy_local).is_none());
     }
 
     #[test]

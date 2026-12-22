@@ -68,6 +68,10 @@ test('HTTP MCP guards team writes and limits share recipients to their subtrees'
     assert.ok(tools.includes('tie_write'))
     for (const hidden of ['tie_view_save', 'tie_page_protection', 'tie_related', 'tie_secret_search']) assert.equal(tools.includes(hidden), false, hidden)
 
+    const closed = JSON.stringify(await guestMcp.call('tie_tree', { depth: 3 }))
+    assert.ok(closed.includes('pg_plan'))
+    assert.equal(closed.includes('pg_detail') || closed.includes('pg_secret'), false)
+    await request(`/api/v1/shares/${share.id}/view`, owner, { includeSubtree: true }, 'PATCH')
     const tree = JSON.stringify(await guestMcp.call('tie_tree', { depth: 3 }))
     assert.ok(tree.includes('pg_plan') && tree.includes('pg_detail'))
     assert.equal(tree.includes('pg_secret'), false)

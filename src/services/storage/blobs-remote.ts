@@ -61,13 +61,30 @@ async function readNativeBytes(path: string) {
   return new Uint8Array(data)
 }
 
+function raised(error: unknown, fallback: string) {
+  if (error instanceof Error && error.message.trim()) return error
+  if (typeof error === 'string' && error.trim()) return new Error(error.trim())
+  return new Error(fallback)
+}
+
+export async function openDownloadedCopy(fileName: string, data: Uint8Array, mime = 'application/octet-stream') {
+  const name = basenameOf(fileName || 'download.bin')
+  if (isTauriRuntime()) await writeTempAndOpen(name, data)
+  else downloadBytes(name, data, mime)
+}
+
 async function writeTempAndOpen(fileName: string, data: Uint8Array) {
   if (!isTauriRuntime()) throw new Error('仅桌面或 Android 客户端可打开远程副本')
-  const path = await invoke<string>('write_temp_file_bytes', {
-    fileName,
-    data: Array.from(data),
-  })
-  await getPlatformAccess().openNative(path)
+  let path: string
+  try {
+    path = await invoke<string>('write_temp_file_bytes', {
+      fileName,
+      data: Array.from(data),
+    })
+  } catch (error) {
+    throw raised(error, '无法准备文件')
+  }
+  await getPlatformAccess().openNative(path, fileName)
 }
 
 async function ingestBytesViaTempFile(
@@ -174,11 +191,16 @@ function s3Store(): SourceBlobStore {
       if (resource.mode === 'copy' && !portableCopyRelativePath(resource.storedPath)) throw new Error('副本路径必须是工作区内的相对路径')
       const checked = await resolveFileDeviceBinding(resource)
       if (checked.mode === 'link' && checked.bindingState !== 'bound') throw new Error(fileBindingUnavailableMessage(checked))
-      const path = await invoke<string>('prepare_s3_workspace_file', {
-        connection: s3ConnectionForSource(source.id),
-        fileId: resource.id,
-      })
-      await getPlatformAccess().openNative(path)
+      let path: string
+      try {
+        path = await invoke<string>('prepare_s3_workspace_file', {
+          connection: s3ConnectionForSource(source.id),
+          fileId: resource.id,
+        })
+      } catch (error) {
+        throw raised(error, '无法准备文件')
+      }
+      await getPlatformAccess().openNative(path, resource.title)
     },
     async openRelative(source, relativePath) {
       const fileId = fileIdFromFilesRelative(relativePath)
@@ -426,7 +448,7 @@ function httpFileStore(kind: 'workspace' | 'provider'): SourceBlobStore {
         const checked = await resolveFileDeviceBinding(resource)
         if (checked.bindingState !== 'bound') throw new Error(fileBindingUnavailableMessage(checked))
         if (!checked.exists) throw new Error('本机绑定的路径不存在，请重新绑定')
-        await getPlatformAccess().openNative(checked.openPath)
+        await getPlatformAccess().openNative(checked.openPath, checked.title)
         return
       }
       if (!portableCopyRelativePath(resource.storedPath)) throw new Error('副本路径必须是工作区内的相对路径')
@@ -436,8 +458,7 @@ function httpFileStore(kind: 'workspace' | 'provider'): SourceBlobStore {
         ? await backendService.readWorkspaceFileBlob(profile, parseBackendWorkspaceId(source.id), resource.id)
         : await backendService.readProviderFileBlob(profile, parseBackendProviderId(source.id), resource.id)
       const fileName = basenameOf(resource.title || resource.storedPath || 'download.bin')
-      if (isTauriRuntime()) await writeTempAndOpen(fileName, new Uint8Array(data))
-      else downloadBytes(fileName, new Uint8Array(data), resource.mime)
+      await openDownloadedCopy(fileName, new Uint8Array(data), resource.mime)
     },
     async openRelative(source, relativePath) {
       const fileId = fileIdFromFilesRelative(relativePath)

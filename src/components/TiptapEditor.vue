@@ -37,9 +37,11 @@ import { DEFAULT_PAGE_ICON } from '@/constants/page'
 import { canStorePageAssets, embedImageFile, inlineImageSrcToFile, isImageFile, normalizeImageFile, parseAssetUrl, resolveAssetDisplayUrl, resolvePastedImageFromEvent, shouldHandleImagePaste, uploadPastedImage } from '@/services/attachments'
 import { isProtectedImageDataUrl, protectedImageDataUrl } from '@/services/protected-images'
 import { cachedFileResource, canRebindRegisteredFile, listRegisteredFiles, probeRelativePath, resolveRegisteredFile } from '@/services/files'
+import { FILE_UPLOAD_EVENT, fileUploadJob, uploadHref, uploadIdFromHref } from '@/services/file-upload-jobs'
 import { fileIdFromFilesRelative } from '@/services/storage/blobs-path'
 import type { SyncedResources } from '@/services/backend-sync'
 import type { UploadedPageFile } from '@/services/page-file-upload'
+import { captureDroppedFiles, externalFileDrag, type DroppedFilesSnapshot } from '@/services/dropped-files'
 import { pickLinkedResource, linkableSources, rebindLinkedResource, sourceChipLabel } from '@/services/link-actions'
 import {
   applyLocalLinkClasses,
@@ -59,7 +61,7 @@ import {
 } from '@/services/link-runtime'
 
 const props = defineProps<{ modelValue: string; pages: Page[]; sources: StorageSource[]; pageId: string; spellcheck: boolean; createLinkedPage?: (title: string) => Promise<Page>; expandToChild?: (title: string) => Promise<Page>; enablePheromone?: boolean; enableBlockSource?: boolean; liveMarkdown?: boolean; backgroundStarted?: boolean; privateDocument?: boolean; protectedPageActions?: boolean; readonly?: boolean; fileUpload?: boolean }>()
-const emit = defineEmits<{ 'update:modelValue': [markdown: string]; navigate: [pageId: string]; 'create-child': []; 'source-dirty': [dirty: boolean]; 'upload-files': [] }>()
+const emit = defineEmits<{ 'update:modelValue': [markdown: string]; navigate: [pageId: string]; 'create-child': []; 'source-dirty': [dirty: boolean]; 'upload-files': []; 'drop-files': [snapshot: DroppedFilesSnapshot, coords: { left: number; top: number }] }>()
 const lowlight = createLowlight(common)
 const assetRefreshers = new Map<HTMLImageElement, () => void>()
 const pheromoneEnabled = computed(() => Boolean(props.enablePheromone && (!props.privateDocument || props.protectedPageActions)))
@@ -538,8 +540,17 @@ function createTieImagePasteExtension() {
               return runImagePaste(event, tiptapEditor)
             },
             handleDrop(view, event) {
-              if (!tiptapEditor.isEditable) return false
-              if (!(event instanceof DragEvent)) return false
+              if (!tiptapEditor.isEditable || !(event instanceof DragEvent)) return false
+              // 父元素的捕获监听不能先读 DataTransfer，否则这里拿到的路径是空的，正文会留下本地路径。
+              if (props.fileUpload) {
+                const marked = event as DragEvent & { tieFileDropHandled?: boolean }
+                const snapshot = captureDroppedFiles(event.dataTransfer)
+                if (!snapshot && !externalFileDrag(event.dataTransfer)) return false
+                marked.tieFileDropHandled = true
+                event.preventDefault()
+                if (snapshot) emit('drop-files', snapshot, { left: event.clientX, top: event.clientY })
+                return true
+              }
               const image = [...(event.dataTransfer?.files ?? [])].find((file) => isImageFile(file))
               if (!image) return false
               event.preventDefault()
@@ -957,6 +968,12 @@ function openInternalLink(event: MouseEvent) {
   return true
 }
 
+function reportedError(error: unknown, fallback: string) {
+  if (typeof error === 'string' && error.trim()) return error.trim()
+  if (error instanceof Error && error.message.trim()) return error.message
+  return fallback
+}
+
 function openLocalLinkFromEvent(event: MouseEvent) {
   const href = resolveClickedHref(event)
   if (!href || !classifyLocalLink(href)) return false
@@ -968,14 +985,14 @@ function openLocalLinkFromEvent(event: MouseEvent) {
   const context = linkContext()
   void openLocalLink(href, context).catch(async (error) => {
     if (props.privateDocument) {
-      window.alert(error instanceof Error ? error.message : '无法打开本地链接')
+      window.alert(reportedError(error, '无法打开本地链接'))
       return
     }
     const link = classifyLocalLink(href)
     const source = sourceById(context.sources, link ? resolvedSourceId(link, context) : null)
     const resource = link?.fileId ? cachedFileResource(source?.id, link.fileId) : null
     if (source && link?.fileId && canRebindRegisteredFile(resource)) {
-      const retry = window.confirm(`${error instanceof Error ? error.message : '找不到已登记文件'}。要重新绑定本机路径吗？`)
+      const retry = window.confirm(`${reportedError(error, '找不到已登记文件')}。要重新绑定本机路径吗？`)
       if (!retry) return
       try {
         const rebound = await rebindLinkedResource(
@@ -991,7 +1008,7 @@ function openLocalLinkFromEvent(event: MouseEvent) {
       }
       return
     }
-    window.alert(error instanceof Error ? error.message : '无法打开本地链接')
+    window.alert(reportedError(error, '无法打开本地链接'))
   })
   return true
 }
@@ -1072,6 +1089,7 @@ function chipClassForHref(href: string) {
     const linked = props.pages.find((page) => page.id === pageId && !page.deletedAt)
     if (linked && linked.parentId === props.pageId) return 'child-page-card'
   }
+  if (value.startsWith('tie://upload/')) return 'file-link file-link-relative file-link-uploading'
   if (value.startsWith(PATH_URL_PREFIX) || value.startsWith('tie://path/')) return 'file-link file-link-relative'
   if (value.startsWith('tie://file/') || /^file:/i.test(value)) return 'file-link file-link-absolute'
   return null
@@ -1094,6 +1112,7 @@ const tieLinkOptions = {
     if (href.startsWith('tie://page/')) return true
     if (href.startsWith('tie://file/')) return true
     if (href.startsWith(PATH_URL_PREFIX)) return true
+    if (href.startsWith('tie://upload/')) return true
     if (href.startsWith('tie://')) return false
     if (/^file:/i.test(href)) return false
     return ctx.defaultValidate(href)
@@ -1173,6 +1192,66 @@ function createPheromoneExtension() {
   })
 }
 
+const fileUploadPluginKey = new PluginKey('tie-file-upload')
+
+function paintMeter(meter: HTMLElement, id: string) {
+  const job = fileUploadJob(id)
+  const failed = Boolean(job?.error)
+  const percent = job && job.total > 0 ? Math.min(100, Math.round((job.loaded / job.total) * 100)) : 0
+  const label = failed ? '失败' : job ? `${percent}%` : '未完成'
+  meter.classList.toggle('is-error', failed)
+  if (meter.textContent !== label) meter.textContent = label
+  meter.setAttribute('aria-valuenow', String(failed ? 0 : percent))
+  if (job?.error) meter.title = job.error
+  else meter.removeAttribute('title')
+}
+
+function uploadMeter(id: string) {
+  return () => {
+    const meter = document.createElement('span')
+    meter.className = 'file-upload-meter'
+    meter.dataset.uploadId = id
+    meter.contentEditable = 'false'
+    meter.setAttribute('aria-hidden', 'true')
+    meter.setAttribute('role', 'progressbar')
+    meter.setAttribute('aria-valuemin', '0')
+    meter.setAttribute('aria-valuemax', '100')
+    meter.setAttribute('aria-label', '上传进度')
+    paintMeter(meter, id)
+    return meter
+  }
+}
+
+function createFileUploadExtension() {
+  return Extension.create({
+    name: 'fileUploadProgress',
+    addProseMirrorPlugins() {
+      return [
+        new Plugin({
+          key: fileUploadPluginKey,
+          props: {
+            decorations(state) {
+              const decorations: Decoration[] = []
+              state.doc.descendants((node, pos) => {
+                if (!node.isText) return
+                const mark = node.marks.find((item) => item.type.name === 'link')
+                const id = uploadIdFromHref(String(mark?.attrs.href || ''))
+                if (!id) return
+                decorations.push(Decoration.widget(pos + node.nodeSize, uploadMeter(id), {
+                  side: 1,
+                  key: id,
+                  ignoreSelection: true,
+                }))
+              })
+              return decorations.length ? DecorationSet.create(state.doc, decorations) : DecorationSet.empty
+            },
+          },
+        }),
+      ]
+    },
+  })
+}
+
 let syncingExternalValue = false
 const editor = useEditor({
   content: props.modelValue,
@@ -1197,6 +1276,7 @@ const editor = useEditor({
     TableHeader,
     TableCell,
     createPheromoneExtension(),
+    createFileUploadExtension(),
     createBlockSourceView({
       getSession: () => sourceSession.value,
       getKey: () => `block-source-${sourceGeneration}`,
@@ -1974,7 +2054,7 @@ async function runContextAction(action: string) {
     }
     if (action !== 'undo' && action !== 'redo') current.view.dispatch(closeHistory(current.state.tr))
   } catch (error) {
-    window.alert(error instanceof Error ? error.message : '无法完成编辑操作')
+    window.alert(reportedError(error, '无法完成编辑操作'))
   } finally {
     contextActionRunning = false
     requestAutoSource()
@@ -2152,14 +2232,25 @@ function findText(query: string, direction = 1, focusResult = true) {
   return { count: matches.length, index: index + 1 }
 }
 
+function refreshUploadDecorations() {
+  const root = editor.value?.view.dom
+  if (!root) return
+  for (const meter of root.querySelectorAll<HTMLElement>('.file-upload-meter')) {
+    const id = meter.dataset.uploadId
+    if (id) paintMeter(meter, id)
+  }
+}
+
 onMounted(() => {
   window.addEventListener('mouseup', onRichMouseUp)
   window.addEventListener('tie:resources-synced', onResourcesSynced)
+  window.addEventListener(FILE_UPLOAD_EVENT, refreshUploadDecorations)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('mouseup', onRichMouseUp)
   if (autoSourceFrame !== undefined) cancelAnimationFrame(autoSourceFrame)
   window.removeEventListener('tie:resources-synced', onResourcesSynced)
+  window.removeEventListener(FILE_UPLOAD_EVENT, refreshUploadDecorations)
   if (decorateFilesTimer) clearTimeout(decorateFilesTimer)
   sourceSession.value = null
   sourceValue.value = ''
@@ -2175,16 +2266,71 @@ function createFileInsertionTarget(coords?: { left: number; top: number }) {
   let bookmark = (position === undefined ? current.state.selection : Selection.near(current.state.doc.resolve(position))).getBookmark()
   const mapTarget = ({ transaction }: { transaction: Transaction }) => { bookmark = bookmark.map(transaction.mapping) }
   current.on('transaction', mapTarget)
-  return {
-    insert(file: UploadedPageFile) {
+  const insert = (file: UploadedPageFile) => {
       if (current.isDestroyed || !current.isEditable || props.pageId !== pageId) return
       if (!flushSource({ close: true })) throw new Error('局部源码尚未完成，请应用或取消后重新插入文件')
       const selection = bookmark.resolve(current.state.doc)
       const content = file.image
         ? { type: 'image', attrs: { src: file.href, alt: file.title } }
         : { type: 'text', text: file.title, marks: [{ type: 'link', attrs: { href: file.href } }] }
-      current.chain().focus().insertContentAt({ from: selection.from, to: selection.to }, { type: 'paragraph', content: [content] }).command(({ tr }) => { tr.setStoredMarks([]); return true }).run()
+      // WebKit 在 focus() 里会同步聚焦 contenteditable，并先派发一条事务。
+      // 这条插入事务如果在那之前创建，提交时文档已经变了，会报 mismatched transaction。
+      const inserted = current.chain().insertContentAt({ from: selection.from, to: selection.to }, { type: 'paragraph', content: [content] }).command(({ tr }) => {
+        tr.setStoredMarks([])
+        tr.setMeta('preventAutolink', true)
+        return true
+      }).run()
+      if (!inserted) throw new Error('无法把附件插入页面')
+      try { current.view.focus() } catch { /* 光标聚焦失败不影响已经插入的附件 */ }
       scheduleDecorateFileLinks()
+  }
+  return {
+    insert,
+    beginUpload(id: string, title: string) {
+      insert({ title, href: uploadHref(id), image: false })
+    },
+    finishUpload(id: string, href: string) {
+      if (current.isDestroyed || props.pageId !== pageId) return false
+      const fromHref = uploadHref(id)
+      const tr = current.state.tr
+      let changed = false
+      current.state.doc.descendants((node, pos) => {
+        if (!node.isText) return
+        const mark = node.marks.find((item) => item.type.name === 'link' && item.attrs.href === fromHref)
+        if (!mark) return
+        const end = pos + node.nodeSize
+        tr.removeMark(pos, end, mark)
+        tr.addMark(pos, end, mark.type.create({ ...mark.attrs, href }))
+        changed = true
+      })
+      if (!changed) return false
+      tr.setMeta('preventAutolink', true)
+      tr.setStoredMarks([])
+      const bookmark = current.state.selection.getBookmark().map(tr.mapping)
+      tr.setSelection(bookmark.resolve(tr.doc))
+      current.view.dispatch(tr)
+      const restore = () => {
+        if (current.isDestroyed) return
+        const selection = bookmark.resolve(current.state.doc)
+        if (!current.state.selection.eq(selection)) {
+          current.view.dispatch(current.state.tr.setSelection(selection).setMeta('addToHistory', false))
+        }
+        const found = current.view.domAtPos(current.state.selection.head)
+        const range = current.view.dom.ownerDocument.createRange()
+        const offset = found.node.nodeType === Node.TEXT_NODE
+          ? Math.min(found.offset, found.node.textContent?.length ?? 0)
+          : Math.min(found.offset, found.node.childNodes.length)
+        range.setStart(found.node, offset)
+        range.collapse(true)
+        const domSelection = current.view.dom.ownerDocument.getSelection()
+        domSelection?.removeAllRanges()
+        domSelection?.addRange(range)
+      }
+      restore()
+      queueMicrotask(restore)
+      requestAnimationFrame(restore)
+      scheduleDecorateFileLinks()
+      return true
     },
     dispose() { current.off('transaction', mapTarget) },
   }

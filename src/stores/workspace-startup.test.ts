@@ -137,3 +137,24 @@ it('does not let a queued startup migration overwrite a save that completed whil
   expect(write).toHaveBeenCalledOnce()
   expect(store.pages[0]?.markdown).toBe('user edit')
 })
+
+it('keeps a public share from being replaced by the signed-in workspace', async () => {
+  const remote = vi.spyOn(workspaceService, 'loadWithSync')
+  vi.stubGlobal('window', Object.assign(new EventTarget(), {
+    location: { hash: '#/s/abcdefghijklmnopqrstuvwxyz12' },
+  }))
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (String(url).includes('/pages/')) {
+      return { ok: true, json: async () => ({ id: 'pg_only', title: '只此一篇', encrypted: false, markdown: '正文' }) }
+    }
+    return { ok: true, json: async () => ({ title: '分享', rootPageId: 'pg_only', pages: [{ id: 'pg_only', parentId: null, title: '只此一篇' }] }) }
+  }))
+  const store = useWorkspaceStore()
+  await store.initialize()
+  expect(store.publicShare).toBe(true)
+  expect(store.pages.map((item) => item.id)).toEqual(['pg_only'])
+  await store.reloadWorkspace()
+  await store.initializeBackground()
+  expect(remote).not.toHaveBeenCalled()
+  expect(store.pages.map((item) => item.id)).toEqual(['pg_only'])
+})

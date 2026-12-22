@@ -230,7 +230,6 @@ export const browserBlobStore: SourceBlobStore = {
     throw new Error('浏览器演示模式请选择文件导入副本，不能登记本机路径')
   },
   async ingestBytes(source, bytes, options) {
-    assertIngestSize(bytes.byteLength)
     const resource = resourceFromBytes(source, bytes, options)
     await putBlob(fileKey(resource.id), bytes)
     rememberResource(resource)

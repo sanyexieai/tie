@@ -222,7 +222,12 @@ async function openOutgoingFile(file: { type: 'file' | 'path'; id: string; sourc
     }
     await openRegisteredFile(source, file.id)
   } catch (error) {
-    window.alert(error instanceof Error ? error.message : '无法打开文件资源')
+    const message = typeof error === 'string' && error.trim()
+      ? error.trim()
+      : error instanceof Error && error.message.trim()
+        ? error.message
+        : '无法打开文件资源'
+    window.alert(message)
   } finally {
     openingFileId.value = null
   }
@@ -380,7 +385,7 @@ onBeforeUnmount(() => {
       <button :class="{ active: tab === 'links' }" @click="tab = 'links'">链接</button>
       <button :class="{ active: tab === 'graph' }" @click="tab = 'graph'">图谱</button>
       <button :class="{ active: tab === 'audit' }" @click="tab = 'audit'">变更</button>
-      <button class="context-collapse-button" type="button" title="收起右侧栏" aria-label="收起右侧栏" @click="emit('close')">‹</button>
+      <button v-if="!store.publicShare" class="context-collapse-button" type="button" title="收起右侧栏" aria-label="收起右侧栏" @click="emit('close')">‹</button>
     </div>
     <div v-if="tab === 'outline'" class="context-content outline-list">
       <p v-if="!headings.length" class="muted">添加标题后将在这里生成大纲。</p>

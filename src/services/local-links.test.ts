@@ -158,6 +158,26 @@ describe('opening uploaded files in a browser', () => {
     expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes)
   })
 
+  it('downloads a cloud copy when this phone has not loaded that storage source', async () => {
+    const bytes = Uint8Array.from([1, 2, 3, 4])
+    vi.spyOn(backendService, 'loadProfile').mockReturnValue({ endpoint: 'https://fixture.test', accessToken: 'fixture', refreshToken: null, accessExpiresAt: null, user: null })
+    vi.spyOn(backendService, 'getWorkspaceFile').mockResolvedValue({
+      id: 'file_abcdef123456abcd', title: '手机打不开.pdf', mode: 'copy', kind: 'file', ext: 'pdf', mime: 'application/pdf', size: 4,
+      sourcePath: '', storedPath: '.tie/files/file_abcdef123456abcd/original.pdf', openPath: '', exists: true, updatedAt: '',
+    })
+    const read = vi.spyOn(backendService, 'readWorkspaceFileBlob').mockResolvedValue(bytes)
+    const local = { id: localSource, name: '手机', kind: 'local' as const, path: '/tmp/phone' }
+    await openLocalLink(buildPathUrl('.tie/files/file_abcdef123456abcd/original.pdf', 'backend:ws_phone'), {
+      sources: [local],
+      pageSourceId: local.id,
+    })
+    expect(read).toHaveBeenCalledWith(expect.anything(), 'ws_phone', 'file_abcdef123456abcd')
+    expect(anchor.download).toBe('手机打不开.pdf')
+    const blob = vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob
+    expect(blob.type).toBe('application/pdf')
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes)
+  })
+
   it('continues to reject native paths in a browser', async () => {
     await expect(openLocalLink('file:///tmp/a.pdf')).rejects.toThrow('尚未绑定设备')
     await expect(openLocalLink(buildPathUrl('docs/a.pdf', localSource), {

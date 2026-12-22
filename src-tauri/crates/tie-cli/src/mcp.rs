@@ -558,7 +558,7 @@ fn tool_defs() -> Vec<Value> {
                 "title": { "type": "string" },
                 "anchors": { "type": "array", "items": { "type": "string" }, "description": "锚点页面 id" },
                 "includeSubtree": { "type": "boolean", "default": true },
-                "linkDepth": { "type": "integer", "minimum": 0, "maximum": 4, "default": 1 },
+                "linkDepth": { "type": "integer", "minimum": 0, "maximum": 4, "default": 1, "description": "0 不跟随引用；大于 0 跟随全部出链" },
                 "pins": { "type": "array", "items": { "type": "string" } },
                 "excludes": { "type": "array", "items": { "type": "string" } },
                 "excludedPages": { "type": "array", "items": { "type": "string" } },
@@ -1592,7 +1592,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tie-mcp-change-{}", tie_local::revision_id()));
         let ws = LocalWorkspace::init(&dir, "src_test").unwrap();
         let origin = tie_local::identity::ChangeOrigin { device_id: "device-test".into(), device_name: "Test Device".into(), ..Default::default() };
-        let mut runtime = McpRuntime { root: Some(dir.clone()), source_id: Some("src_test".into()), workspace: Some(ws.clone()), http: Ok(None), server: false, local_only: false, fallback_confirmed: false, pending: None, confirmation_number: 0, origin };
+        // Keep test writes in the temporary workspace even when the host has an MCP login.
+        let mut runtime = McpRuntime { root: Some(dir.clone()), source_id: Some("src_test".into()), workspace: Some(ws.clone()), http: Ok(None), server: false, local_only: true, fallback_confirmed: false, pending: None, confirmation_number: 0, origin };
         runtime.handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Test Agent","version":"42"}}})).unwrap();
         fn request(runtime: &mut McpRuntime, name: &str, args: Value) -> Value {
             let response = runtime.handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();

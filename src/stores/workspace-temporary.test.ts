@@ -70,6 +70,24 @@ it('keeps temporary preferences in the session and excludes them from saved pref
   await expect(store.createPage(null)).rejects.toThrow('请先添加一个工作区')
 })
 
+it('returns to the mobile list only after the editor has preserved its failed draft', async () => {
+  const store = setup()
+  store.openPage('external')
+  const save = vi.fn(async () => false)
+  store.registerEditorSaveHandler(save)
+  expect(await store.openMobileHome()).toBe(false)
+  expect(store.activePageId).toBe('external')
+  const keepDraft = vi.fn(async () => false)
+  const unregister = store.registerEditorLeaveHandler(keepDraft)
+  expect(await store.openMobileHome()).toBe(false)
+  expect(store.activePageId).toBe('external')
+  keepDraft.mockResolvedValue(true)
+  expect(await store.openMobileHome()).toBe(true)
+  expect(store.activePageId).toBeNull()
+  expect(save).toHaveBeenCalledOnce()
+  unregister()
+})
+
 it('serializes the real store open flow so concurrent file events retain both snapshots', async () => {
   const store = setup()
   const first = deferred<Awaited<ReturnType<typeof workspaceService.openMarkdownFiles>>>()

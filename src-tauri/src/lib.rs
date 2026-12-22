@@ -4,6 +4,12 @@ mod backend_sync;
 mod local;
 mod mobile;
 mod path_probe;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod runtime_environment;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod mcp_environment;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod agent_environment;
 mod s3;
 mod saf;
 mod update;
@@ -138,9 +144,14 @@ pub fn run() {
             local::commands::list_workspace_files,
             local::commands::resolve_workspace_file,
             local::commands::ingest_workspace_file,
+            local::commands::import_workspace_copy,
+            local::commands::begin_workspace_upload,
+            local::commands::write_workspace_upload_chunk,
+            local::commands::finish_workspace_upload,
             local::commands::native_path_exists,
             local::commands::native_path_stat,
             local::commands::read_native_file_bytes,
+            local::commands::read_native_file_range,
             local::commands::write_temp_file_bytes,
             saf::pick_native_resource,
             saf::open_native_resource,
@@ -218,6 +229,8 @@ pub fn run() {
             codex_mcp::agent_mcp_status,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             codex_mcp::configure_agent_mcp,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            agent_environment::ensure_agent_mcp_environment,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             codex_mcp::verify_agent_mcp,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -88,6 +88,11 @@ object SafBridge {
   }
 
   @JvmStatic
+  fun openPath(context: Context, path: String, title: String) {
+    OpenedFile.open(context, path, title)
+  }
+
+  @JvmStatic
   fun open(context: Context, uri: String) {
     val parsed = parse(uri) ?: throw IllegalArgumentException("无效的 content URI")
     val intent = Intent(Intent.ACTION_VIEW).apply {

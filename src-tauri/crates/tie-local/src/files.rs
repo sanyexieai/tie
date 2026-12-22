@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tie_common::file_meta::{normalize_file_meta, source_path_from_meta};
 use tie_common::identity::{load_or_create_device_identity, DeviceIdentity};
 
-const MAX_COPY_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COPY_DIR_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_COPY_DIR_FILES: usize = 200;
 const MAX_COPY_DIR_DEPTH: usize = 8;
@@ -234,16 +234,49 @@ fn walk_dir_stats(path: &Path, depth: usize, stats: &mut DirStats) -> Result<(),
     Ok(())
 }
 
-fn assert_copy_limits(path: &Path, is_dir: bool, size: u64) -> Result<(), String> {
+fn assert_copy_limits(path: &Path, is_dir: bool, _size: u64) -> Result<(), String> {
     if !is_dir {
-        if size > MAX_COPY_FILE_BYTES {
-            return Err("导入文件不能超过 50 MB，请改用登记（绝对链接）".to_owned());
-        }
         return Ok(());
     }
     let mut stats = DirStats::default();
     walk_dir_stats(path, 1, &mut stats)?;
     Ok(())
+}
+
+fn copy_file_chunked(src: &Path, dest: &Path, progress: &mut impl FnMut(u64, u64)) -> Result<(), String> {
+    let total = fs::metadata(src).map_err(|error| error.to_string())?.len();
+    let mut input = fs::File::open(src).map_err(|error| error.to_string())?;
+    let mut output = fs::File::create(dest).map_err(|error| error.to_string())?;
+    let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+    let mut loaded = 0u64;
+    progress(0, total);
+    loop {
+        let read = input.read(&mut buf).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buf[..read]).map_err(|error| error.to_string())?;
+        loaded += read as u64;
+        progress(loaded, total);
+    }
+    Ok(())
+}
+
+fn copy_blob_path(workspace: &Path, file_id: &str) -> Result<PathBuf, String> {
+    let dir = files_root(workspace).join(file_id);
+    let mut found = None;
+    for entry in fs::read_dir(&dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("original.") && entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+            if found.is_some() {
+                return Err("上传目标不唯一".into());
+            }
+            found = Some(entry.path());
+        }
+    }
+    found.ok_or_else(|| "上传目标不存在".to_string())
 }
 
 fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), String> {
@@ -641,6 +674,16 @@ impl<'a> FileRegistry<'a> {
 
     /// Register a path as `link` (absolute) or `copy` (workspace-relative under `.tie/files/`).
     pub fn ingest(&self, mode: &str, path: &Path, title: Option<&str>) -> Result<Value, String> {
+        self.ingest_reporting(mode, path, title, |_, _| {})
+    }
+
+    pub fn ingest_reporting(
+        &self,
+        mode: &str,
+        path: &Path,
+        title: Option<&str>,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<Value, String> {
         let mode = match mode {
             "copy" | "link" => mode,
             _ => return Err("mode 必须是 copy 或 link".to_owned()),
@@ -686,6 +729,9 @@ impl<'a> FileRegistry<'a> {
 
         let device = if mode == "link" { Some(load_or_create_device_identity()?) } else { None };
         if let Some(existing) = find_existing(self.workspace, &abs, mode, sha256.as_deref(), device.as_ref().map(|item| item.id.as_str())) {
+            if !is_dir {
+                progress(meta_fs.len(), meta_fs.len());
+            }
             return Ok(enrich_result(existing, &self.source_id, false));
         }
 
@@ -702,7 +748,7 @@ impl<'a> FileRegistry<'a> {
                 stored_path = relative_to_workspace(self.workspace, &target);
             } else {
                 let target = dir.join(sanitize_stored_name(&ext));
-                fs::copy(&abs, &target).map_err(|e| e.to_string())?;
+                copy_file_chunked(&abs, &target, &mut progress)?;
                 stored_path = relative_to_workspace(self.workspace, &target);
             }
         }
@@ -754,6 +800,60 @@ impl<'a> FileRegistry<'a> {
                 "files": dir_stats.files,
                 "dirs": dir_stats.dirs,
             });
+        }
+        let meta = normalize_file_meta(&raw, Some(self.source_id.as_str()));
+        write_meta(self.workspace, &meta)?;
+        upsert_index(self.workspace, &meta)?;
+        Ok(enrich_result(meta, &self.source_id, true))
+    }
+
+    pub fn begin_copy(&self, ext: &str) -> Result<String, String> {
+        let id = new_file_id();
+        let dir = files_root(self.workspace).join(&id);
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        fs::File::create(dir.join(sanitize_stored_name(ext))).map_err(|error| error.to_string())?;
+        Ok(id)
+    }
+
+    pub fn append_copy(&self, file_id: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+        let path = copy_blob_path(self.workspace, file_id)?;
+        let mut file = fs::OpenOptions::new().write(true).open(&path).map_err(|error| error.to_string())?;
+        let len = file.metadata().map_err(|error| error.to_string())?.len();
+        if offset != len {
+            return Err("分片偏移不连续".into());
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(|error| error.to_string())?;
+        file.write_all(data).map_err(|error| error.to_string())
+    }
+
+    pub fn finish_copy(&self, file_id: &str, title: &str, source_name: &str) -> Result<Value, String> {
+        let path = copy_blob_path(self.workspace, file_id)?;
+        let meta_fs = fs::metadata(&path).map_err(|error| error.to_string())?;
+        let ext = path.extension().and_then(|item| item.to_str()).unwrap_or("").to_lowercase();
+        let hash = sha256_file(&path)?;
+        let stamp = now_iso();
+        let stored_path = relative_to_workspace(self.workspace, &path);
+        let clean_title = title.trim();
+        let mut raw = json!({
+            "id": file_id,
+            "title": if clean_title.is_empty() { source_name } else { clean_title },
+            "kind": "file",
+            "mode": "copy",
+            "mime": guess_mime(&ext, false),
+            "ext": ext,
+            "size": meta_fs.len(),
+            "sourcePath": source_name,
+            "storedPath": stored_path,
+            "sha256": hash,
+            "contentHash": hash,
+            "createdAt": stamp,
+            "updatedAt": stamp,
+        });
+        if let Some(mtime) = mtime_iso(&meta_fs) {
+            raw["mtime"] = json!(mtime);
+        }
+        if let Some(preview) = read_text_preview(&path, &ext, 1200) {
+            raw["preview"] = json!(preview);
         }
         let meta = normalize_file_meta(&raw, Some(self.source_id.as_str()));
         write_meta(self.workspace, &meta)?;
@@ -881,5 +981,42 @@ mod tests {
         assert!(hint.exists);
         assert_eq!(Path::new(&hint.open_path), dir.join("legacy/manual.txt"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_copy_reports_progress_without_a_size_cap() {
+        let dir = env::temp_dir().join(format!("tie-files-progress-{}", new_file_id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("big.bin");
+        fs::write(&sample, vec![9u8; 20]).unwrap();
+        let reg = FileRegistry::new(&dir, Some("src_local_0123456789abcdef"));
+        assert!(assert_copy_limits(&sample, false, 51 * 1024 * 1024).is_ok());
+        let mut seen = Vec::new();
+        let meta = reg.ingest_reporting("copy", &sample, Some("大文件"), |loaded, total| {
+            seen.push((loaded, total));
+        }).unwrap();
+        assert_eq!(seen.first(), Some(&(0, 20)));
+        assert_eq!(seen.last(), Some(&(20, 20)));
+        assert!(seen.iter().all(|(_, total)| *total == 20));
+        assert_eq!(meta["size"].as_u64(), Some(20));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_copy_rejects_a_gap_and_finish_registers_the_bytes() {
+        let dir = env::temp_dir().join(format!("tie-files-chunks-{}", new_file_id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let reg = FileRegistry::new(&dir, Some("src_local_0123456789abcdef"));
+        let id = reg.begin_copy("txt").unwrap();
+        reg.append_copy(&id, 0, b"ab").unwrap();
+        assert!(reg.append_copy(&id, 0, b"x").is_err());
+        reg.append_copy(&id, 2, b"c").unwrap();
+        let meta = reg.finish_copy(&id, "笔记", "笔记.txt").unwrap();
+        assert_eq!(meta["size"].as_u64(), Some(3));
+        let stored = meta["storedPath"].as_str().unwrap();
+        assert_eq!(fs::read(dir.join(stored)).unwrap(), b"abc");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

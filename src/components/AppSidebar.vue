@@ -33,7 +33,7 @@ const permanentTree = computed(() => store.tree.filter((node) => !sourcesById.va
 const activePageCount = computed(() => store.activeView
   ? store.viewMembers.filter((member) => !store.isCollabSourceId(store.pages.find((page) => page.id === member.id)?.storageSourceId)).length
   : store.pages.filter((page) => !page.deletedAt && !store.isCollabSourceId(page.storageSourceId)).length)
-const pageSectionActions = computed(() => [
+const pageSectionActions = computed(() => store.publicShare ? [] : [
   { id: 'select', label: '批量选择页面', text: '选择', textButton: true, pressed: store.pageSelectionMode },
   ...(store.activeView && store.canEditView(store.activeView.id)
     ? [{ id: 'add', label: '添加页面到当前视图', text: '添加', textButton: true }] : []),
@@ -42,14 +42,17 @@ const pageSectionActions = computed(() => [
     ? [{ id: 'new', label: store.activeView ? '新建页面并收入当前视图' : '新建顶层页面', text: '+' }] : []),
 ])
 const sharedTree = computed(() => store.tree.filter((node) => store.isSharedSourceId(node.storageSourceId)))
+const outgoingShares = computed(() => store.shareList
+  .filter((share) => share.mine)
+  .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.title.localeCompare(b.title, 'zh-CN')))
 const sharedOwners = computed(() => Object.fromEntries(store.sharedSources.map((source) => [source.id, source.name.replace(/ 的分享$/, '')])))
 const collapsedTeams = ref<string[]>([])
-type SidebarSection = 'pages' | 'teams' | 'shared'
+type SidebarSection = 'pages' | 'teams' | 'outgoing' | 'shared'
 const SECTION_STORAGE_KEY = 'tie.sidebar.collapsedSections'
 function readCollapsedSections(): SidebarSection[] {
   try {
     const value = JSON.parse(localStorage.getItem(SECTION_STORAGE_KEY) ?? '[]')
-    return Array.isArray(value) ? value.filter((item): item is SidebarSection => ['pages', 'teams', 'shared'].includes(item)) : []
+    return Array.isArray(value) ? value.filter((item): item is SidebarSection => ['pages', 'teams', 'outgoing', 'shared'].includes(item)) : []
   } catch { return [] }
 }
 const collapsedSections = ref<SidebarSection[]>(readCollapsedSections())
@@ -72,6 +75,14 @@ const teamTrees = computed(() => teams.value.map((team) => {
     editable: store.canEditSource(sourceId),
   }
 }))
+function openOutgoingShare(pageId: string) {
+  if (store.pages.some((page) => page.id === pageId && !page.deletedAt)) void store.openPage(pageId)
+  sharePageId.value = pageId
+}
+function closeShareDialog() {
+  sharePageId.value = null
+  void store.refreshTeamPages()
+}
 function toggleTeam(sourceId: string) {
   collapsedTeams.value = collapsedTeams.value.includes(sourceId)
     ? collapsedTeams.value.filter((id) => id !== sourceId)
@@ -290,11 +301,11 @@ watch(() => [store.activePageId, store.treeRevealRequest], async () => {
 }, { flush: 'post', immediate: true })
 
 watch(() => backend.connected, (connected) => {
-  if (connected) void backend.refreshWorkspaces()
+  if (connected && !store.publicShare) void backend.refreshWorkspaces()
 }, { immediate: true })
 
 watch(() => backend.workspaces.map((workspace) => workspace.id).join('\n'), () => {
-  if (backend.connected && store.initialized) void store.reloadWorkspace()
+  if (backend.connected && store.initialized && !store.publicShare) void store.reloadWorkspace()
 })
 
 watch(() => store.backgroundStarted, (ready) => {
@@ -321,7 +332,7 @@ async function onPageSectionAction(id: string) {
   }
 }
 async function loadCollaboration() {
-  if (!backend.connected) {
+  if (!backend.connected || store.publicShare) {
     invites.value = []
     return
   }
@@ -369,16 +380,16 @@ async function renameWorkspace() {
 
 <template>
   <aside ref="sidebarRoot" class="sidebar">
-    <div class="workspace-heading">
+    <div v-if="!store.publicShare" class="workspace-heading">
       <AppIcon class="workspace-mark" :size="21" />
       <span>{{ store.workspace?.name ?? '加载中…' }}</span>
-      <button class="ghost-button" title="重命名工作区" @click="renameWorkspace">✎</button>
+      <button v-if="!store.publicShare" class="ghost-button" title="重命名工作区" @click="renameWorkspace">✎</button>
       <button class="mobile-sidebar-close" aria-label="关闭侧边栏" @click="emit('close')">×</button>
     </div>
 
-    <button v-if="!store.activeView || store.canEditView(store.activeView.id)" class="new-page-button" @click="createTopLevel"><span>+</span> 新建页面</button>
+    <button v-if="!store.publicShare && (!store.activeView || store.canEditView(store.activeView.id))" class="new-page-button" @click="createTopLevel"><span>+</span> 新建页面</button>
 
-    <nav class="quick-nav" aria-label="快捷导航">
+    <nav v-if="!store.publicShare" class="quick-nav" aria-label="快捷导航">
       <button :class="{ selected: store.showingRecent }" @click="store.openRecent()"><span>◷</span> 最近打开</button>
       <button :class="{ selected: store.showingFavorites }" @click="store.openFavorites()"><span>☆</span> 收藏</button>
       <button :class="{ selected: store.showingSearch }" @click="store.openSearch()"><span>⌕</span> 搜索</button>
@@ -391,7 +402,7 @@ async function renameWorkspace() {
       <button type="button" @click="store.openTrash()">查看</button>
       <button type="button" class="ghost" @click="store.dismissTrashNotice()">×</button>
     </p>
-    <div class="sidebar-section-title">
+    <div v-if="!store.publicShare" class="sidebar-section-title">
       <button
         type="button"
         class="skills-section-toggle"
@@ -404,7 +415,7 @@ async function renameWorkspace() {
         <small class="sidebar-page-count">{{ store.views.length }} 个</small>
       </button>
     </div>
-    <div v-show="!store.viewsSectionCollapsed" class="view-list" role="list" aria-label="我的视图">
+    <div v-if="!store.publicShare && !store.viewsSectionCollapsed" class="view-list" role="list" aria-label="我的视图">
       <button v-if="store.views.length" type="button" class="view-row" :class="{ selected: !store.activeViewId }" @click="store.setActiveView(null)">
         <span>全部页面</span>
       </button>
@@ -428,7 +439,7 @@ async function renameWorkspace() {
         <details class="view-menu-details">
           <summary>自动收入规则</summary>
           <button type="button" :class="{ active: menuView.includeSubtree }" @click="applyMenuView(withScope(menuView, { includeSubtree: !menuView.includeSubtree }))">{{ menuView.includeSubtree ? '✓ ' : '' }}包含子页面</button>
-          <button v-for="depth in [0, 1, 2, 3, 4]" :key="depth" type="button" :class="{ active: menuView.linkDepth === depth }" @click="applyMenuView(withScope(menuView, { linkDepth: depth }))">{{ menuView.linkDepth === depth ? '✓ ' : '' }}{{ depth ? `引用 ${depth} 层` : '不跟随引用' }}</button>
+          <button type="button" :class="{ active: menuView.linkDepth > 0 }" @click="applyMenuView(withScope(menuView, { linkDepth: menuView.linkDepth > 0 ? 0 : 1 }))">{{ menuView.linkDepth > 0 ? '✓ ' : '' }}引用页面</button>
           <p class="tree-bind-empty">起点页面</p>
           <button v-for="id in menuView.anchors" :key="id" type="button" @click="applyMenuView(withoutAnchor(menuView, id))">移除起点 {{ pageTitle(id) }}</button>
           <input v-model="anchorQuery" type="search" placeholder="搜索要加入的起点" aria-label="搜索视图起点" />
@@ -438,6 +449,7 @@ async function renameWorkspace() {
       </div>
     </Teleport>
     <SidebarSectionHeader
+      v-if="!store.publicShare"
       label="我的页面"
       :count="`${activePageCount} 页`"
       :expanded="!sectionCollapsed('pages')"
@@ -457,7 +469,7 @@ async function renameWorkspace() {
     </div>
     <div class="page-tree" role="tree" aria-label="我的页面">
       <div
-        v-if="!store.activeView"
+        v-if="!store.activeView && !store.publicShare"
         class="top-level-drop-zone"
         :class="{ visible: topLevelDragOver }"
         @dragenter.prevent="topLevelDragOver = true"
@@ -482,7 +494,7 @@ async function renameWorkspace() {
         @copy="copyTo"
       />
       <SidebarSectionHeader
-        v-if="backend.connected"
+        v-if="backend.connected && !store.publicShare"
         label="团队"
         :count="`${teamTrees.length} 个`"
         :expanded="!sectionCollapsed('teams')"
@@ -513,7 +525,7 @@ async function renameWorkspace() {
           </div>
         </div>
       </div>
-      <p v-if="backend.connected && !teamTrees.length && !sectionCollapsed('teams')" class="view-empty">点「+」新建团队，或用邀请加入别人的团队</p>
+      <p v-if="!store.publicShare && backend.connected && !teamTrees.length && !sectionCollapsed('teams')" class="view-empty">点「+」新建团队，或用邀请加入别人的团队</p>
       <section v-for="item in sectionCollapsed('teams') ? [] : teamTrees" :key="item.sourceId" class="team-tree" :data-team-source-id="item.sourceId">
         <div class="sidebar-section-title team-tree-head">
           <button
@@ -547,6 +559,29 @@ async function renameWorkspace() {
           />
           <p v-if="!item.nodes.length" class="view-empty">还没有页面</p>
         </template>
+      </section>
+      <section v-if="!store.publicShare && outgoingShares.length" aria-label="我分享的">
+        <div class="sidebar-section-title">
+          <button
+            type="button"
+            class="skills-section-toggle"
+            :aria-expanded="!sectionCollapsed('outgoing')"
+            :title="sectionCollapsed('outgoing') ? '展开我分享的' : '收起我分享的'"
+            @click="toggleSection('outgoing')"
+          >
+            <span class="skills-section-chevron" aria-hidden="true">{{ sectionCollapsed('outgoing') ? '▸' : '▾' }}</span>
+            <span>我分享的</span>
+            <small class="sidebar-page-count">{{ outgoingShares.length }} 个</small>
+          </button>
+        </div>
+        <div v-if="!sectionCollapsed('outgoing')" class="view-list" role="list">
+          <div v-for="share in outgoingShares" :key="share.id" class="view-row" role="listitem">
+            <button type="button" :title="`管理「${share.title || '无标题'}」的分享`" @click="openOutgoingShare(share.rootPageId)">
+              <strong>{{ share.title || '无标题' }}</strong>
+              <small v-if="share.memberCount">{{ share.memberCount }} 人已加入</small>
+            </button>
+          </div>
+        </div>
       </section>
       <section v-if="sharedTree.length" class="shared-tree" aria-label="与我共享">
         <div class="sidebar-section-title">
@@ -599,7 +634,7 @@ async function renameWorkspace() {
         />
       </section>
     </div>
-    <ShareDialog v-if="sharePageId" :page-id="sharePageId" @close="sharePageId = null" @connect="emit('connect-backend')" />
+    <ShareDialog v-if="sharePageId" :page-id="sharePageId" @close="closeShareDialog" @connect="emit('connect-backend')" />
     <TeamDialog v-if="teamDialogId" :workspace-id="teamDialogId" @close="teamDialogId = null" />
 
     <div v-if="supportsAgentSkills" class="sidebar-section-title skills-section-title">
@@ -643,7 +678,7 @@ async function renameWorkspace() {
       </button>
     </div>
 
-    <button class="sidebar-storage-trigger" type="button" :title="connectionTitle" @click="emit('open-storage-settings')">
+    <button v-if="!store.publicShare" class="sidebar-storage-trigger" type="button" :title="connectionTitle" @click="emit('open-storage-settings')">
       <span>⚙ 设置<span v-if="store.syncConflictsCount > 0" class="sidebar-sync-conflicts">{{ store.syncConflictsCount }}</span></span>
       <small>{{ connectionLabel }} · {{ syncDetail }}</small>
     </button>

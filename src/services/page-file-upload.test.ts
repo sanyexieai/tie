@@ -6,7 +6,8 @@ import { WikiLink } from '@/extensions/wiki-link'
 import { parseLinkMarkdown } from '@/extensions/link-markdown'
 import type { Page, StorageSource } from '@/types'
 import { backendService } from '@/services/backend'
-import { parsePathUrl } from '@/services/link-runtime'
+import { classifyLocalLink, migratePageWorkspaceHrefs, parsePathUrl, resolvedSourceId, sourceById } from '@/services/link-runtime'
+import { FILE_UPLOAD_CHUNK_BYTES } from '@/services/file-upload-jobs'
 import { pageFileMarkdown, uploadPageFile } from '@/services/page-file-upload'
 import { blobStoreFor, resetBrowserBlobStoreForTests } from '@/services/storage/blobs'
 import { MAX_INGEST_BYTES } from '@/services/storage/blobs-path'
@@ -28,11 +29,19 @@ describe('page file uploads', () => {
     vi.unstubAllGlobals()
   })
 
+  it('stores a path-named drop as the file name instead of the local path', async () => {
+    const attachment = await uploadPageFile(page, [demo], new File(['report bytes'], 'C:\\Users\\Test\\项目报告.pdf', { type: 'application/pdf' }))
+    expect(attachment.title).toBe('项目报告.pdf')
+    expect(attachment.href).not.toContain('Users')
+    const resources = await blobStoreFor(demo).list(demo)
+    expect(resources[0]).toMatchObject({ title: '项目报告.pdf', mode: 'copy' })
+  })
+
   it('stores an ordinary file as a portable copy with the original title and bytes', async () => {
     const attachment = await uploadPageFile(page, [demo], new File(['report bytes'], '项目报告.pdf', { type: 'application/pdf' }))
     expect(attachment).toMatchObject({ title: '项目报告.pdf', image: false })
     const path = parsePathUrl(attachment.href)!
-    expect(path.sourceId).toBe(demo.id)
+    expect(path.sourceId).toBeUndefined()
     expect(path.relativePath).toMatch(/^\.tie\/files\/file_[a-f0-9]+\/original\.pdf$/)
     expect(new TextDecoder().decode(await blobStoreFor(demo).readRelative!(demo, path.relativePath))).toBe('report bytes')
     const resources = await blobStoreFor(demo).list(demo)
@@ -51,6 +60,38 @@ describe('page file uploads', () => {
     expect(upload.mock.calls[0]?.[1]).toBe('ws_upload')
     expect(new TextDecoder().decode(upload.mock.calls[0]?.[4])).toBe('cloud bytes')
     expect(await blobStoreFor(demo).list(demo)).toEqual([])
+  })
+
+  it('keeps an upload to the page\'s primary backend workspace implicit', async () => {
+    vi.spyOn(backendService, 'loadProfile').mockReturnValue({ endpoint: 'https://fixture.test', accessToken: 'fixture', refreshToken: null,
+      accessExpiresAt: null, user: null })
+    const upload = vi.spyOn(backendService, 'uploadWorkspaceFileBlob').mockResolvedValue(undefined)
+    vi.spyOn(backendService, 'upsertWorkspaceFile').mockImplementation(async (_profile, _workspaceId, resource) => resource)
+    const attachment = await uploadPageFile({ ...page, storageSourceId: cloud.id, storageSourceIds: [cloud.id] }, [cloud], new File(['backend bytes'], 'report.fpk'))
+    expect(parsePathUrl(attachment.href)?.sourceId).toBeUndefined()
+    expect(upload).toHaveBeenCalledOnce()
+    expect(upload.mock.calls[0]?.[1]).toBe('ws_upload')
+    expect(new TextDecoder().decode(upload.mock.calls[0]?.[4])).toBe('backend bytes')
+  })
+
+  it('keeps a local upload portable after saving and resolves its bytes from another device\'s backend source', async () => {
+    const content = new File(['portable file bytes'], '跨端附件.fpk')
+    const uploaded = await uploadPageFile(page, [demo], content)
+    const localSaved = migratePageWorkspaceHrefs({ ...page, markdown: pageFileMarkdown(uploaded) })
+    const remotePage = migratePageWorkspaceHrefs({ ...localSaved, storageSourceId: cloud.id, storageSourceIds: [cloud.id] })
+    expect(localSaved.markdown).toBe(pageFileMarkdown(uploaded))
+    expect(remotePage.markdown).toBe(localSaved.markdown)
+    expect(remotePage.markdown).not.toContain(demo.id)
+    const resource = (await blobStoreFor(demo).list(demo))[0]!
+    vi.spyOn(backendService, 'loadProfile').mockReturnValue({ endpoint: 'https://fixture.test', accessToken: 'fixture', refreshToken: null,
+      accessExpiresAt: null, user: null })
+    const read = vi.spyOn(backendService, 'readWorkspaceFileBlob').mockResolvedValue(new Uint8Array(await content.arrayBuffer()))
+    const link = classifyLocalLink(uploaded.href)!
+    const source = sourceById([cloud], resolvedSourceId(link, { pageSourceId: remotePage.storageSourceId, sources: [cloud] }))!
+    expect(source).toBe(cloud)
+    const bytes = await blobStoreFor(source).readRelative!(source, link.relativePath!)
+    expect(new TextDecoder().decode(bytes)).toBe('portable file bytes')
+    expect(read).toHaveBeenCalledWith(expect.anything(), 'ws_upload', resource.id)
   })
 
   it('keeps image upload on the existing page asset path', async () => {
@@ -77,9 +118,36 @@ describe('page file uploads', () => {
     expect(await blobStoreFor(demo).list(demo)).toEqual([])
   })
 
-  it('rejects oversized files before importing a copy', async () => {
-    await expect(uploadPageFile(page, [demo], new File([new Uint8Array(MAX_INGEST_BYTES + 1)], 'large.bin'))).rejects.toThrow('文件超过 20 MB')
-    expect(await blobStoreFor(demo).list(demo)).toEqual([])
+  it('stores a file larger than the old 20 MB limit', async () => {
+    const size = MAX_INGEST_BYTES + 1
+    const bytes = new Uint8Array(size)
+    bytes[0] = 7
+    bytes[size - 1] = 9
+    const attachment = await uploadPageFile(page, [demo], new File([bytes], 'large.bin'))
+    const stored = await blobStoreFor(demo).readRelative!(demo, parsePathUrl(attachment.href)!.relativePath)
+    expect(stored.byteLength).toBe(size)
+    expect(stored[0]).toBe(7)
+    expect(stored[size - 1]).toBe(9)
+  })
+
+  it('uploads a collaboration file larger than one chunk in pieces', async () => {
+    vi.spyOn(backendService, 'loadProfile').mockReturnValue({ endpoint: 'https://fixture.test', accessToken: 'fixture', refreshToken: null,
+      accessExpiresAt: null, user: null })
+    const upload = vi.spyOn(backendService, 'uploadWorkspaceFileBlob').mockResolvedValue(undefined)
+    vi.spyOn(backendService, 'upsertWorkspaceFile').mockImplementation(async (_profile, _workspaceId, resource) => resource)
+    const size = FILE_UPLOAD_CHUNK_BYTES + 5
+    const bytes = new Uint8Array(size)
+    bytes[0] = 1
+    bytes[size - 1] = 2
+    const cloudPage = { ...page, storageSourceId: cloud.id, storageSourceIds: [cloud.id] }
+    await uploadPageFile(cloudPage, [cloud], new File([bytes], 'large.bin'))
+    expect(upload).toHaveBeenCalledTimes(2)
+    expect(upload.mock.calls[0]?.[4]).toHaveLength(FILE_UPLOAD_CHUNK_BYTES)
+    expect(upload.mock.calls[1]?.[4]).toHaveLength(5)
+    expect(upload.mock.calls[0]?.[5]).toEqual({ offset: 0, total: size })
+    expect(upload.mock.calls[1]?.[5]).toEqual({ offset: FILE_UPLOAD_CHUNK_BYTES, total: size })
+    expect(upload.mock.calls[0]?.[4]?.[0]).toBe(1)
+    expect(upload.mock.calls[1]?.[4]?.[4]).toBe(2)
   })
 
   it('preserves special filename characters as plain Markdown link text', () => {

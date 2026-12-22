@@ -181,8 +181,9 @@ pub fn resolve_members(pages: &[Page], view: &ViewDefinition) -> Vec<ViewMember>
     }
 
     let mut frontier = order.clone();
-    let depth = view.link_depth.min(4);
-    for _hop in 0..depth {
+    // link_depth 大于 0 就跟随全部出链，不再按层数截断。
+    let hops = if view.link_depth == 0 { 0 } else { 256 };
+    for _hop in 0..hops {
         let mut next = BTreeSet::new();
         for id in &frontier {
             let Some(page) = owned.get(id) else { continue };
@@ -412,12 +413,13 @@ mod tests {
             ("note", ViewReason::Link),
             ("other", ViewReason::Link),
             ("secret", ViewReason::Link),
+            ("far", ViewReason::Link),
             ("pin", ViewReason::Pin),
         ]);
-        definition.link_depth = 2;
-        let second = resolve_members(&pages, &definition);
-        assert!(second.iter().any(|member| member.id == "far" && member.reason == ViewReason::Link));
-        assert!(!second.iter().any(|member| member.id == "noise"));
+        definition.link_depth = 0;
+        let without_links = resolve_members(&pages, &definition);
+        assert!(!without_links.iter().any(|member| member.id == "far" || member.id == "note"));
+        assert!(!without_links.iter().any(|member| member.id == "noise"));
     }
 
     #[test]

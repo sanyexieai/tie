@@ -18,7 +18,12 @@ async fn load_session_at(directory: PathBuf) -> Result<Option<serde_json::Value>
 pub(crate) async fn refresh_backend_session(app: AppHandle, force: Option<bool>) -> Result<serde_json::Value, String> {
     let directory = app_data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        tie_cli::backend_sync::refresh_session_for_ui_at(&directory, force.unwrap_or(false))
+        let result = tie_cli::backend_sync::refresh_session_for_ui_at(&directory, force.unwrap_or(false));
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Err(error) = crate::agent_environment::refresh(&app) {
+            eprintln!("[tie] MCP environment refresh failed: {error}");
+        }
+        result
     })
     .await
     .map_err(|error| error.to_string())?
@@ -48,7 +53,16 @@ pub(crate) async fn save_backend_session(
                 email,
                 name,
             },
-        )
+        )?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Err(error) = crate::runtime_environment::prepare(&app, None) {
+            eprintln!("[tie] CLI environment refresh skipped: {error}");
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Err(error) = crate::agent_environment::refresh(&app) {
+            eprintln!("[tie] MCP environment refresh failed: {error}");
+        }
+        Ok(())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -57,7 +71,10 @@ pub(crate) async fn save_backend_session(
 #[tauri::command]
 pub(crate) async fn clear_backend_session(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        backend_session::clear_session_at(&app_data_dir(&app)?)
+        backend_session::clear_session_at(&app_data_dir(&app)?)?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::agent_environment::clear(&app)?;
+        Ok(())
     })
     .await
     .map_err(|error| error.to_string())?

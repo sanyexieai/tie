@@ -1,5 +1,25 @@
 # Tie 仓库指引（Codex）
 
+## Tie 文档（三维）
+
+产品/设计/进度在知识库，不在本文件堆长文。方案见 View「文档套件方案」；执行见 Skill `tie-project-docs`。
+
+- scheme_view: view_992747113a77fa11
+- dimensions: 设计, 功能, 开发
+- project: Tie
+- view: view_dea094faa732c2d7
+- design_view: view_b771956e013c6ec3
+- features_view: view_be830d3e9caf79a0
+- dev_view: view_c576389444e42648
+- home: pg_cb336379ba4526a0
+- progress: pg_2805e47ef2d13821
+- features: pg_c2594abf4ed8bdbf
+- design: pg_ea5443620df9e125
+- dev: pg_69c854e2723d7c4f
+- repo: /mnt/data_disk/code/tie
+
+维度名单是本仓库自定（工程常用拆法），不是全局强制。先 `tie_view_resolve`；进度只动「做到哪了」。排除归档。
+
 - 桌面端 / 本地优先知识库。Agent 的本机 MCP 是 `tie mcp`。后台 HTTP MCP 也调用这个 Rust CLI。`packages/tie-mcp` 只留 Skill 模板
 - **连接状态**：只有「本地」和「本地 + 服务器」。本地是工作区，可绑定多个；服务器只绑定一台，绑定后云同步。S3 是服务器存储能力，不是用户可见源。同步见 `docs/sync.md`（用户只感知保存）
 - **无 UI 本地读写**：Rust CLI `tie`（`src-tauri/crates/tie-cli`，`npm run tie -- …`）；页面格式见 `docs/page-format.md`；核心 API 在 `tie-local`。工作区入口为文本 **`.tie` 解决方案**；整树携带为 **`.tiez`**（`tie pack` / `tie unpack`）

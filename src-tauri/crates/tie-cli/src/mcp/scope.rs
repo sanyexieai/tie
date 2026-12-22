@@ -1,11 +1,12 @@
-//! 分享访问：服务器通过 `tie mcp --scope` 只开放若干页面子树，每个子树有各自的权限。
+//! 分享访问：服务器通过 `tie mcp --scope` 只开放视图里的页面，每个视图有各自的权限。
+//! `views` 用视图成员规则；旧的 `roots` 仍表示整棵子树。
 //! 用参数而不是环境变量：不认识这个参数的旧 CLI 会直接拒绝运行，不会退回整库访问。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
-use tie_local::LocalWorkspace;
+use tie_local::{resolve_members, LocalWorkspace, Page, ViewDefinition};
 
 const MAX_DEPTH: usize = 256;
 const READ_TOOLS: &[&str] = &[
@@ -36,6 +37,7 @@ impl Role {
 #[derive(Debug, Default)]
 pub struct Scope {
     roots: HashMap<String, Role>,
+    views: Vec<(Role, ViewDefinition)>,
 }
 
 static SCOPE: OnceLock<Option<Scope>> = OnceLock::new();
@@ -52,21 +54,44 @@ pub fn current() -> Result<Option<&'static Scope>, String> {
 impl Scope {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let value: Value = serde_json::from_str(raw).map_err(|_| "分享范围格式无效".to_owned())?;
-        let roots = value.get("roots").and_then(Value::as_object).ok_or("分享范围缺少 roots")?;
         let mut scope = Self::default();
-        for (id, role) in roots {
-            let role = role.as_str().and_then(Role::parse).ok_or("分享范围里的权限无效")?;
-            scope.roots.insert(id.clone(), role);
+        if let Some(roots) = value.get("roots").and_then(Value::as_object) {
+            for (id, role) in roots {
+                let role = role.as_str().and_then(Role::parse).ok_or("分享范围里的权限无效")?;
+                scope.roots.insert(id.clone(), role);
+            }
+        }
+        if let Some(views) = value.get("views").and_then(Value::as_array) {
+            for view in views {
+                scope.views.push(parse_view(view)?);
+            }
+        }
+        if scope.roots.is_empty() && scope.views.is_empty() {
+            return Err("分享范围缺少 views".into());
         }
         Ok(scope)
     }
 
     pub fn is_root(&self, page_id: &str) -> bool {
-        self.roots.contains_key(page_id)
+        self.roots.contains_key(page_id) || self.views.iter().any(|(_, view)| {
+            view.anchors.iter().any(|id| id == page_id) || view.pins.iter().any(|id| id == page_id)
+        })
     }
 
     /// 沿父链找到所在分享子树的最高权限；起始页面已进回收站的子树不再开放。
     pub fn role_of(&self, ws: &LocalWorkspace, page_id: &str) -> Result<Option<Role>, String> {
+        let mut role = self.legacy_role(ws, page_id)?;
+        if self.views.is_empty() { return Ok(role); }
+        let pages = ws.load_all(false)?;
+        for (granted, view) in &self.views {
+            if resolve_members(&pages, view).iter().any(|member| member.id == page_id) {
+                role = role.max(Some(*granted));
+            }
+        }
+        Ok(role)
+    }
+
+    fn legacy_role(&self, ws: &LocalWorkspace, page_id: &str) -> Result<Option<Role>, String> {
         let mut role = None;
         let mut current = Some(page_id.to_owned());
         let mut seen = HashSet::new();
@@ -110,7 +135,24 @@ impl Scope {
                 pending.extend(children.get(id).into_iter().flatten().copied());
             }
         }
+        for (_, view) in &self.views {
+            ids.extend(resolve_members(&pages, view).into_iter().map(|member| member.id));
+        }
         Ok(ids)
+    }
+
+    fn editor_views(&self) -> impl Iterator<Item = &ViewDefinition> {
+        self.views.iter().filter(|(role, _)| *role >= Role::Editor).map(|(_, view)| view)
+    }
+
+    fn remains_visible(&self, pages: &[Page], page_id: &str, parent_id: Option<String>) -> bool {
+        let mut pages = pages.to_vec();
+        if let Some(page) = pages.iter_mut().find(|page| page.id == page_id) {
+            page.parent_id = parent_id;
+        } else {
+            pages.push(blank_page(page_id, parent_id));
+        }
+        self.editor_views().any(|view| resolve_members(&pages, view).iter().any(|member| member.id == page_id))
     }
 
     /// 页面 ID 原样核对；标题只在可见范围里匹配，避免借同名页面越界。
@@ -187,13 +229,27 @@ impl Scope {
             }
             let next = next.ok_or("只能把页面移到有编辑权限的分享页面下面")?;
             self.require(ws, &next, Role::Editor).map_err(|_| "只能把页面移到有编辑权限的分享页面下面".to_owned())?;
+            if !self.views.is_empty() {
+                let pages = ws.load_all(false)?;
+                if !self.remains_visible(&pages, &page.id, Some(next.clone())) {
+                    return Err("只能把页面移到有编辑权限的分享页面下面".into());
+                }
+            }
             if self.chain_includes(ws, &next, &page.id)? {
                 return Err("不能把页面移到它自己的子页面下".into());
             }
             return Ok(());
         }
         let parent = parent.flatten().ok_or("通过分享访问新建页面时需要 parentId，并且要在有编辑权限的分享页面下面")?;
-        self.require(ws, &parent, Role::Editor).map_err(|_| "只能在有编辑权限的分享页面下面新建页面".to_owned())
+        self.require(ws, &parent, Role::Editor).map_err(|_| "只能在有编辑权限的分享页面下面新建页面".to_owned())?;
+        if !self.views.is_empty() {
+            let pages = ws.load_all(false)?;
+            let created = format!("pg_share_probe_{parent}");
+            if !self.remains_visible(&pages, &created, Some(parent)) {
+                return Err("只能在有编辑权限的分享页面下面新建页面".into());
+            }
+        }
+        Ok(())
     }
 
     fn chain_includes(&self, ws: &LocalWorkspace, start: &str, target: &str) -> Result<bool, String> {
@@ -226,6 +282,54 @@ impl Scope {
     }
 }
 
+fn string_list(value: &Value, key: &str) -> Result<Vec<String>, String> {
+    match value.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items.iter()
+            .map(|item| item.as_str().map(str::to_owned).ok_or_else(|| "分享范围里的页面无效".to_owned()))
+            .collect(),
+        Some(_) => Err("分享范围里的页面无效".into()),
+    }
+}
+
+fn parse_view(value: &Value) -> Result<(Role, ViewDefinition), String> {
+    let role = value.get("role").and_then(Value::as_str).and_then(Role::parse).ok_or("分享范围里的权限无效")?;
+    let link_depth = match value.get("linkDepth") {
+        None => 0,
+        Some(Value::Number(number)) => number.as_u64().filter(|depth| *depth <= 4).ok_or("引用层数无效")? as usize,
+        Some(_) => return Err("引用层数无效".into()),
+    };
+    Ok((role, ViewDefinition {
+        id: "view_share0000000000".into(),
+        title: "分享".into(),
+        anchors: string_list(value, "anchors")?,
+        include_subtree: value.get("includeSubtree").and_then(Value::as_bool).unwrap_or(false),
+        link_depth,
+        pins: string_list(value, "pins")?,
+        excludes: string_list(value, "excludes")?,
+        excluded_pages: string_list(value, "excludedPages")?,
+        purpose: String::new(),
+        notes: BTreeMap::new(),
+    }))
+}
+
+fn blank_page(id: &str, parent_id: Option<String>) -> Page {
+    Page {
+        id: id.to_owned(),
+        title: String::new(),
+        icon: String::new(),
+        parent_id,
+        sort_key: 0,
+        markdown: String::new(),
+        tags: Vec::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        deleted_at: None,
+        storage_source_id: String::new(),
+        storage_source_ids: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +341,9 @@ mod tests {
         assert_eq!(scope.roots["pg_b"], Role::Reader);
         assert!(Scope::parse(r#"{"roots":{"pg_a":"owner"}}"#).is_err());
         assert!(Scope::parse("[]").is_err());
+        let view = Scope::parse(r#"{"views":[{"role":"reader","anchors":["pg_a"]}]}"#).unwrap();
+        assert!(view.is_root("pg_a"));
+        assert!(!view.views[0].1.include_subtree);
+        assert!(Scope::parse(r#"{"views":[]}"#).is_err());
     }
 }

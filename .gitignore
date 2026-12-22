@@ -5,9 +5,12 @@ backend/node_modules/
 backend/data/
 backend/.env
 src-tauri/target/
+src-tauri/gen/android/keystore.properties
+src-tauri/gen/android/app/src/main/assets/tie-mcp/
 .env
 .env.*
 packhub.env
+release/
 !.env.example
 *.key
 !*.key.pub

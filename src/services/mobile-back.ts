@@ -24,9 +24,9 @@ function clearLeaveArm() {
  */
 export function installMobileBackHandler(ctx: MobileBackContext) {
   handler = () => {
-    if (!ctx.onHome()) {
+    // The home screen can still have a selection or reorder mode to close.
+    if (ctx.goBack() || !ctx.onHome()) {
       clearLeaveArm()
-      ctx.goBack()
       return false
     }
     // 根界面：第一次提示，第二次回桌面（moveTaskToBack），绝不 exit 杀进程。

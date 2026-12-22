@@ -1,9 +1,6 @@
-name: Release
+name: Release (manual fallback)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -18,13 +15,13 @@ on:
 env:
   # tauri-build 2.6 uses the Cargo OUT_DIR layout verified with 1.94.
   RUST_TOOLCHAIN: '1.94.0'
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.tag }}
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: true
 
 jobs:
@@ -32,6 +29,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: actions/setup-node@v5
         with:
@@ -107,6 +106,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: actions/setup-node@v5
         with:
@@ -144,14 +145,12 @@ jobs:
           mkdir -p release-artifacts
           shopt -s nullglob
           files=(
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/msi/*.msi.sig
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/nsis/*.exe.sig
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
           )
           if [ ${#files[@]} -eq 0 ]; then
-            echo "No Windows bundles found under src-tauri/target/release/bundle/"
-            find src-tauri/target/release/bundle -maxdepth 3 -type f -print || true
+            echo "No Windows bundles found under src-tauri/target/x86_64-pc-windows-msvc/release/bundle/"
+            find src-tauri/target/x86_64-pc-windows-msvc/release/bundle -maxdepth 3 -type f -print || true
             exit 1
           fi
           cp "${files[@]}" release-artifacts/
@@ -165,12 +164,14 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    if: github.event_name != 'workflow_dispatch' || inputs.include_android
+    if: inputs.include_android
     runs-on: ubuntu-22.04
     env:
       NDK_VERSION: "27.2.12479018"
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: actions/setup-node@v5
         with:
@@ -249,6 +250,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Download Linux artifacts
         uses: actions/download-artifact@v5
@@ -287,7 +290,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          target_commitish: ${{ github.sha }}
           name: Tie ${{ env.RELEASE_TAG }}
           draft: false
           generate_release_notes: true
@@ -297,8 +299,6 @@ jobs:
             dist/*.deb.sig
             dist/*.rpm
             dist/*.rpm.sig
-            dist/*.msi
-            dist/*.msi.sig
             dist/*.exe
             dist/*.exe.sig
             dist/latest.json

@@ -5,6 +5,7 @@
 pub mod changes;
 pub mod api;
 pub mod backend_session;
+pub mod runtime_environment;
 pub mod export;
 pub mod encryption;
 pub mod protection;
@@ -31,7 +32,7 @@ pub use pack::*;
 pub use page::*;
 pub use paths::*;
 pub use search::SearchIndexStatus;
-pub use views::{with_view_lock, ResolvedView, ViewDefinition, ViewMember, ViewMembersPatch, ViewReason};
+pub use views::{resolve_members, with_view_lock, ResolvedView, ViewDefinition, ViewMember, ViewMembersPatch, ViewReason};
 pub use settings::*;
 pub use solution::*;
 pub use workspace::*;

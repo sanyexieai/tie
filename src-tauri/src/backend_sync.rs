@@ -32,7 +32,7 @@ pub(crate) async fn sync_backend_workspace(
     tauri::async_runtime::spawn_blocking(move || {
         let ws = open_workspace(&app, &source_id)?;
         let mut last_emit = None;
-        let mut report = backend_sync::align_with_progress_at(&ws, &url, &workspace_id, &app_data_dir(&app)?, |progress| {
+        let aligned = backend_sync::align_with_progress_at(&ws, &url, &workspace_id, &app_data_dir(&app)?, |progress| {
             let emit = progress.completed == 0 || progress.completed == progress.total
                 || last_emit.is_none_or(|(stage, time): (_, Instant)| {
                     stage != progress.stage || time.elapsed() >= Duration::from_millis(100)
@@ -46,7 +46,22 @@ pub(crate) async fn sync_backend_workspace(
                 }));
                 last_emit = Some((progress.stage, Instant::now()));
             }
-        })?;
+        });
+        let mut report = match aligned {
+            Ok(report) => report,
+            Err(message) => {
+                let snapshot = backend_sync::read_local_sync_changes(&ws, view_page_versions.as_ref())
+                    .map_err(|error| format!("{message}；读取本机保存状态失败：{error}"))?;
+                BackendSyncReport {
+                    mode: "error".into(), message, peer: "backend".into(), url, workspace_id,
+                    pushed: 0, pulled: 0, conflicts: Vec::new(), protection_conflicts: Vec::new(), user_email: String::new(),
+                    changed: !snapshot.changed_pages.is_empty() || !snapshot.removed_page_ids.is_empty(),
+                    changed_pages: snapshot.changed_pages, removed_page_ids: snapshot.removed_page_ids,
+                    review_page_ids: Vec::new(), asset_page_ids: Vec::new(), file_ids: Vec::new(),
+                    view_ids: Vec::new(), view_conflicts: Vec::new(), local_versions: Some(snapshot.local_versions),
+                }
+            }
+        };
         if let (Some(view), Some(versions)) = (view_page_versions, report.local_versions.as_ref()) {
             let mut included = report.changed_pages.iter().map(|page| page.id.clone()).collect::<HashSet<_>>();
             for (id, version) in &versions.pages {

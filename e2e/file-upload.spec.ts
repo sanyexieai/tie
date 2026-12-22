@@ -107,6 +107,58 @@ test('inserts escaped attachment Markdown in source mode and restores a clickabl
   await expectDownload(page, firstFile.name, firstFile.buffer)
 })
 
+test('reads a file path at the editor when an earlier capture-phase read would wipe it', async ({ page }) => {
+  const errors: string[] = []
+  page.on('dialog', async (dialog) => { errors.push(dialog.message()); await dialog.accept() })
+  await page.evaluate(() => {
+    const original = DataTransfer.prototype.getData
+    let wiped = false
+    let phase: 'capture' | 'target' = 'capture'
+    DataTransfer.prototype.getData = function (type: string) {
+      const value = original.call(this, type)
+      if (phase === 'capture') {
+        wiped = true
+        return ''
+      }
+      return wiped ? '' : value
+    }
+    document.querySelector('.tiptap')?.addEventListener('drop', () => { phase = 'target' }, true)
+  })
+  const transfer = await page.evaluateHandle(() => {
+    const data = new DataTransfer()
+    data.setData('text/plain', 'C:\\Users\\Test\\报告.pdf')
+    data.setData('text/html', '<a href="file:///C:/Users/Test/%E6%8A%A5%E5%91%8A.pdf">报告.pdf</a>')
+    return data
+  })
+  const rich = page.locator('.tiptap')
+  const box = await rich.boundingBox()
+  if (!box) throw new Error('The rich editor is not visible')
+  await rich.dispatchEvent('drop', { dataTransfer: transfer, clientX: box.x + 24, clientY: box.y + box.height - 8 })
+  await expect.poll(() => errors.length).toBe(1)
+  expect(errors[0]).toContain('浏览器无法从本机路径读取文件')
+  expect(await rich.textContent()).toBe('原有正文。')
+  await expect(rich.locator('a, img')).toHaveCount(0)
+})
+
+test('does not insert an operating-system file path when the drop cannot be read', async ({ page }) => {
+  const errors: string[] = []
+  page.on('dialog', async (dialog) => { errors.push(dialog.message()); await dialog.accept() })
+  const transfer = await page.evaluateHandle(() => {
+    const data = new DataTransfer()
+    data.setData('text/plain', 'C:\\Users\\Test\\报告.pdf')
+    data.setData('text/html', '<a href="file:///C:/Users/Test/%E6%8A%A5%E5%91%8A.pdf">报告.pdf</a>')
+    return data
+  })
+  const rich = page.locator('.tiptap')
+  const box = await rich.boundingBox()
+  if (!box) throw new Error('The rich editor is not visible')
+  await rich.dispatchEvent('drop', { dataTransfer: transfer, clientX: box.x + 24, clientY: box.y + box.height - 8 })
+  await expect.poll(() => errors.length).toBe(1)
+  expect(errors[0]).toContain('浏览器无法从本机路径读取文件')
+  expect(await rich.textContent()).toBe('原有正文。')
+  await expect(rich.locator('a, img')).toHaveCount(0)
+})
+
 test('lets a plain text drop use the editor without treating it as a file upload', async ({ page }) => {
   const rich = page.locator('.tiptap')
   const transfer = await page.evaluateHandle(() => {
@@ -125,18 +177,16 @@ test('lets a plain text drop use the editor without treating it as a file upload
   await expect(page.getByRole('button', { name: '上传文件', exact: true })).toBeEnabled()
 })
 
-test('rejects an oversized file and still inserts the remaining valid file', async ({ page }) => {
-  const dialog = page.waitForEvent('dialog')
+test('uploads a file larger than the old 20 MB limit without blocking the editor', async ({ page }) => {
   await page.getByLabel('选择上传文件', { exact: true }).setInputFiles([
     { name: '超过限制.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(20 * 1024 * 1024 + 1) },
     secondFile,
   ])
-  const error = await dialog
-  expect(error.message()).toContain('超过限制.bin')
-  expect(error.message()).toContain('20 MB')
-  await error.accept()
-  await expect(page.locator('.tiptap').getByRole('link', { name: secondFile.name, exact: true })).toBeVisible()
-  await expect(page.locator('.tiptap').getByRole('link', { name: '超过限制.bin', exact: true })).toHaveCount(0)
+  const editor = page.locator('.tiptap')
+  const large = editor.getByRole('link', { name: '超过限制.bin', exact: true })
+  await expect(large).toBeVisible()
+  await expect(large).toHaveAttribute('href', /^tie:\/\/path\//)
+  await expect(editor.getByRole('link', { name: secondFile.name, exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '上传文件', exact: true })).toBeEnabled()
   await expectDownload(page, secondFile.name, secondFile.buffer)
 })
@@ -192,15 +242,21 @@ test('keeps live-source edits and file order when typing continues during an asy
     { name: 'one.txt', mimeType: 'text/plain', buffer: Buffer.from('one') },
     { name: 'two.txt', mimeType: 'text/plain', buffer: Buffer.from('two') },
   ])
-  await expect(page.getByRole('button', { name: '上传文件', exact: true })).toBeDisabled()
-  await page.keyboard.press('Control+/')
-  await expect(page.getByRole('textbox', { name: 'Markdown 源码', exact: true })).toHaveCount(0)
+  const uploadButton = page.getByRole('button', { name: '上传文件', exact: true })
+  await expect(uploadButton).toBeEnabled()
+  const pending = rich.locator('a[href^="tie://upload/"]')
+  await expect(pending).toHaveCount(2)
+  await expect(pending.nth(0)).toContainText('one.txt')
+  await expect(pending.nth(1)).toContainText('two.txt')
+  await expect(rich.locator('.file-upload-meter').first()).toHaveText('0%')
   await rich.click()
-  const source = page.getByRole('textbox', { name: '当前块 Markdown 源码', exact: true })
-  await expect(source).toBeVisible()
-  await source.fill('原有正文。上传期间继续输入的内容。')
-  await expect(rich.locator('a[href^="tie://path/"]')).toHaveText(['one.txt', 'two.txt'])
-  await expect(page.getByRole('button', { name: '上传文件', exact: true })).toBeEnabled()
-  await expect(rich).toContainText('原有正文。上传期间继续输入的内容。')
+  await rich.press('Control+End')
+  await rich.pressSequentially('上传期间继续输入。')
+  const done = rich.locator('a[href^="tie://path/"]')
+  await expect(done).toHaveCount(2)
+  await expect(done.nth(0)).toHaveText('one.txt')
+  await expect(done.nth(1)).toHaveText('two.txt')
+  await expect(uploadButton).toBeEnabled()
+  await expect(rich).toContainText('上传期间继续输入。')
   await expect(page.getByRole('alert')).toHaveCount(0)
 })

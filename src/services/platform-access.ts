@@ -10,7 +10,7 @@ export interface PlatformAccess {
   pick(kind: 'file' | 'directory'): Promise<string | null>
   pickFile(options?: { accept?: string }): Promise<File | null>
   exists(path: string): Promise<boolean>
-  openNative(path: string): Promise<void>
+  openNative(path: string, title?: string): Promise<void>
 }
 
 export function isContentUri(path: string) {
@@ -144,15 +144,17 @@ const androidAccess: PlatformAccess = {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<boolean>('native_path_exists', { path: trimmed })
   },
-  async openNative(path) {
+  async openNative(path, title) {
     const trimmed = path.trim()
-    if (isContentUri(trimmed)) {
-      const { invoke } = await import('@tauri-apps/api/core')
-      await invoke('open_native_resource', { path: trimmed })
-      return
+    if (!trimmed) throw new Error('打开路径为空')
+    // The Android opener plugin cannot share app-private files. FileProvider can.
+    const { invoke } = await import('@tauri-apps/api/core')
+    try {
+      await invoke('open_native_resource', { path: trimmed, title: title?.trim() || null })
+    } catch (error) {
+      const message = typeof error === 'string' ? error.trim() : error instanceof Error ? error.message.trim() : ''
+      throw new Error(message || '无法打开文件')
     }
-    const { openPath } = await import('@tauri-apps/plugin-opener')
-    await openPath(trimmed)
   },
 }
 

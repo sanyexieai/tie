@@ -2,10 +2,10 @@ import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import type { McpVerification } from '@/services/mcp-connection'
 
-export type AgentClientId = 'codex' | 'cursor' | 'claude'
+export type AgentClientId = string
 
 export interface AgentClientStatus {
-  id: AgentClientId | string
+  id: AgentClientId
   label: string
   configured: boolean
   workspacePath: string | null
@@ -52,22 +52,14 @@ export interface SkillFile {
 }
 
 const prefKey = 'tie-codex-mcp-v1'
-export const AGENT_CLIENT_OPTIONS: { id: AgentClientId; label: string; hint: string }[] = [
-  { id: 'codex', label: 'Codex', hint: '~/.codex/config.toml' },
-  { id: 'cursor', label: 'Cursor', hint: '~/.cursor/mcp.json' },
-  { id: 'claude', label: 'Claude Code', hint: '~/.claude.json' },
-]
-
 export interface CodexMcpPreference {
   sourceId: string | null
   clients?: AgentClientId[]
 }
 
-function normalizeClients(value: unknown): AgentClientId[] {
-  const allowed = new Set(AGENT_CLIENT_OPTIONS.map((item) => item.id))
-  if (!Array.isArray(value)) return ['codex', 'cursor', 'claude']
-  const selected = value.filter((item): item is AgentClientId => typeof item === 'string' && allowed.has(item as AgentClientId))
-  return selected.length ? Array.from(new Set(selected)) : ['codex', 'cursor', 'claude']
+function normalizeClients(value: unknown): AgentClientId[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  return [...new Set(value.filter((item): item is AgentClientId => typeof item === 'string' && Boolean(item.trim())))]
 }
 
 export function loadCodexMcpPreference(): CodexMcpPreference {
@@ -78,7 +70,7 @@ export function loadCodexMcpPreference(): CodexMcpPreference {
       clients: normalizeClients(saved.clients),
     }
   } catch {
-    return { sourceId: null, clients: ['codex', 'cursor', 'claude'] }
+    return { sourceId: null }
   }
 }
 
@@ -106,6 +98,17 @@ export interface AgentMcpConnectionInput {
   token?: string | null
   workspaceId?: string | null
   fallbackConfirmed?: boolean
+}
+
+export interface AgentMcpEnvironment {
+  environmentFile: string
+  workspaceId: string
+}
+
+export async function ensureAgentMcpEnvironment(
+  input: Pick<AgentMcpConnectionInput, 'mode' | 'mcpUrl' | 'token' | 'workspaceId'>,
+): Promise<AgentMcpEnvironment | null> {
+  return invoke<AgentMcpEnvironment | null>('ensure_agent_mcp_environment', { ...input })
 }
 
 export async function configureAgentMcp(

@@ -142,6 +142,30 @@ describe('asset alias and legacy href migration', () => {
     expect(rewriteLegacyWorkspaceHrefs(rewritten, localSource)).toBe(rewritten)
   })
 
+  it.each(['original', 'original.fpk', 'original.bin'])('preserves the implicit source of page-owned copied files (%s)', (name) => {
+    const href = buildPathUrl(`.tie/files/file_abcdef1234567890/${name}`)
+    const markdown = `[附件](${href})`
+    expect(rewriteLegacyWorkspaceHrefs(markdown, localSource)).toBe(markdown)
+    expect(rewriteLegacyWorkspaceHrefs(markdown, 'backend:ws_other_device')).toBe(markdown)
+  })
+
+  it.each([
+    '.tie/files/file_abc/original.pdf',
+    '.tie/files/file_abcdef1234567890/readme.txt',
+    '.tie/files/file_abcdef1234567890/original/folder.txt',
+    'docs/spec.pdf',
+  ])('continues to pin ordinary legacy paths to their source (%s)', (path) => {
+    expect(rewriteLegacyWorkspaceHrefs(`[资源](${buildPathUrl(path)})`, localSource))
+      .toBe(`[资源](${buildPathUrl(path, localSource)})`)
+  })
+
+  it('preserves deliberate cross-source references including copied files', () => {
+    const href = buildPathUrl('.tie/files/file_abcdef1234567890/original.pdf', s3Source)
+    const markdown = `[跨源资源](${href})`
+    expect(rewriteLegacyWorkspaceHrefs(markdown, localSource)).toBe(markdown)
+    expect(rewriteLegacyWorkspaceHrefs(markdown, 'backend:ws_other_device')).toBe(markdown)
+  })
+
   it('collects path refs and marks relative missing after probe cache', () => {
     expect(collectPathRefsFromMarkdown(`[a](tie://path/${localSource}/docs/a.pdf)`)).toEqual([
       { sourceId: localSource, relativePath: 'docs/a.pdf' },

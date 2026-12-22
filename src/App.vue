@@ -8,6 +8,7 @@ import PageEditor from '@/components/PageEditor.vue'
 import CreateEncryptedPageDialog from '@/components/CreateEncryptedPageDialog.vue'
 import { lockAllWorkspaceEncryption } from '@/services/encrypted-markdown'
 import { clearProtectedPages } from '@/services/protected-pages'
+import { clearPrivateEditorDraftsForAccount } from '@/services/editor-drafts'
 import MobileHomeView from '@/components/MobileHomeView.vue'
 import MobileStackShell from '@/components/MobileStackShell.vue'
 import TrashView from '@/components/TrashView.vue'
@@ -82,7 +83,10 @@ let resizeStartWidth = 0
 
 const usesMobileShell = computed(() => isMobileLayout.value || isMobileClient.value || usesMobileUi.value)
 const encryptionAccount = computed(() => `${backend.profile.endpoint}\n${backend.profile.user?.id ?? ''}`)
-watch(encryptionAccount, () => { lockAllWorkspaceEncryption(); store.showingEncryptedDraft = false; mobileContextOpen.value = false })
+watch(encryptionAccount, (_account, previous) => {
+  clearPrivateEditorDraftsForAccount(previous)
+  lockAllWorkspaceEncryption(); store.showingEncryptedDraft = false; mobileContextOpen.value = false
+})
 
 const shellStyle = computed(() => {
   const mobileShell = usesMobileShell.value
@@ -417,6 +421,7 @@ onMounted(async () => {
       })
     },
     initializeBackend: async () => {
+      if (/^#\/s\/[A-Za-z0-9_-]{16,128}\/?$/.test(window.location.hash)) return
       await backend.initialize()
       const defaultServer = backend.servers.find((server) => server.defaultPrompt)
       if (defaultServer && !backend.connected && !backendService.isDefaultPromptDismissed()) {
@@ -437,9 +442,9 @@ onMounted(async () => {
     nativeWorkspaceReady = true
     consumeOpenFiles()
   }
-  if (!isTauriDesktop() && backend.connected && temporaryBrowserPages().length) browserTempOffer.value = true
+  if (!isTauriDesktop() && !store.publicShare && backend.connected && temporaryBrowserPages().length) browserTempOffer.value = true
   syncViewportHeight()
-  if (usesMobileShell.value) goMobileHome()
+  if (usesMobileShell.value && !store.publicShare) goMobileHome()
   ensureMobileBackHandler()
   const update = await checkForAppUpdateOnStartup()
   if (update) updateDialogOpen.value = true
@@ -447,7 +452,7 @@ onMounted(async () => {
 
 watch(
   [
-    () => store.initialized && store.backgroundStarted && backend.connected && !backend.loading
+    () => store.initialized && store.backgroundStarted && backend.connected && !backend.loading && !store.publicShare
       ? `${backend.profile.endpoint}:${backend.profile.user?.id}` : '',
     () => backend.profile.accessToken,
   ],
@@ -519,7 +524,7 @@ onBeforeUnmount(() => {
   >
   <WebReadView v-if="webReadMode" />
   <!-- 移动端：Notion 式列表 → 点开编辑器 -->
-  <template v-else-if="usesMobileShell && !focusMode">
+  <template v-else-if="usesMobileShell && !focusMode && !store.publicShare">
     <MobileHomeView v-if="mobileOnHome" @open-settings="storageSettingsOpen = true" />
     <template v-else>
       <MobileStackShell v-if="store.showingSearch" title="搜索" @back="goMobileHome">

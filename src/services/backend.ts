@@ -147,8 +147,18 @@ export interface ShareSummary {
   createdAt: string
 }
 
+export interface ShareView {
+  anchors: string[]
+  includeSubtree: boolean
+  linkDepth: number
+  pins: string[]
+  excludes: string[]
+  excludedPages?: string[]
+}
+
 export interface ShareDetail extends ShareSummary {
   members: CollabMember[]
+  view: ShareView
   link?: { token: string; role: GrantRole } | null
 }
 
@@ -321,10 +331,11 @@ async function request<T>(profile: BackendProfile, path: string, options: Reques
 
 export { request as backendRequest }
 
-async function uploadBinary(profile: BackendProfile, path: string, data: Uint8Array) {
+async function uploadBinary(profile: BackendProfile, path: string, data: Uint8Array, extra?: Record<string, string>) {
   const headers = new Headers()
   headers.set('content-type', 'application/octet-stream')
   if (profile.accessToken) headers.set('authorization', `Bearer ${profile.accessToken}`)
+  if (extra) for (const [key, value] of Object.entries(extra)) headers.set(key, value)
   let response: Response
   try {
     response = await fetch(`${normalizeEndpoint(profile.endpoint)}${path}`, {
@@ -778,8 +789,10 @@ export const backendService = {
       body: JSON.stringify(file),
     })
   },
-  async uploadWorkspaceFileBlob(profile: BackendProfile, workspaceId: string, fileId: string, blobName: string, data: Uint8Array) {
-    await uploadBinary(profile, `/api/v1/workspaces/${workspaceId}/files/${encodeURIComponent(fileId)}/blob/${encodeURIComponent(blobName)}`, data)
+  async uploadWorkspaceFileBlob(profile: BackendProfile, workspaceId: string, fileId: string, blobName: string, data: Uint8Array, range?: { offset: number; total: number }) {
+    await uploadBinary(profile, `/api/v1/workspaces/${workspaceId}/files/${encodeURIComponent(fileId)}/blob/${encodeURIComponent(blobName)}`, data, range
+      ? { 'x-tie-offset': String(range.offset), 'x-tie-total': String(range.total) }
+      : undefined)
     return blobName
   },
   async readWorkspaceFileBlob(profile: BackendProfile, workspaceId: string, fileId: string) {
@@ -838,6 +851,9 @@ export const backendService = {
   },
   async removeShareMember(profile: BackendProfile, shareId: string, accountId: string) {
     await request<null>(profile, `/api/v1/shares/${shareId}/members/${encodeURIComponent(accountId)}`, { method: 'DELETE' })
+  },
+  async updateShareView(profile: BackendProfile, shareId: string, change: { includeSubtree?: boolean; linkDepth?: number }) {
+    return request<ShareDetail>(profile, `/api/v1/shares/${shareId}/view`, { method: 'PATCH', body: JSON.stringify(change) })
   },
   async updateShareLink(profile: BackendProfile, shareId: string, change: ShareLinkChange) {
     return request<ShareDetail>(profile, `/api/v1/shares/${shareId}/link`, { method: 'PATCH', body: JSON.stringify(change) })

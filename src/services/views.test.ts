@@ -25,7 +25,7 @@ const pages = [
 ]
 
 describe('resolveView', () => {
-  it('follows the subtree and one hop of links, then pins, and drops excludes', () => {
+  it('follows the subtree and every outgoing link, then pins, and drops excludes', () => {
     const members = resolveView(pages, view(['plan'], { pins: ['pin'], excludes: ['noise'] }))
     expect(members.map((member) => [member.id, member.reason])).toEqual([
       ['plan', 'anchor'],
@@ -33,12 +33,13 @@ describe('resolveView', () => {
       ['note', 'link'],
       ['other', 'link'],
       ['secret', 'link'],
+      ['far', 'link'],
       ['pin', 'pin'],
     ])
   })
 
-  it('reaches the second hop only when asked, and ignores links inside locked pages', () => {
-    expect(resolveView(pages, view(['plan'], { linkDepth: 2, excludes: ['noise'] })).some((member) => member.id === 'far')).toBe(true)
+  it('skips outgoing links when link depth is zero, and ignores links inside locked pages', () => {
+    expect(resolveView(pages, view(['plan'], { linkDepth: 0, excludes: ['noise'] })).some((member) => member.id === 'note' || member.id === 'far')).toBe(false)
     const locked = page('plan', '方案', null, '-----BEGIN TIE ENCRYPTED MARKDOWN-----\nsecret')
     const members = resolveView([locked, page('note', '笔记', null, ''), page('child', '子页', 'plan', '')], view(['plan']))
     expect(members.map((member) => member.id)).toEqual(['plan', 'child'])

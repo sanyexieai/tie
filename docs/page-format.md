@@ -112,7 +112,7 @@ deleted_at:
 ```
 
 - `id` 为 `view_` 加 16 位十六进制字符，创建时由核心生成；`title` 去除首尾空白后需要 1 到 80 个字符。
-- `anchors` 是锚点，`includeSubtree` 控制是否带上其 `parent_id` 后代（默认 true），`linkDepth` 控制从规则成员跟随出链的跳数（默认 1，最大 4）。`pins` 按页面 ID 固定收入没有实际链接的页面。列表默认 `[]`，锚点可以为空；空视图和仅有 `pins` 的选集都合法。
+- `anchors` 是锚点，`includeSubtree` 控制是否带上其 `parent_id` 后代（默认 true），`linkDepth` 为 0 时不跟随出链，大于 0 时跟随全部出链。`pins` 按页面 ID 固定收入没有实际链接的页面。列表默认 `[]`，锚点可以为空；空视图和仅有 `pins` 的选集都合法。
 - `excludedPages` 仅排除指定页面，仍可遍历其后代；`excludes` 排除指定页面及其整棵子树，停止遍历该分支。两种排除均优先于锚点、出链和固定收入。
 - `purpose` 是可选的视图用途，缺省为空；`notes` 是可选的页面 ID 到参考说明的映射，缺省为 `{}`。两者都不影响成员解析，人工加入页面无需填写理由。核心保存时去掉说明首尾空白和空说明，空的 `purpose`、`notes`、`excludedPages` 可以不序列化。
 - 解析结果里的 `reason` 是软件计算的首次纳入来源（`anchor`、`subtree`、`link`、`pin`），`note` 才是可选的人工或 Agent 说明。同一页既符合规则又被固定时，`reason` 可能仍是规则来源；判断是否固定应查看定义的 `pins`。
@@ -159,6 +159,7 @@ tie --workspace "$TIE_WORKSPACE" view update --id view_0123456789abcdef \
 - **附件**：`tie://asset/{pageId}/{filename}`（对应 `.tie/assets/{pageId}/{filename}`）
 - **登记文件（区外）**：`tie://file/{sourceId}/{fileId}`（旧写法 `tie://file/{fileId}` 在写入时补 sourceId）
 - **工作区内相对路径**：`tie://path/{sourceId}/{相对路径}`
+- **页面上传的文件副本**：上传到当前页面主源时，使用 `tie://path/.tie/files/{fileId}/original.ext`，跟随页面当前工作区解析，保存时不补设备源 ID；上传到另一个协作源时仍显式保留目标 `sourceId`。
 - **禁止**在 Tie 管理的正文里手写 `file:///`。
 
 ### `storage_source_id` 约定

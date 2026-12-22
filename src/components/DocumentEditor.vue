@@ -8,17 +8,22 @@ import DocumentMeta from '@/components/DocumentMeta.vue'
 import { aiTaggingReady, loadAiTaggingConfig, suggestTagsWithAi } from '@/services/ai-tagging'
 import { backendService, isBackendRemoteSourceId } from '@/services/backend'
 import { roleLabel } from '@/services/collab'
-import { pageBoundToSource, pageContentEqual, pageSourceIds, sourceShortLabel } from '@/services/page-sources'
+import { pageBoundToSource, pageContentEqual, pageSourceIds, pageWriteEqual, sourceShortLabel } from '@/services/page-sources'
 import { isCloudStorageSourceId } from '@/services/storage-identity'
 import { isS3SourceId } from '@/services/s3'
 import { suggestTags, type TagSuggestion } from '@/services/tagging'
 import { revealItemInDir } from '@tauri-apps/plugin-opener'
+import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview'
 import { workspaceService } from '@/services/workspace'
 import { isMobileClient, usesMobileUi } from '@/services/platform'
 import type { DocumentSession } from '@/services/document-session'
 import { LockKeyhole } from '@lucide/vue'
 import PageProtectionControl from '@/components/PageProtectionControl.vue'
-import { pageFileMarkdown, uploadPageFile, type UploadedPageFile } from '@/services/page-file-upload'
+import { pageFileMarkdown, isUploadImage, uploadPageFile } from '@/services/page-file-upload'
+import { captureDroppedFiles, describeUploadItems, externalFileDrag, isFileDrop, type DroppedFilesSnapshot, type UploadItem } from '@/services/dropped-files'
+import { clearFileUpload, failFileUpload, newUploadId, startFileUpload, updateFileUpload, uploadHref } from '@/services/file-upload-jobs'
+import { clearEditorDraft, readEditorDraft, saveEditorDraft, type EditorDraftScope } from '@/services/editor-drafts'
+import { protectedPageKey } from '@/services/protected-pages'
 
 const props = defineProps<{ mobileLayout?: boolean; session?: DocumentSession }>()
 const emit = defineEmits<{ 'toggle-sidebar': []; 'toggle-focus': []; 'toggle-context': []; 'mobile-back': []; 'dirty-change': [dirty: boolean] }>()
@@ -46,6 +51,7 @@ const hasUnsavedChanges = ref(false)
 const blockSourceDirty = ref(false)
 const hasPendingChanges = computed(() => hasUnsavedChanges.value || blockSourceDirty.value)
 const saveError = ref<string | null>(null)
+const restoredDraftConflict = ref(false)
 const conflictRemotePage = ref<Page | null>(null)
 const showingProtectionConflict = ref(false)
 const conflictLoading = ref(false)
@@ -68,7 +74,6 @@ const sourceEditor = ref<HTMLTextAreaElement | null>(null)
 const richEditor = ref<InstanceType<typeof TiptapEditor> | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const draggingFiles = ref(false)
-const uploadProgress = ref('')
 let copiedLinkTimer: number | undefined
 let exportedTimer: number | undefined
 let refreshedTimer: number | undefined
@@ -79,6 +84,10 @@ let autoSavePending = false
 let autoSaveFlushDone: Promise<void> = Promise.resolve()
 let resolveAutoSaveFlushDone: (() => void) | null = null
 let loadedPage: Page | null = null
+let loadedDraftScope: EditorDraftScope | null = null
+let leavingWithDraft = false
+let restoredDraft = false
+let retainedPageContent: Page | null = null
 let disposed = false
 
 const pageSync = computed(() => store.pageBackendSync(activePage.value?.id))
@@ -178,8 +187,8 @@ const protectionConflict = computed(() => {
 })
 const hasProtectionConflict = computed(() => Boolean(protectionConflict.value))
 const canEncryptLocalConflict = computed(() => protectionConflict.value?.localEncrypted === false && protectionConflict.value.remoteEncrypted === true)
-const hasRemoteConflict = computed(() => hasRemoteSaveConflict.value || hasSyncConflict.value)
-const hasContentConflict = computed(() => hasRemoteSaveConflict.value || (hasSyncConflict.value && !hasProtectionConflict.value))
+const hasRemoteConflict = computed(() => restoredDraftConflict.value || hasRemoteSaveConflict.value || hasSyncConflict.value)
+const hasContentConflict = computed(() => restoredDraftConflict.value || hasRemoteSaveConflict.value || (hasSyncConflict.value && !hasProtectionConflict.value))
 const isLocalDiskSource = computed(() => {
   const kind = activeSource.value?.kind
   return kind === 'local' || kind === 'smb'
@@ -247,6 +256,127 @@ const childPages = computed(() => {
     .filter((page) => page.parentId === parentId && !page.deletedAt)
     .sort((a, b) => a.sortKey - b.sortKey || a.title.localeCompare(b.title, 'zh-CN'))
 })
+const statusBar = ref<HTMLElement | null>(null)
+const statusOverflowButton = ref<HTMLButtonElement | null>(null)
+const statusMenu = ref<HTMLElement | null>(null)
+const statusCollapsed = ref<string[]>([])
+const statusMenuOpen = ref(false)
+const statusMenuStyle = ref<Record<string, string>>({})
+const statusHideOrder = ['count', 'spellcheck', 'live', 'source']
+let statusMeasureToken = 0
+
+function statusShown(id: string) {
+  return !statusCollapsed.value.includes(id)
+}
+
+function closeStatusMenu(restoreFocus = true) {
+  if (!statusMenuOpen.value) return
+  statusMenuOpen.value = false
+  if (restoreFocus) void nextTick(() => statusOverflowButton.value?.focus())
+}
+
+function positionStatusMenu() {
+  const button = statusOverflowButton.value
+  const menu = statusMenu.value
+  if (!statusMenuOpen.value || !button || !menu) return
+  const rect = button.getBoundingClientRect()
+  const width = Math.min(menu.offsetWidth, window.innerWidth - 16)
+  statusMenuStyle.value = {
+    left: `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`,
+    bottom: `${Math.max(8, window.innerHeight - rect.top + 6)}px`,
+    top: 'auto',
+  }
+}
+
+async function openStatusMenu() {
+  statusMenuOpen.value = true
+  await nextTick()
+  positionStatusMenu()
+  statusMenu.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
+}
+
+const statusMenuActions = computed(() => {
+  const items: { id: string; label: string; pressed?: boolean; disabled?: boolean; run?: () => void }[] = []
+  if (!statusShown('source')) items.push({ id: 'source', label: store.sourceMode ? '退出源码' : '源码', pressed: store.sourceMode, run: toggleSourceMode })
+  if (!store.sourceMode && !statusShown('live')) items.push({ id: 'live', label: '即时源码', pressed: store.liveMarkdownEnabled, disabled: locked.value, run: toggleLiveMarkdown })
+  if (!statusShown('spellcheck')) items.push({ id: 'spellcheck', label: store.spellcheckEnabled ? '关闭拼写检查' : '开启拼写检查', pressed: store.spellcheckEnabled, run: () => store.toggleSpellcheck() })
+  if (!statusShown('count')) items.push({ id: 'count', label: `字数 ${wordCount.value}` })
+  return items
+})
+
+function runStatusMenuAction(action: { disabled?: boolean; run?: () => void }) {
+  if (action.disabled || !action.run) return
+  closeStatusMenu(false)
+  action.run()
+}
+
+async function measureStatusBar() {
+  const token = ++statusMeasureToken
+  const bar = statusBar.value
+  const mobile = Boolean(props.mobileLayout || isMobileClient.value)
+  if (!bar || !mobile) {
+    if (statusCollapsed.value.length) statusCollapsed.value = []
+    closeStatusMenu(false)
+    return
+  }
+  const order = statusHideOrder.filter((id) => id !== 'live' || !store.sourceMode)
+  const apply = async (count: number) => {
+    const ids = order.slice(0, count)
+    if (ids.join('\n') !== statusCollapsed.value.join('\n')) {
+      statusCollapsed.value = ids
+      await nextTick()
+    }
+    if (token !== statusMeasureToken) return null
+    return statusBar.value
+  }
+  const spareOf = (element: HTMLElement | null) => {
+    if (!element) return null
+    const style = getComputedStyle(element)
+    const gap = Number.parseFloat(style.columnGap || style.gap) || 0
+    const pad = (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0)
+    const children = [...element.children].filter((node): node is HTMLElement => node instanceof HTMLElement && getComputedStyle(node).display !== 'none')
+    const used = children.reduce((sum, child) => sum + child.getBoundingClientRect().width, 0) + gap * Math.max(0, children.length - 1)
+    return element.clientWidth - pad - used
+  }
+  let count = order.filter((id) => statusCollapsed.value.includes(id)).length
+  let element = await apply(count)
+  if (!element) return
+  let spare = spareOf(element)
+  if (spare === null) return
+  if (spare >= 0 && spare < 48) {
+    if (statusMenuOpen.value) positionStatusMenu()
+    return
+  }
+  if (spare >= 0) {
+    while (count > 0) {
+      element = await apply(count - 1)
+      if (!element) return
+      spare = spareOf(element)
+      if (spare === null) return
+      if (spare < 0) {
+        await apply(count)
+        break
+      }
+      count -= 1
+    }
+  } else {
+    while (count < order.length) {
+      count += 1
+      element = await apply(count)
+      spare = spareOf(element)
+      if (!element || spare === null || spare >= 0) break
+    }
+  }
+  if (statusMenuOpen.value && !statusCollapsed.value.length) closeStatusMenu(false)
+  else if (statusMenuOpen.value) positionStatusMenu()
+}
+
+function onStatusMenuPointer(event: PointerEvent) {
+  const target = event.target
+  if (!(target instanceof Node) || statusOverflowButton.value?.contains(target) || statusMenu.value?.contains(target)) return
+  closeStatusMenu(false)
+}
+
 const wordCount = computed(() => bodyMarkdown.value
   .replace(/```[\s\S]*?```/g, '')
   .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
@@ -260,24 +390,41 @@ function composeStoredMarkdown(cleanTitle: string, body: string) {
 
 function loadActivePage() {
   const page = activePage.value
-  loadedPage = page ? { ...page, tags: [...page.tags] } : null
-  const markdown = page?.markdown ?? ''
+  loadedDraftScope = page ? {
+    account: `${backend.profile.endpoint}\n${backend.profile.user?.id ?? ''}`,
+    workspaceId: store.workspace?.id ?? '', sourceId: page.storageSourceId, pageId: page.id,
+  } : null
+  const privateKey = props.session && page ? protectedPageKey(page) : undefined
+  let retained = loadedDraftScope && !locked.value && (!props.session || privateKey)
+    ? readEditorDraft(loadedDraftScope, privateKey) : null
+  if (retained && page && pageContentEqual(retained.page, page)) {
+    clearEditorDraft(loadedDraftScope!)
+    retained = null
+  }
+  restoredDraft = Boolean(retained)
+  retainedPageContent = retained?.page ?? null
+  loadedPage = retained?.baseline ?? (page ? { ...page, tags: [...page.tags] } : null)
+  const displayed = retained?.page ?? page
+  const markdown = displayed?.markdown ?? ''
   headingInFile.value = markdown.startsWith('# ')
-  title.value = page?.title ?? ''
+  title.value = displayed?.title ?? ''
   bodyMarkdown.value = headingInFile.value ? markdown.replace(/^# .*(?:\r?\n){0,2}/, '') : markdown
-  tags.value = page?.tags ?? []
+  tags.value = displayed?.tags ?? []
   tagDraft.value = ''
   tagSuggestions.value = []
-  hasUnsavedChanges.value = false
+  hasUnsavedChanges.value = Boolean(retained)
   blockSourceDirty.value = false
-  saveError.value = null
+  restoredDraftConflict.value = Boolean(retained && page && !pageWriteEqual(retained.baseline, page))
+  saveError.value = retained ? (restoredDraftConflict.value ? '页面已在其他设备更新，已恢复未保存草稿，请先查看差异' : retained.error) : null
+  leavingWithDraft = false
 }
 
-watch(() => activePage.value?.id, loadActivePage, { immediate: true })
+watch(() => JSON.stringify([activePage.value?.id, activePage.value?.storageSourceId, store.workspace?.id, backend.profile.endpoint, backend.profile.user?.id]), loadActivePage, { immediate: true })
 watch(hasPendingChanges, (dirty) => emit('dirty-change', dirty), { flush: 'sync' })
 watch(locked, (value) => {
   if (!value) { loadActivePage(); return }
   cancelAutoSave()
+  if (loadedDraftScope) clearEditorDraft(loadedDraftScope)
   loadActivePage()
   closeFind()
   showingHistory.value = false
@@ -336,7 +483,7 @@ watch(() => store.outlineScrollRequest, async () => {
 })
 
 function queueAutoSave() {
-  if (hasContentConflict.value || blockSourceDirty.value) return
+  if (retainedPageContent || hasContentConflict.value || blockSourceDirty.value) return
   if (autoSaveTimer) window.clearTimeout(autoSaveTimer)
   autoSaveTimer = window.setTimeout(() => {
     void flushAutoSave()
@@ -364,7 +511,10 @@ async function flushAutoSave() {
       try {
         await persistDocument(page)
         if (!disposed && loadedPage?.id === page.id) {
-          if (revision === changeRevision) hasUnsavedChanges.value = false
+          if (revision === changeRevision) {
+            hasUnsavedChanges.value = false
+            if (loadedDraftScope) clearEditorDraft(loadedDraftScope)
+          }
           saveError.value = null
         }
       } catch (reason) {
@@ -382,9 +532,8 @@ async function flushAutoSave() {
 }
 
 function saveFailureMessage(reason: unknown) {
-  return reason instanceof Error && reason.message
-    ? reason.message
-    : '无法写入页面，请检查存储源连接或目录权限。'
+  if (typeof reason === 'string' && reason.trim()) return reason
+  return reason instanceof Error && reason.message ? reason.message : '无法写入页面，请检查存储源连接或目录权限。'
 }
 
 function conflictConfirm(message: string) {
@@ -424,17 +573,28 @@ function draft() {
 }
 
 async function persistDocument(page: Page) {
+  if (restoredDraft && loadedPage && activePage.value && !pageWriteEqual(loadedPage, activePage.value)) {
+    restoredDraftConflict.value = true
+    throw new Error('页面已在其他设备更新，已保留未保存草稿，请先查看差异')
+  }
   if (props.session) await props.session.save(page)
   else await store.persist(page)
+  restoredDraft = false
+  retainedPageContent = null
   if (!disposed && loadedPage?.id === page.id) loadedPage = activePage.value ? { ...activePage.value } : null
 }
 
 function onInput() {
   const page = draft()
   if (!page) return
+  if (retainedPageContent && pageContentEqual(page, retainedPageContent)) return
+  retainedPageContent = null
   const current = activePage.value
   // TipTap / 源码区可能在无实质改动时也冒泡 update；无差异则不进自动保存、不刷 updatedAt。
   if (current && pageContentEqual(page, current)) {
+    if (loadedDraftScope) clearEditorDraft(loadedDraftScope)
+    restoredDraft = false
+    restoredDraftConflict.value = false
     if (hasUnsavedChanges.value) {
       hasUnsavedChanges.value = false
       autoSavePending = false
@@ -453,6 +613,7 @@ function onInput() {
 }
 
 async function saveNow() {
+  if (leavingWithDraft) return false
   if (locked.value) return true
   if (!(richEditor.value?.flushSource?.({ close: false }) ?? true)) return false
   if (autoSaveTimer) window.clearTimeout(autoSaveTimer)
@@ -460,6 +621,30 @@ async function saveNow() {
   await flushAutoSave()
   if (autoSaveFlushing) await autoSaveFlushDone
   return !hasPendingChanges.value && !saveError.value && !props.session?.error
+}
+
+async function prepareMobileLeave() {
+  if (retainedPageContent && !blockSourceDirty.value) {
+    cancelAutoSave()
+    leavingWithDraft = true
+    return true
+  }
+  if (await saveNow()) return true
+  if (!(richEditor.value?.flushSource?.({ close: false }) ?? true)) return false
+  const page = draft()
+  if (!page || !loadedPage || !loadedDraftScope) return false
+  const privateKey = props.session ? protectedPageKey(page) : undefined
+  if (props.session && !privateKey) return false
+  try {
+    saveEditorDraft(loadedDraftScope, { baseline: loadedPage, page, error: saveError.value || props.session?.error || '工作区尚未保存，草稿已保留' }, privateKey)
+    cancelAutoSave()
+    leavingWithDraft = true
+    store.viewNotice = props.session ? '草稿已保留，重新打开页面可继续编辑；锁定或退出后将清除加密草稿。' : '工作区尚未保存，草稿已保留，重新打开页面可继续编辑。'
+    return true
+  } catch {
+    saveError.value = '无法保留草稿，请复制当前内容后重试保存。'
+    return false
+  }
 }
 
 async function lockDocument() { if (props.session && await saveNow()) props.session.lock() }
@@ -475,6 +660,7 @@ async function reloadRemotePage() {
   try {
     props.session ? await props.session.refresh(isCurrent, true) : await store.resolveConflictLoadRemote(pageId)
     if (!isCurrent()) return
+    if (loadedDraftScope) clearEditorDraft(loadedDraftScope)
     loadActivePage()
     saveError.value = null
     conflictRemotePage.value = null
@@ -491,6 +677,9 @@ async function forceOverwriteRemote() {
   cancelAutoSave()
   try {
     props.session ? await props.session.save(page, true) : await store.resolveConflictOverwriteLocal(page)
+    if (loadedDraftScope) clearEditorDraft(loadedDraftScope)
+    restoredDraftConflict.value = false
+    restoredDraft = false
     hasUnsavedChanges.value = false
     saveError.value = null
     conflictRemotePage.value = null
@@ -650,6 +839,7 @@ async function refreshCurrentPage() {
   try {
     props.session ? await props.session.refresh(isCurrent) : await store.refreshPage(pageId)
     if (!isCurrent()) return
+    if (loadedDraftScope) clearEditorDraft(loadedDraftScope)
     loadActivePage()
     conflictRemotePage.value = null
     showingHistory.value = false
@@ -702,7 +892,7 @@ function onBodyChange(markdown: string) {
 }
 
 function pickUploadFiles() {
-  if (locked.value || readonlyPage.value || protectionBusy.value || uploadProgress.value) return
+  if (locked.value || readonlyPage.value || protectionBusy.value) return
   fileInput.value?.click()
 }
 
@@ -713,55 +903,93 @@ function onFileSelection(event: Event) {
   void uploadFiles(files)
 }
 
-function insertSourceFile(file: UploadedPageFile) {
-  const input = sourceEditor.value!
-  const from = input.selectionStart
-  const to = input.selectionEnd
-  const before = bodyMarkdown.value.slice(0, from)
-  const after = bodyMarkdown.value.slice(to)
-  const inserted = `${before && !before.endsWith('\n\n') ? '\n\n' : ''}${pageFileMarkdown(file)}\n\n`
+function insertSourceMarkdown(markdown: string, cursor: { value: number }) {
+  const before = bodyMarkdown.value.slice(0, cursor.value)
+  const after = bodyMarkdown.value.slice(cursor.value)
+  const inserted = `${before && !before.endsWith('\n\n') ? '\n\n' : ''}${markdown}\n\n`
   onBodyChange(`${before}${inserted}${after}`)
-  void nextTick(() => {
-    input.focus()
-    input.setSelectionRange(from + inserted.length, from + inserted.length)
-  })
+  cursor.value += inserted.length
 }
 
-async function uploadFiles(files: File[], coords?: { left: number; top: number }) {
+function replaceSourceUpload(id: string, href: string) {
+  const from = uploadHref(id)
+  if (!bodyMarkdown.value.includes(from)) return false
+  onBodyChange(bodyMarkdown.value.split(from).join(href))
+  return true
+}
+
+async function uploadFiles(selection: File[] | DroppedFilesSnapshot, coords?: { left: number; top: number }) {
   const page = activePage.value
-  if (!files.length || !page || locked.value || protectionBusy.value || uploadProgress.value) return
+  const empty = Array.isArray(selection) ? !selection.length : !selection.files.length && !selection.nativePaths.length
+  if (empty || !page || locked.value || protectionBusy.value) return
   if (readonlyPage.value) { window.alert('当前页面为只读，无法上传文件。'); return }
   const privateDocument = Boolean(props.session)
   const sourceMode = store.sourceMode
+  let items: UploadItem[]
+  try {
+    items = await describeUploadItems(selection)
+  } catch (error) {
+    window.alert(error instanceof Error ? error.message : '无法读取拖入的文件')
+    return
+  }
   const target = sourceMode ? null : richEditor.value?.createFileInsertionTarget(coords)
   if (!sourceMode && !target) return
   const failures: string[] = []
-  try {
-    for (const [index, file] of files.entries()) {
-      uploadProgress.value = `上传中 ${index + 1}/${files.length}`
-      if (disposed || activePage.value?.id !== page.id || locked.value || sourceMode !== store.sourceMode) break
-      try {
-        const uploaded = await uploadPageFile(page, store.allSources, file, privateDocument)
-        if (disposed || activePage.value?.id !== page.id || locked.value || readonlyPage.value || sourceMode !== store.sourceMode) break
-        if (sourceMode) insertSourceFile(uploaded)
-        else target!.insert(uploaded)
-        await nextTick()
-      } catch (error) {
-        failures.push(`${file.name}：${error instanceof Error ? error.message : '上传失败'}`)
-      }
+  const jobs: { id: string; item: UploadItem }[] = []
+  const sourceCursor = { value: sourceEditor.value?.selectionStart ?? bodyMarkdown.value.length }
+  for (const item of items) {
+    const title = item.name || '文件'
+    if (isUploadImage(item)) continue
+    if (privateDocument) {
+      failures.push(`${title}：加密页面暂不支持普通文件附件，可以上传图片`)
+      continue
     }
-  } finally {
-    target?.dispose()
-    uploadProgress.value = ''
+    const uploadId = newUploadId()
+    startFileUpload(uploadId, item.size)
+    try {
+      if (sourceMode) insertSourceMarkdown(pageFileMarkdown({ title, href: uploadHref(uploadId), image: false }), sourceCursor)
+      else target!.beginUpload(uploadId, title)
+      jobs.push({ id: uploadId, item })
+    } catch (error) {
+      failFileUpload(uploadId, error instanceof Error ? error.message : '无法插入附件')
+      failures.push(`${title}：${error instanceof Error ? error.message : '无法插入附件'}`)
+    }
+  }
+  target?.dispose()
+  for (const job of jobs) {
+    void uploadPageFile(page, store.allSources, job.item, privateDocument, (loaded, total) => updateFileUpload(job.id, loaded, total))
+      .then((uploaded) => {
+        if (disposed) return
+        const replaced = !store.sourceMode && activePage.value?.id === page.id && target
+          ? target.finishUpload(job.id, uploaded.href)
+          : false
+        if (!replaced) replaceSourceUpload(job.id, uploaded.href)
+        clearFileUpload(job.id)
+      })
+      .catch((error) => {
+        failFileUpload(job.id, error instanceof Error ? error.message : '上传失败')
+      })
+  }
+  for (const item of items) {
+    if (!isUploadImage(item)) continue
+    try {
+      const uploaded = await uploadPageFile(page, store.allSources, item, privateDocument)
+      if (disposed || activePage.value?.id !== page.id) break
+      if (sourceMode) insertSourceMarkdown(pageFileMarkdown(uploaded), sourceCursor)
+      else target!.insert(uploaded)
+    } catch (error) {
+      failures.push(`${item.name || '文件'}：${error instanceof Error ? error.message : '上传失败'}`)
+    }
   }
   if (failures.length) window.alert(failures.join('\n'))
 }
 
 function onFileDragOver(event: DragEvent) {
-  if (!event.dataTransfer?.types.includes('Files')) return
+  const transfer = event.dataTransfer
+  if (!transfer || !isFileDrop(transfer)) return
   event.preventDefault()
-  const editable = !locked.value && !readonlyPage.value && !protectionBusy.value && !uploadProgress.value
-  event.dataTransfer.dropEffect = editable ? 'copy' : 'none'
+  const editable = !locked.value && !readonlyPage.value && !protectionBusy.value
+  transfer.dropEffect = editable ? 'copy' : 'none'
   draggingFiles.value = editable
 }
 
@@ -770,12 +998,57 @@ function onFileDragLeave(event: DragEvent) {
   draggingFiles.value = false
 }
 
+function onFileDragCapture(event: DragEvent) {
+  if (!externalFileDrag(event.dataTransfer)) return
+  // WebKit 和 WebView 在捕获阶段调用 getData 会得到空字符串，并清掉目标元素随后才能读到的路径。
+  // 这里只拦住浏览器把路径写进正文，读取留到编辑器自己的 drop。
+  event.preventDefault()
+}
+
 function onFileDrop(event: DragEvent) {
   draggingFiles.value = false
-  if (!event.dataTransfer?.types.includes('Files')) return
+  const marked = event as DragEvent & { tieFileDropHandled?: boolean }
+  if (marked.tieFileDropHandled) return
+  const selection = captureDroppedFiles(event.dataTransfer)
+  if (!selection) return
+  marked.tieFileDropHandled = true
   event.preventDefault()
   event.stopPropagation()
-  void uploadFiles([...event.dataTransfer.files], { left: event.clientX, top: event.clientY })
+  void uploadFiles(selection, { left: event.clientX, top: event.clientY })
+}
+
+function onFileDropSnapshot(selection: DroppedFilesSnapshot, coords: { left: number; top: number }) {
+  void uploadFiles(selection, coords)
+}
+
+function nativeDropPoint(position: { x: number; y: number }) {
+  const scale = window.devicePixelRatio || 1
+  const left = position.x / scale
+  const top = position.y / scale
+  const scroll = documentRoot.value?.closest('.editor-scroll')
+  if (!(scroll instanceof HTMLElement)) return null
+  const rect = scroll.getBoundingClientRect()
+  if (left < rect.left || left > rect.right || top < rect.top || top > rect.bottom) return null
+  return { left, top }
+}
+
+function editorCanAcceptFileDrop() {
+  return !locked.value && !readonlyPage.value && !protectionBusy.value
+}
+
+function onNativeFileDrag(event: DragDropEvent) {
+  if (event.type === 'leave') {
+    draggingFiles.value = false
+    return
+  }
+  const point = nativeDropPoint(event.position)
+  if (event.type === 'enter' || event.type === 'over') {
+    draggingFiles.value = Boolean(point) && editorCanAcceptFileDrop()
+    return
+  }
+  draggingFiles.value = false
+  if (!point || !editorCanAcceptFileDrop() || !event.paths.length) return
+  void uploadFiles({ files: [], nativePaths: event.paths }, point)
 }
 
 function onBlockSourceDirty(dirty: boolean) {
@@ -834,7 +1107,6 @@ function acceptTagSuggestions() {
 function navigateToPage(pageId: string) { store.openPage(pageId) }
 
 function toggleSourceMode() {
-  if (uploadProgress.value) return
   if (!(richEditor.value?.flushSource?.({ close: true }) ?? true)) return
   store.toggleSourceMode()
 }
@@ -960,6 +1232,11 @@ function onWorkspaceCommand(event: Event) {
 function onMobileBack(event: Event) {
   const detail = (event as CustomEvent<{ handled?: boolean }>).detail
   if (!detail || detail.handled) return
+  if (statusMenuOpen.value) {
+    closeStatusMenu()
+    detail.handled = true
+    return
+  }
   if (conflictRemotePage.value) {
     conflictRemotePage.value = null
     detail.handled = true
@@ -977,12 +1254,36 @@ function onMobileBack(event: Event) {
 }
 
 function saveWhenHidden() {
-  if (document.visibilityState === 'hidden' && hasPendingChanges.value) void saveNow()
+  if (document.visibilityState === 'hidden' && hasPendingChanges.value && !retainedPageContent) void saveNow()
 }
 
 let unregisterEditorSave: (() => void) | undefined
+let unregisterEditorLeave: (() => void) | undefined
+let unlistenNativeDrop: (() => void) | undefined
+watch(statusBar, (bar, _previous, onCleanup) => {
+  const observer = new ResizeObserver(() => { void measureStatusBar() })
+  if (bar) observer.observe(bar)
+  void measureStatusBar()
+  onCleanup(() => observer.disconnect())
+})
+watch([() => props.mobileLayout, () => isMobileClient.value, () => store.sourceMode, wordCount], () => { void measureStatusBar() })
+
+function onStatusMenuKey(event: KeyboardEvent) {
+  if (!statusMenuOpen.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopPropagation()
+  closeStatusMenu()
+}
+
 onMounted(() => {
+  if (isDesktop) {
+    void getCurrentWebview().onDragDropEvent((event) => onNativeFileDrag(event.payload)).then((unlisten) => {
+      if (disposed) unlisten()
+      else unlistenNativeDrop = unlisten
+    })
+  }
   unregisterEditorSave = store.registerEditorSaveHandler(saveNow, () => hasPendingChanges.value)
+  unregisterEditorLeave = store.registerEditorLeaveHandler(prepareMobileLeave)
   window.addEventListener('keydown', onShortcut)
   document.addEventListener('visibilitychange', saveWhenHidden)
   window.addEventListener('tie:find-in-page', onWorkspaceCommand)
@@ -991,10 +1292,14 @@ onMounted(() => {
   window.addEventListener('tie:refresh-page', onWorkspaceCommand)
   window.addEventListener('tie:convert-page-protection', onWorkspaceCommand)
   window.addEventListener('tie:mobile-back', onMobileBack)
+  document.addEventListener('pointerdown', onStatusMenuPointer)
+  window.addEventListener('keydown', onStatusMenuKey)
 })
 onBeforeUnmount(() => {
+  unlistenNativeDrop?.()
   unregisterEditorSave?.()
-  if (hasPendingChanges.value) void saveNow().finally(() => { bodyMarkdown.value = ''; selectedRevision.value = null; conflictRemotePage.value = null })
+  unregisterEditorLeave?.()
+  if (hasPendingChanges.value && !leavingWithDraft) void saveNow().finally(() => { bodyMarkdown.value = ''; selectedRevision.value = null; conflictRemotePage.value = null })
   disposed = true
   window.removeEventListener('keydown', onShortcut)
   document.removeEventListener('visibilitychange', saveWhenHidden)
@@ -1004,6 +1309,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('tie:refresh-page', onWorkspaceCommand)
   window.removeEventListener('tie:convert-page-protection', onWorkspaceCommand)
   window.removeEventListener('tie:mobile-back', onMobileBack)
+  document.removeEventListener('pointerdown', onStatusMenuPointer)
+  window.removeEventListener('keydown', onStatusMenuKey)
   if (copiedLinkTimer) window.clearTimeout(copiedLinkTimer)
   if (exportedTimer) window.clearTimeout(exportedTimer)
   if (refreshedTimer) window.clearTimeout(refreshedTimer)
@@ -1061,7 +1368,7 @@ defineExpose({ saveNow })
 
 <template>
   <main v-if="activePage" class="editor-pane" :class="{ 'mobile-editor-pane': props.mobileLayout }">
-    <header class="editor-header">
+    <header v-if="!store.publicShare" class="editor-header">
       <button
         v-if="props.mobileLayout || isMobileClient"
         type="button"
@@ -1071,7 +1378,7 @@ defineExpose({ saveNow })
       >←</button>
       <nav v-if="!props.mobileLayout" class="breadcrumbs" aria-label="页面层级"><span>{{ store.isCollabSourceId(activePage.storageSourceId) ? rawActiveSource?.name : store.workspace?.name ?? '我的知识库' }}</span><span v-if="collabRoleLabel" class="breadcrumb-role" :title="`你对这一页的权限：${collabRoleLabel}`">{{ collabRoleLabel }}</span><template v-for="(page, index) in breadcrumbs" :key="page.id"><span>›</span><button :class="{ current: index === breadcrumbs.length - 1 }" :title="page.title" @click="store.openPage(page.id)">{{ page.title }}</button></template></nav>
       <h1 v-else class="mobile-editor-title">{{ activePage.title }}</h1>
-      <div class="save-state" :inert="locked || protectionBusy"><button v-if="session && !locked" type="button" class="history-button" aria-label="锁定页面" title="锁定页面" @click="lockDocument"><LockKeyhole :size="14" /></button><div v-if="activeSource" class="document-source-badge" :class="activeSource.kind"><span class="source-select-trigger is-label" :title="workspaceBadgeTitle">{{ sourceShortLabel(activeSource.name) }}</span></div><span class="save-dot" :class="{ saving: store.saving, pending: status === '未同步', synced: status === '已同步', conflict: status === '冲突', local: status === '本地' || status === '云端', error: Boolean(saveError) }" :title="statusTitle"></span><span v-if="status !== '已同步' && status !== '未同步' && status !== '冲突'" :title="statusTitle">{{ status }}</span><button v-if="hasRemoteConflict" class="save-retry-button" :disabled="conflictLoading"  :title="hasProtectionConflict ? '处理页面保护状态' : '查看本地草稿与远程当前版本'" @click="loadConflictPreview">{{ conflictLoading ? '读取中…' : hasProtectionConflict ? '处理保护状态' : '查看差异' }}</button><button v-else-if="saveError" class="save-retry-button" :disabled="store.saving" :title="saveError || '重新尝试保存当前页面'" @click="saveNow">重试</button> <button class="history-button" :disabled="refreshing" title="从工作区刷新当前页面（Ctrl/Cmd + R）" @click="refreshCurrentPage">↻</button><button v-if="isDesktop && !isBackendRemoteSourceId(activeSource?.id ?? '')" class="history-button" title="在文件管理器中定位当前 Markdown 文件" @click="revealPageFile">⌖</button><button class="history-button" title="页面版本历史" @click="openHistory">◷</button><button v-if="!isDesktop" class="copy-link-button" title="导入 .tiez" @click="store.importTiezBrowser()">导入</button><button v-if="!isDesktop" class="copy-link-button" title="导出当前工作区为 .tiez" @click="store.exportTiezBrowser()">.tiez</button><button class="copy-link-button" title="导出 .tie，以当前页面为根" @click="exportTie">⇩</button><button v-if="isDesktop" class="copy-link-button" title="导出此页及引用（闭包）" @click="exportPageClosure">⇪</button><button class="copy-link-button" title="复制 Markdown 页面链接" @click="copyPageLink">↗</button><button class="favorite-button" :class="{ active: isFavorite }" :title="isFavorite ? '取消收藏页面' : '收藏页面'" @click="store.toggleFavorite(activePage.id)">{{ isFavorite ? '★' : '☆' }}</button></div>
+      <div class="save-state" :inert="locked || protectionBusy"><button v-if="session && !locked" type="button" class="history-button" aria-label="锁定页面" title="锁定页面" @click="lockDocument"><LockKeyhole :size="14" /></button><div v-if="activeSource" class="document-source-badge" :class="activeSource.kind"><span class="source-select-trigger is-label" :title="workspaceBadgeTitle">{{ sourceShortLabel(activeSource.name) }}</span></div><span class="save-dot" :class="{ saving: store.saving, pending: status === '未同步', synced: status === '已同步', conflict: status === '冲突', local: status === '本地' || status === '云端', error: Boolean(saveError) }" :title="statusTitle"></span><span v-if="status !== '已同步' && status !== '未同步' && status !== '冲突'" :title="statusTitle">{{ status }}</span><button v-if="hasRemoteConflict" class="save-retry-button" :disabled="conflictLoading"  :title="hasProtectionConflict ? '处理页面保护状态' : '查看本地草稿与远程当前版本'" @click="loadConflictPreview">{{ conflictLoading ? '读取中…' : hasProtectionConflict ? '处理保护状态' : '查看差异' }}</button><button v-else-if="saveError" class="save-retry-button" :disabled="store.saving" :title="saveError || '重新尝试保存当前页面'" @click="saveNow">重试</button> <button v-if="!store.publicShare" class="history-button" :disabled="refreshing" title="从工作区刷新当前页面（Ctrl/Cmd + R）" @click="refreshCurrentPage">↻</button><button v-if="isDesktop && !store.publicShare && !isBackendRemoteSourceId(activeSource?.id ?? '')" class="history-button" title="在文件管理器中定位当前 Markdown 文件" @click="revealPageFile">⌖</button><button v-if="!store.publicShare" class="history-button" title="页面版本历史" @click="openHistory">◷</button><button v-if="!isDesktop && !store.publicShare" class="copy-link-button" title="导入 .tiez" @click="store.importTiezBrowser()">导入</button><button v-if="!isDesktop" class="copy-link-button" title="导出当前工作区为 .tiez" @click="store.exportTiezBrowser()">.tiez</button><button class="copy-link-button" title="导出 .tie，以当前页面为根" @click="exportTie">⇩</button><button v-if="isDesktop" class="copy-link-button" title="导出此页及引用（闭包）" @click="exportPageClosure">⇪</button><button class="copy-link-button" title="复制 Markdown 页面链接" @click="copyPageLink">↗</button><button class="favorite-button" :class="{ active: isFavorite }" :title="isFavorite ? '取消收藏页面' : '收藏页面'" @click="store.toggleFavorite(activePage.id)">{{ isFavorite ? '★' : '☆' }}</button></div>
       <PageProtectionControl v-if="protectionPage" ref="protectionControl" :page="protectionPage" :prepare="saveNow" :locked="locked" @busy="protectionBusy = $event" />
     </header>
     <aside v-if="showingHistory" class="history-popover">
@@ -1104,7 +1411,7 @@ defineExpose({ saveNow })
     </div>
     <input ref="fileInput" type="file" multiple hidden aria-label="选择上传文件" @change="onFileSelection" />
     <div v-if="draggingFiles" class="file-drop-hint" role="status">松开即可上传文件</div>
-    <div class="editor-scroll" :class="{ 'is-file-drop': draggingFiles }" :inert="protectionBusy" @pointerdown.capture="revealCurrentPage" @click="onEditorSurfaceClick" @dragenter="onFileDragOver" @dragover="onFileDragOver" @dragleave="onFileDragLeave" @drop.capture="onFileDrop">
+    <div class="editor-scroll" :class="{ 'is-file-drop': draggingFiles }" :inert="protectionBusy" @pointerdown.capture="revealCurrentPage" @click="onEditorSurfaceClick" @dragenter="onFileDragOver" @dragover="onFileDragOver" @dragleave="onFileDragLeave" @drop.capture="onFileDragCapture" @drop="onFileDrop">
       <article ref="documentRoot" class="document" @click="onEditorSurfaceClick">
         <slot v-if="locked" name="unlock"></slot>
         <template v-else>
@@ -1120,12 +1427,12 @@ defineExpose({ saveNow })
         </div>
         <div v-if="store.sourceMode" class="source-editor-panel">
           <DocumentMeta :title="title" :tags="tags" :tag-draft="tagDraft" :suggestions="tagSuggestions" :known-tags="store.tagIndex.map((tag) => tag.name)" :readonly="readonlyPage" @update:title="onTitleChange" @update:tag-draft="tagDraft = $event" @add-tags="addTags" @remove-tag="removeTag" @select-tag="selectTag" @suggest="generateTagSuggestions" @accept-suggestions="acceptTagSuggestions" />
-          <textarea ref="sourceEditor" v-model="bodyMarkdown" class="source-editor" aria-label="Markdown 源码" :spellcheck="store.spellcheckEnabled" :readonly="readonlyPage" @input="onInput"></textarea>
+          <textarea ref="sourceEditor" v-model="bodyMarkdown" class="source-editor" aria-label="Markdown 源码" :spellcheck="store.spellcheckEnabled" :readonly="readonlyPage" @input="onInput" @drop="onFileDrop"></textarea>
         </div>
-        <TiptapEditor v-else ref="richEditor" :model-value="bodyMarkdown" :pages="store.pages" :sources="store.allSources" :page-id="activePage.id" :spellcheck="store.spellcheckEnabled" :background-started="store.backgroundStarted" :create-linked-page="createLinkedPage" :expand-to-child="expandToChild" enable-pheromone enable-block-source file-upload :live-markdown="store.liveMarkdownEnabled" :private-document="Boolean(session)" :protected-page-actions="Boolean(session)" :readonly="readonlyPage" @update:model-value="onBodyChange" @source-dirty="onBlockSourceDirty" @navigate="navigateToPage" @create-child="createChild" @upload-files="pickUploadFiles">
+        <TiptapEditor v-else ref="richEditor" :model-value="bodyMarkdown" :pages="store.pages" :sources="store.allSources" :page-id="activePage.id" :spellcheck="store.spellcheckEnabled" :background-started="store.backgroundStarted" :create-linked-page="createLinkedPage" :expand-to-child="expandToChild" enable-pheromone enable-block-source file-upload :live-markdown="store.liveMarkdownEnabled" :private-document="Boolean(session)" :protected-page-actions="Boolean(session)" :readonly="readonlyPage" @update:model-value="onBodyChange" @source-dirty="onBlockSourceDirty" @navigate="navigateToPage" @create-child="createChild" @upload-files="pickUploadFiles" @drop-files="onFileDropSnapshot">
           <template #meta><DocumentMeta :title="title" :tags="tags" :tag-draft="tagDraft" :suggestions="tagSuggestions" :known-tags="store.tagIndex.map((tag) => tag.name)" :readonly="readonlyPage" @update:title="onTitleChange" @update:tag-draft="tagDraft = $event" @add-tags="addTags" @remove-tag="removeTag" @select-tag="selectTag" @suggest="generateTagSuggestions" @accept-suggestions="acceptTagSuggestions" /></template>
         </TiptapEditor>
-        <section v-if="childPages.length" class="document-child-pages" aria-label="子页面">
+        <section v-if="!store.publicShare && childPages.length" class="document-child-pages" aria-label="子页面">
           <h2 class="document-child-pages-title">子页面</h2>
           <div class="document-child-pages-list">
             <button
@@ -1140,18 +1447,27 @@ defineExpose({ saveNow })
         </template>
       </article>
     </div>
-    <footer class="editor-statusbar">
+    <footer v-if="!store.publicShare" ref="statusBar" class="editor-statusbar">
       <button v-if="!props.mobileLayout && !isMobileClient" title="收起或展开左侧栏" @click="emit('toggle-sidebar')">▤ 侧栏</button>
       <button class="statusbar-mobile-hide" title="切换专注模式（Ctrl/Cmd + Shift + Enter）" @click="emit('toggle-focus')">⛶ 专注</button>
       <template v-if="!store.sourceMode"><button :disabled="locked" class="statusbar-mobile-hide" title="撤销（Ctrl/Cmd + Z）" @click="undo">↶ 撤销</button><button :disabled="locked" class="statusbar-mobile-hide" title="重做（Ctrl/Cmd + Shift + Z）" @click="redo">↷ 重做</button></template>
-      <button :disabled="locked || readonlyPage || protectionBusy || Boolean(uploadProgress)" aria-label="上传文件" title="上传文件副本，也可直接拖入正文（每个文件不超过 20 MB）" @click="pickUploadFiles">{{ uploadProgress || '上传文件' }}</button>
-      <button :disabled="locked || Boolean(uploadProgress)" :class="{ active: store.sourceMode }" title="切换 Markdown 源码模式（Ctrl/Cmd + /）" @click="toggleSourceMode">&lt;/&gt; 源码</button>
-      <button v-if="!store.sourceMode" :disabled="locked" :class="{ active: store.liveMarkdownEnabled }" :aria-pressed="store.liveMarkdownEnabled" title="光标进入普通段落或标题时显示 Markdown；复杂块可右键编辑源码" @click="toggleLiveMarkdown">即时源码</button>
-      <span class="status-divider"></span>
-      <button :class="{ active: store.spellcheckEnabled }" :title="store.spellcheckEnabled ? '关闭拼写检查' : '开启拼写检查'" @click="store.toggleSpellcheck">✓ 拼写检查</button>
-      <span class="word-count">字数 {{ wordCount }}</span>
+      <button :disabled="locked || readonlyPage || protectionBusy" aria-label="上传文件" title="上传文件副本，也可直接拖入正文。大文件会在后台分片上传" @click="pickUploadFiles">上传文件</button>
+      <button v-show="statusShown('source')" :disabled="locked" :class="{ active: store.sourceMode }" title="切换 Markdown 源码模式（Ctrl/Cmd + /）" @click="toggleSourceMode">&lt;/&gt; 源码</button>
+      <button v-if="!store.sourceMode" v-show="statusShown('live')" :disabled="locked" :class="{ active: store.liveMarkdownEnabled }" :aria-pressed="store.liveMarkdownEnabled" title="光标进入普通段落或标题时显示 Markdown；复杂块可右键编辑源码" @click="toggleLiveMarkdown">即时源码</button>
+      <span v-show="statusShown('spellcheck') || statusShown('count')" class="status-divider"></span>
+      <button v-show="statusShown('spellcheck')" :class="{ active: store.spellcheckEnabled }" :title="store.spellcheckEnabled ? '关闭拼写检查' : '开启拼写检查'" @click="store.toggleSpellcheck">✓ 拼写检查</button>
+      <span v-show="statusShown('count')" class="word-count">字数 {{ wordCount }}</span>
+      <button v-if="statusCollapsed.length" ref="statusOverflowButton" type="button" class="statusbar-overflow" aria-label="更多编辑操作" aria-haspopup="menu" :aria-expanded="statusMenuOpen" @click="statusMenuOpen ? closeStatusMenu() : openStatusMenu()">⋯</button>
       <button class="context-toggle-button" title="收起或展开右侧栏（Ctrl/Cmd + Shift + \\）" @click="emit('toggle-context')">◎ 关系</button>
     </footer>
+    <Teleport to="body">
+      <div v-if="statusMenuOpen" ref="statusMenu" class="tree-action-menu tree-action-menu-portal statusbar-overflow-menu" role="menu" aria-label="更多编辑操作" :style="statusMenuStyle">
+        <template v-for="action in statusMenuActions" :key="action.id">
+          <p v-if="!action.run">{{ action.label }}</p>
+          <button v-else type="button" role="menuitemcheckbox" :aria-checked="action.pressed" :disabled="action.disabled" :class="{ active: action.pressed }" @click="runStatusMenuAction(action)">{{ action.label }}</button>
+        </template>
+      </div>
+    </Teleport>
   </main>
   <main v-else class="empty-editor">
     <button class="empty-editor-sidebar-toggle" type="button" @click="emit('toggle-sidebar')">▤ 打开侧栏</button>

@@ -213,7 +213,11 @@ impl Agent {
     }
 
     fn start(directory: &TestDirectory, workspace: Option<&Path>, env: &[(&str, &str)]) -> Self {
-        let mut child = Self::command(directory, workspace, env).spawn().unwrap();
+        Self::start_command(Self::command(directory, workspace, env))
+    }
+
+    fn start_command(mut command: Command) -> Self {
+        let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (sender, output) = mpsc::channel();
@@ -277,6 +281,45 @@ fn bind(workspace: &LocalWorkspace, server: &HttpServer) {
         .to_string(),
     )
     .unwrap();
+}
+
+#[test]
+fn explicit_local_arguments_load_the_prepared_app_environment_without_agent_env() {
+    let directory = TestDirectory::new();
+    let workspace = directory.workspace();
+    let server = HttpServer::start(true);
+    bind(&workspace, &server);
+    let environment_root = directory.0.join("environment");
+    #[cfg(target_os = "macos")]
+    let prepared_directory = environment_root.join("Library/Application Support/com.tie.knowledge");
+    #[cfg(not(target_os = "macos"))]
+    let prepared_directory = environment_root.join("com.tie.knowledge");
+    let app_data = directory.0.join("prepared-app-data");
+    fs::create_dir_all(&prepared_directory).unwrap();
+    fs::write(prepared_directory.join("runtime-environment.json"), json!({
+        "appData": app_data,
+        "cli": env!("CARGO_BIN_EXE_tie-cli"),
+        "searchPath": [],
+        "systemRoot": null,
+    }).to_string()).unwrap();
+    let mut command = Agent::command(&directory, None, &[("TIE_MCP_URL", &server.endpoint)]);
+    command
+        .arg("--local-only")
+        .arg("--workspace").arg(workspace.root())
+        .env_remove("TIE_APP_DATA")
+        .env("APPDATA", &environment_root)
+        .env("XDG_DATA_HOME", &environment_root)
+        .env("HOME", &environment_root);
+    let mut agent = Agent::start_command(command);
+    agent.request("initialize", json!({"clientInfo":{"name":"Any MCP client","version":"1"}}));
+    let doctor = tool_value(&agent.call("tie_doctor", json!({})));
+    assert_eq!(doctor["ok"], true);
+    assert_eq!(doctor["transport"], "local");
+    assert_eq!(doctor["workspace"], workspace.root().display().to_string());
+    assert_eq!(doctor["env"]["TIE_WORKSPACE"], Value::Null);
+    assert_eq!(doctor["env"]["TIE_MCP_LOCAL_ONLY"], "1");
+    assert!(app_data.join("device.json").is_file());
+    assert!(server.received.lock().unwrap().is_empty());
 }
 
 #[test]

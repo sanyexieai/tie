@@ -55,6 +55,27 @@ pub struct LocalVersions {
     pub views: BTreeMap<String, String>,
 }
 
+pub struct LocalSyncChanges {
+    pub changed_pages: Vec<Page>,
+    pub removed_page_ids: Vec<String>,
+    pub local_versions: LocalVersions,
+}
+
+/// A failed alignment may already have downloaded pages before a later resource failed.
+/// Read the actual working copy without acknowledging any incomplete sync versions.
+pub fn read_local_sync_changes(ws: &LocalWorkspace, view_page_versions: Option<&BTreeMap<String, String>>) -> Result<LocalSyncChanges, String> {
+    let local_versions = incremental::read_local_versions(ws)?;
+    let mut changed_pages = Vec::new();
+    for (id, version) in &local_versions.pages {
+        if view_page_versions.and_then(|view| view.get(id)) != Some(version) {
+            if let Some(page) = ws.get_by_id(id)? { changed_pages.push(page); }
+        }
+    }
+    let removed_page_ids = view_page_versions.map(|view| view.keys()
+        .filter(|id| !local_versions.pages.contains_key(*id)).cloned().collect()).unwrap_or_default();
+    Ok(LocalSyncChanges { changed_pages, removed_page_ids, local_versions })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageProtectionConflict {
@@ -1204,6 +1225,80 @@ mod tests {
             storage_source_id: "src_local".into(),
             storage_source_ids: vec!["src_local".into()],
         }
+    }
+
+    #[test]
+    fn failed_resource_sync_exposes_downloaded_pages_without_advancing_the_baseline() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        for failing_resource in ["assets", "reviews"] {
+            let dir = std::env::temp_dir().join(format!("tie-partial-sync-{}", tie_local::new_page_id()));
+            let local = LocalWorkspace::init(dir.join("local"), "src_test").unwrap();
+            let remote = LocalWorkspace::init(dir.join("remote"), "src_test").unwrap();
+            let original = page("pg_changed", "before download", "2026-01-01T00:00:00.000Z");
+            save_page_to_root(local.root(), original.clone(), None).unwrap();
+            save_page_to_root(remote.root(), original.clone(), None).unwrap();
+            let unchanged = page("pg_unchanged", "unchanged", "2026-01-01T00:00:00.000Z");
+            save_page_to_root(local.root(), unchanged.clone(), None).unwrap();
+            save_page_to_root(remote.root(), unchanged, None).unwrap();
+            let root = remote.root().to_owned();
+            let failing = Arc::new(AtomicBool::new(false));
+            let server_failing = failing.clone();
+            let server = crate::test_http::Server::start(move |request, body| {
+                let request = request.replace("/api/v1/workspaces/ws_test", "");
+                if server_failing.load(Ordering::Relaxed) && request.starts_with(&format!("GET /pages/pg_changed/{failing_resource}")) {
+                    return (503, b"{}".to_vec());
+                }
+                if let Some(response) = incremental::fixture_response(&root, &request) { return response; }
+                if request.contains("/reviews ") { return (200, b"{\"entries\":[]}".to_vec()); }
+                crate::resources_sync::tests::respond(&root, &request, body)
+            });
+            let target = BackendTarget { url: server.url.clone(), workspace_id: "ws_test".into() };
+            sync_with(&target, "", &local, "test").unwrap();
+            let before = read_local_sync_changes(&local, None).unwrap().local_versions.pages;
+            let cursor_before = fs::read(local.root().join(CURSOR_FILE)).unwrap();
+            let index_before = fs::read(local.root().join(".tie/sync-index.json")).unwrap();
+            save_page_to_root(remote.root(), page("pg_changed", "downloaded from another device", "2026-01-02T00:00:00.000Z"), None).unwrap();
+            let assets = tie_local::page_asset_dir(remote.root(), "pg_changed");
+            fs::create_dir_all(&assets).unwrap();
+            fs::write(assets.join("new.txt"), b"new attachment").unwrap();
+            failing.store(true, Ordering::Relaxed);
+            let error = sync_with(&target, "", &local, "test").unwrap_err();
+            assert!(error.contains("503"), "{error}");
+            assert_eq!(local.get_by_id("pg_changed").unwrap().unwrap().markdown, "downloaded from another device");
+            assert!(save_page_to_root(local.root(), original.clone(), Some(&original.updated_at)).unwrap_err().contains("磁盘上被修改"));
+
+            let actual = read_local_sync_changes(&local, Some(&before)).unwrap();
+            assert_eq!(actual.changed_pages.iter().map(|page| page.id.as_str()).collect::<Vec<_>>(), ["pg_changed"]);
+            assert!(actual.removed_page_ids.is_empty());
+            assert_ne!(actual.local_versions.pages["pg_changed"], before["pg_changed"]);
+            assert_eq!(actual.local_versions.pages["pg_unchanged"], before["pg_unchanged"]);
+            assert_eq!(fs::read(local.root().join(CURSOR_FILE)).unwrap(), cursor_before);
+            assert_eq!(fs::read(local.root().join(".tie/sync-index.json")).unwrap(), index_before);
+
+            let current = &actual.changed_pages[0];
+            let mut draft = current.clone();
+            draft.markdown = "draft kept after the failed sync".into();
+            let saved = save_page_to_root(local.root(), draft, Some(&current.updated_at)).unwrap();
+            assert_eq!(saved.markdown, "draft kept after the failed sync");
+            drop(server);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn local_sync_recovery_reports_removed_pages_without_creating_sync_metadata() {
+        let dir = std::env::temp_dir().join(format!("tie-sync-snapshot-{}", tie_local::new_page_id()));
+        let local = LocalWorkspace::init(&dir, "src_test").unwrap();
+        save_page_to_root(local.root(), page("pg_removed", "removed", "2026-01-01T00:00:00.000Z"), None).unwrap();
+        let before = read_local_sync_changes(&local, None).unwrap().local_versions.pages;
+        local.purge_page("pg_removed", true).unwrap();
+        let actual = read_local_sync_changes(&local, Some(&before)).unwrap();
+        assert!(actual.changed_pages.is_empty());
+        assert_eq!(actual.removed_page_ids, ["pg_removed"]);
+        assert!(actual.local_versions.pages.is_empty());
+        assert!(!local.root().join(CURSOR_FILE).exists());
+        assert!(!local.root().join(".tie/sync-index.json").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -62,6 +62,25 @@ pub fn load_or_create_device_identity() -> Result<DeviceIdentity, String> {
 }
 
 pub fn load_or_create_device_identity_at(data_dir: &Path) -> Result<DeviceIdentity, String> {
+    #[cfg(target_os = "android")]
+    { load_or_create_android_device_identity_at(data_dir) }
+    #[cfg(not(target_os = "android"))]
+    { load_or_create_device_identity_with(data_dir, |from, to| fs::hard_link(from, to)) }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn load_or_create_android_device_identity_at(data_dir: &Path) -> Result<DeviceIdentity, String> {
+    // Android forbids app-owned hard links. The app's native calls share one
+    // process, so serialize creation and publish only the complete JSON by rename.
+    static CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CREATION.lock().map_err(|error| error.to_string())?;
+    load_or_create_device_identity_with(data_dir, |from, to| fs::rename(from, to))
+}
+
+fn load_or_create_device_identity_with(
+    data_dir: &Path,
+    install: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<DeviceIdentity, String> {
     fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
     let path = data_dir.join("device.json");
     if path.exists() {
@@ -102,9 +121,9 @@ pub fn load_or_create_device_identity_at(data_dir: &Path) -> Result<DeviceIdenti
     file.write_all(&serde_json::to_vec_pretty(&device).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
     drop(file);
-    let linked = fs::hard_link(&temporary, &path);
+    let installed = install(&temporary, &path);
     let _ = fs::remove_file(&temporary);
-    match linked {
+    match installed {
         Ok(()) => Ok(device),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
@@ -138,6 +157,37 @@ pub fn local_change_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_identity_rename_is_atomic_private_and_stable_after_reload() {
+        let root = std::env::temp_dir().join(format!("tie-android-device-test-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads = (0..8).map(|_| {
+            let root = root.clone();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                load_or_create_android_device_identity_at(&root).unwrap()
+            })
+        }).collect::<Vec<_>>();
+        let devices = threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>();
+        assert!(devices.iter().all(|device| device == &devices[0]));
+        let saved = fs::read(root.join("device.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<DeviceIdentity>(&saved).unwrap(), devices[0]);
+        for _ in 0..8 {
+            assert_eq!(load_or_create_android_device_identity_at(&root).unwrap(), devices[0]);
+        }
+        assert_eq!(fs::read(root.join("device.json")).unwrap(), saved);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(root.join("device.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn identity_is_stable_private_and_complete_during_concurrent_creation() {
         let root = std::env::temp_dir().join(format!(

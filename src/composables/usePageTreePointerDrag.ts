@@ -28,7 +28,7 @@ export function usePageTreePointerDrag(
     document.body.classList.remove('page-tree-reordering')
     window.removeEventListener('pointermove', onPointerMove)
     window.removeEventListener('pointerup', onPointerUp)
-    window.removeEventListener('pointercancel', onPointerUp)
+    window.removeEventListener('pointercancel', onPointerCancel)
   }
 
   function updateDropFromPoint(clientX: number, clientY: number) {
@@ -116,6 +116,11 @@ export function usePageTreePointerDrag(
     callbacks.onMove(pageId, targetId, position)
   }
 
+  function onPointerCancel(event: PointerEvent) {
+    if (activePointerId !== null && event.pointerId !== activePointerId) return
+    finishDrag()
+  }
+
   function startPointerDrag(event: PointerEvent, pageId: string) {
     if (event.button !== 0) return
     event.preventDefault()
@@ -130,7 +135,7 @@ export function usePageTreePointerDrag(
     }
     window.addEventListener('pointermove', onPointerMove, { passive: false })
     window.addEventListener('pointerup', onPointerUp)
-    window.addEventListener('pointercancel', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
     updateDropFromPoint(event.clientX, event.clientY)
   }
 

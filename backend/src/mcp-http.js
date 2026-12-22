@@ -23,7 +23,7 @@ export function mcpAccessFor(workspace, userId) {
   if (workspaceKind(workspace) === 'team') return null
   const scope = shareScopeFor(workspace.id, userId)
   if (!scope) return null
-  return { role: Object.values(scope.roots).reduce((best, item) => higherRole(best, item), null), scope }
+  return { role: scope.views.reduce((best, view) => higherRole(best, view.role), null), scope }
 }
 
 function toolAllowed(caller, name) {

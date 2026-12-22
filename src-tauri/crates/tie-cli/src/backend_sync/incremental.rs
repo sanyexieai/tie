@@ -4,7 +4,20 @@ use std::path::{Path, PathBuf};
 
 const INDEX_FILE: &str = ".tie/sync-index.json";
 
-pub(super) fn lock_workspace(root: &Path) -> Result<fs::File, String> {
+#[cfg(target_os = "android")]
+pub(super) type WorkspaceSyncLock = std::sync::MutexGuard<'static, ()>;
+#[cfg(not(target_os = "android"))]
+pub(super) type WorkspaceSyncLock = fs::File;
+
+#[cfg(target_os = "android")]
+pub(super) fn lock_workspace(_root: &Path) -> Result<WorkspaceSyncLock, String> {
+    // Android sync runs in the app process; SAF-backed directories may reject flock.
+    static SYNC_LOCK: Mutex<()> = Mutex::new(());
+    SYNC_LOCK.lock().map_err(|error| format!("无法锁定同步工作区：{error}"))
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn lock_workspace(root: &Path) -> Result<WorkspaceSyncLock, String> {
     fs::create_dir_all(root.join(".tie")).map_err(|error| error.to_string())?;
     let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(root.join(".tie/backend-sync.lock")).map_err(|error| error.to_string())?;
@@ -192,6 +205,17 @@ fn scan_local(ws: &LocalWorkspace, previous: &LocalIndex) -> Result<LocalIndex, 
         }
     }
     Ok(result)
+}
+
+pub(super) fn read_local_versions(ws: &LocalWorkspace) -> Result<LocalVersions, String> {
+    local_versions(&scan_local(ws, &LocalIndex::default())?)
+}
+
+fn local_versions(index: &LocalIndex) -> Result<LocalVersions, String> {
+    Ok(LocalVersions {
+        pages: index.pages.iter().map(|(id, page)| Ok((id.clone(), serde_json::to_string(page).map_err(|error| error.to_string())?))).collect::<Result<_, String>>()?,
+        reviews: index.reviews.clone(), assets: index.assets.clone(), files: index.files.clone(), views: index.views.clone(),
+    })
 }
 
 pub(super) fn changed_ids<T: PartialEq>(before: &BTreeMap<String, T>, after: &BTreeMap<String, T>) -> BTreeSet<String> {
@@ -439,10 +463,7 @@ pub(super) fn sync(target: &BackendTarget, token: &str, ws: &LocalWorkspace, act
     changed |= !view_result.ids.is_empty();
     pushed += view_result.pushed;
     pulled += view_result.pulled;
-    let local_versions = LocalVersions {
-        pages: local_index.pages.iter().map(|(id, page)| Ok((id.clone(), serde_json::to_string(page).map_err(|error| error.to_string())?))).collect::<Result<_, String>>()?,
-        reviews: local_index.reviews.clone(), assets: local_index.assets.clone(), files: local_index.files.clone(), views: local_index.views.clone(),
-    };
+    let local_versions = local_versions(&local_index)?;
     write_cursor(ws.root(), &cursor)?;
     save_index(ws.root(), &SyncIndex { target: target_key(target), revision, remote: remote_index, local: local_index, remote_asset_files, conflicts: conflicts.clone(), view_conflicts: view_result.conflicts.clone(), views_supported })?;
     let protection_conflicts: Vec<_> = conflicts.values().filter_map(Clone::clone).collect();
@@ -484,6 +505,33 @@ pub(crate) fn fixture_response(root: &Path, request: &str) -> Option<(u16, Vec<u
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn workspace_sync_lock_waits_for_owner_and_recovers_after_release() {
+        use std::sync::mpsc;
+
+        let root = std::env::temp_dir().join(format!("tie-sync-lock-{}", tie_local::new_page_id()));
+        let owner = lock_workspace(&root).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let waiting_root = root.clone();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _lock = lock_workspace(&waiting_root).unwrap();
+            acquired_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(acquired_rx.recv_timeout(Duration::from_millis(2500)), Err(mpsc::RecvTimeoutError::Timeout));
+        drop(owner);
+        acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_tx.send(()).unwrap();
+        waiter.join().unwrap();
+        drop(lock_workspace(&root).unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
 
     fn setup() -> (PathBuf, LocalWorkspace, LocalWorkspace) {
         let dir = std::env::temp_dir().join(format!("tie-incremental-{}", tie_local::new_page_id()));

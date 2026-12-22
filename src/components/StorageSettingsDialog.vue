@@ -796,6 +796,7 @@ function restoreDefaultUpdateEndpoints() {
         <button aria-label="关闭" @click="emit('close')">×</button>
       </header>
 
+      <div class="storage-settings-body">
       <div class="theme-mode-row">
         <span>
           <strong>外观主题</strong>
@@ -1131,6 +1132,7 @@ function restoreDefaultUpdateEndpoints() {
       </form>
 
       <p class="storage-settings-note">{{ backend.connected ? '当前是本地 + 服务器。页面写在各个工作区里，保存后同步到这一台服务器。' : '当前是本地。可以添加多个工作区；绑定一台服务器后才会云同步。' }}</p>
+      </div>
     </section>
   </div>
 </template>

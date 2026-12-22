@@ -231,6 +231,67 @@ describe('desktop backend sync progress', () => {
     expect(unlisten).toHaveBeenCalledTimes(2)
   })
 
+  it('applies pages already written by a failed sync and saves against the new local version', async () => {
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { __TAURI_INTERNALS__: {} }))
+    const store = setup()
+    const original: Page = { id: 'pg_partial', title: 'Partial', markdown: 'old', icon: '', tags: [], parentId: null, sortKey: 0,
+      createdAt: '2026-11-25T00:00:00Z', updatedAt: '2026-11-25T00:00:00Z', deletedAt: null, storageSourceId: 'local:a', storageSourceIds: ['local:a'] }
+    const pulled = { ...original, markdown: 'already downloaded', updatedAt: '2026-11-26T00:00:00Z' }
+    store.pages = [original]
+    native.invoke.mockImplementation((command) => Promise.resolve(command === 'sync_backend_workspace'
+      ? { mode: 'error', message: '附件同步失败：503', pushed: 0, pulled: 0, conflicts: [], changedPages: [pulled],
+        localVersions: { pages: { [original.id]: 'downloaded-version' }, reviews: {}, assets: {}, files: {} } } : {}))
+    await expect(store.syncBackendNow()).rejects.toThrow('附件同步失败：503')
+    expect(store.pages[0]).toEqual(pulled)
+    expect(store.backendSyncMode).toBe('error')
+    expect(store.backendSyncLastCompletedAt).toBeNull()
+    expect(store.backendSyncRunning).toBe(false)
+    vi.spyOn(workspaceService, 'readLatestPage').mockResolvedValue(pulled)
+    const save = vi.spyOn(workspaceService, 'savePage').mockImplementation(async (page) => page)
+    await store.persist({ ...pulled, markdown: 'edited after failed sync' }, { sync: false })
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ markdown: 'edited after failed sync' }),
+      { expectedUpdatedAt: pulled.updatedAt, force: false })
+    expect(useBackendStore().error).toBe('附件同步失败：503')
+  })
+
+  it('keeps completed source changes if a later native source rejects', async () => {
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { __TAURI_INTERNALS__: {} }))
+    const store = setup(['local:a', 'local:b'])
+    const pulled: Page = { id: 'pg_first_source', title: 'Pulled', markdown: 'downloaded', icon: '', tags: [], parentId: null, sortKey: 0,
+      createdAt: '2026-11-25T00:00:00Z', updatedAt: '2026-11-26T00:00:00Z', deletedAt: null, storageSourceId: 'local:a', storageSourceIds: ['local:a'] }
+    native.invoke.mockImplementation((command, args: { sourceId: string }) => {
+      if (command !== 'sync_backend_workspace') return Promise.resolve({})
+      if (args.sourceId === 'local:b') return Promise.reject('无法打开工作区')
+      return Promise.resolve({ pushed: 0, pulled: 1, conflicts: [], changedPages: [pulled] })
+    })
+    await expect(store.syncBackendNow()).rejects.toBe('无法打开工作区')
+    expect(store.pages).toEqual([pulled])
+    expect(store.backendSyncMode).toBe('error')
+    expect(store.backendSyncLastCompletedAt).toBeNull()
+  })
+
+  it('preserves an in-flight editor conflict when a later transfer fails', async () => {
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { __TAURI_INTERNALS__: {} }))
+    const store = setup()
+    const original: Page = { id: 'pg_dirty_partial', title: 'Draft', markdown: 'before sync', icon: '', tags: [], parentId: null, sortKey: 0,
+      createdAt: '2026-11-25T00:00:00Z', updatedAt: '2026-11-25T00:00:00Z', deletedAt: null, storageSourceId: 'local:a', storageSourceIds: ['local:a'] }
+    store.pages = [original]
+    store.activePageId = original.id
+    let dirty = false
+    store.registerEditorSaveHandler(async () => !dirty, () => dirty)
+    const work = deferred<Report>()
+    native.invoke.mockImplementation((command) => command === 'sync_backend_workspace' ? work.promise : Promise.resolve({}))
+    const result = expect(store.syncBackendNow()).rejects.toThrow('讨论同步失败')
+    await vi.waitFor(() => expect(native.invoke).toHaveBeenCalledWith('sync_backend_workspace', expect.any(Object)))
+    dirty = true
+    work.resolve({ mode: 'error', message: '讨论同步失败', pushed: 0, pulled: 0, conflicts: [],
+      changedPages: [{ ...original, markdown: 'new server content', updatedAt: '2026-11-26T00:00:00Z' }] } as Report)
+    await result
+    expect(store.syncConflicts.has(original.id)).toBe(true)
+    expect(store.activePageId).toBe(original.id)
+    expect(store.backendSyncMode).toBe('error')
+  })
+
   it('clears running state if the workspace request fails before registering a listener', async () => {
     const store = setup()
     vi.mocked(backendService.listWorkspaces).mockRejectedValue(new Error('无法连接后台'))

@@ -320,9 +320,10 @@ impl StdioSession {
     fn start(cli: &Path, workspace: &Path) -> Result<Self, String> {
         let mut command = Command::new(cli);
         command
+            .arg("--workspace")
+            .arg(workspace)
             .arg("mcp")
-            .env("TIE_WORKSPACE", workspace)
-            .env("TIE_MCP_LOCAL_ONLY", "1")
+            .arg("--local-only")
             .env_remove("TIE_MCP_VIA")
             .env_remove("TIE_MCP_URL")
             .env_remove("TIE_MCP_TOKEN")

@@ -171,17 +171,24 @@ describe('teams, invites and live shares', { concurrency: 1 }, () => {
     await joinByLink(`/api/v1/shares/${share.body.id}/invites`, 'reader', 'reader')
 
     const listed = await request(`/api/v1/workspaces/${personal.id}/pages`, tokens.editor)
-    assert.deepEqual(listed.body.map((page) => page.id).sort(), ['pg_child', 'pg_root'])
+    assert.deepEqual(listed.body.map((page) => page.id), ['pg_root'])
     assert.equal(listed.body.find((page) => page.id === 'pg_root').shareRoot, true)
-    assert.equal(listed.body.find((page) => page.id === 'pg_child').access, 'editor')
+    assert.equal(listed.body[0].access, 'editor')
     const hidden = await request(`/api/v1/workspaces/${personal.id}/pages/pg_private`, tokens.editor)
     assert.equal(hidden.response.status, 404)
+    const childHidden = await request(`/api/v1/workspaces/${personal.id}/pages/pg_child`, tokens.editor)
+    assert.equal(childHidden.response.status, 404)
 
     await save({ id: 'pg_later', title: '后来的', markdown: '新', parentId: 'pg_child' })
+    const beforeScope = await request(`/api/v1/workspaces/${personal.id}/pages`, tokens.reader)
+    assert.equal(beforeScope.body.some((page) => page.id === 'pg_later'), false)
+    const widened = await request(`/api/v1/shares/${share.body.id}/view`, tokens.owner, { method: 'PATCH', body: JSON.stringify({ includeSubtree: true }) })
+    assert.equal(widened.body.view.includeSubtree, true)
+    assert.equal(widened.body.view.linkDepth, 0)
     const grown = await request(`/api/v1/workspaces/${personal.id}/pages`, tokens.reader)
-    assert.ok(grown.body.some((page) => page.id === 'pg_later'))
+    assert.deepEqual(grown.body.map((page) => page.id).sort(), ['pg_child', 'pg_later', 'pg_root'])
 
-    const child = listed.body.find((page) => page.id === 'pg_child')
+    const child = grown.body.find((page) => page.id === 'pg_child')
     const edited = await request(`/api/v1/workspaces/${personal.id}/pages/pg_child`, tokens.editor, {
       method: 'PUT', headers: { 'if-unmodified-since': child.updatedAt }, body: JSON.stringify({ ...child, markdown: '协作者改过' }),
     })
@@ -197,7 +204,7 @@ describe('teams, invites and live shares', { concurrency: 1 }, () => {
       method: 'PUT', body: JSON.stringify({ id: 'pg_out', title: '外面', markdown: '', parentId: null }),
     })
     assert.equal(escape.response.status, 403)
-    const root = listed.body.find((page) => page.id === 'pg_root')
+    const root = grown.body.find((page) => page.id === 'pg_root')
     const moveRoot = await request(`/api/v1/workspaces/${personal.id}/pages/pg_root`, tokens.editor, {
       method: 'PUT', headers: { 'if-unmodified-since': root.updatedAt }, body: JSON.stringify({ ...root, parentId: 'pg_private' }),
     })
@@ -260,5 +267,43 @@ describe('teams, invites and live shares', { concurrency: 1 }, () => {
     assert.equal(closed.body.link, null)
     assert.equal((await request(`/api/v1/invite-links/${reset.body.link.token}/accept`, tokens.editor, { method: 'POST' })).response.status, 404)
     assert.equal((await request(`/api/v1/shares/${share.id}`, tokens.outsider)).body.role, 'reader')
+  })
+
+  it('opens a shared page in the browser without an account', async () => {
+    const personal = (await request('/api/v1/workspaces', tokens.owner)).body.find((item) => item.kind === 'personal')
+    await request(`/api/v1/workspaces/${personal.id}/pages/pg_web`, tokens.owner, { method: 'PUT', body: JSON.stringify({ id: 'pg_web', title: '网页', markdown: '# 网页\n\n正文 <script>alert(1)</script>\n\n[子页](tie://page/pg_web_child)', parentId: null }) })
+    await request(`/api/v1/workspaces/${personal.id}/pages/pg_web_child`, tokens.owner, { method: 'PUT', body: JSON.stringify({ id: 'pg_web_child', title: '子页', markdown: '子页正文', parentId: 'pg_web' }) })
+    await request(`/api/v1/workspaces/${personal.id}/pages/pg_web_outside`, tokens.owner, { method: 'PUT', body: JSON.stringify({ id: 'pg_web_outside', title: '外面', markdown: '不能看见', parentId: null }) })
+    await request(`/api/v1/workspaces/${personal.id}/pages/pg_web_locked`, tokens.owner, { method: 'PUT', body: JSON.stringify({ id: 'pg_web_locked', title: '加密', markdown: '-----BEGIN TIE ENCRYPTED MARKDOWN-----\ncipher', parentId: 'pg_web' }) })
+    const share = (await request('/api/v1/shares', tokens.owner, { method: 'POST', body: JSON.stringify({ workspaceId: personal.id, pageId: 'pg_web' }) })).body
+    const token = share.link.token
+
+    const page = await request(`/s/${token}`, '', { redirect: 'manual' })
+    assert.equal(page.response.status, 302)
+    assert.equal(page.response.headers.get('location'), `/#/s/${token}`)
+    const outline = await request(`/api/v1/public/shares/${token}`)
+    assert.equal(outline.response.status, 200)
+    assert.deepEqual(outline.body.pages.map((item) => item.id), ['pg_web'])
+    const body = await request(`/api/v1/public/shares/${token}/pages/pg_web`)
+    assert.match(body.body.markdown, /正文/)
+    assert.equal((await request(`/api/v1/public/shares/${token}/pages/pg_web_child`)).response.status, 404)
+    assert.equal((await request(`/api/v1/public/shares/${token}/pages/pg_web_locked`)).response.status, 404)
+    assert.equal((await request(`/api/v1/public/shares/${token}/pages/pg_web_outside`)).response.status, 404)
+
+    const linked = await request(`/api/v1/shares/${share.id}/view`, tokens.owner, { method: 'PATCH', body: JSON.stringify({ linkDepth: 1 }) })
+    assert.equal(linked.body.view.linkDepth, 1)
+    const byLink = await request(`/api/v1/public/shares/${token}`)
+    assert.deepEqual(byLink.body.pages.map((item) => item.id).sort(), ['pg_web', 'pg_web_child'])
+    const subtree = await request(`/api/v1/shares/${share.id}/view`, tokens.owner, { method: 'PATCH', body: JSON.stringify({ includeSubtree: true, linkDepth: 0 }) })
+    assert.equal(subtree.body.view.includeSubtree, true)
+    const withChildren = await request(`/api/v1/public/shares/${token}`)
+    assert.deepEqual(withChildren.body.pages.map((item) => item.id).sort(), ['pg_web', 'pg_web_child', 'pg_web_locked'])
+    const locked = await request(`/api/v1/public/shares/${token}/pages/pg_web_locked`)
+    assert.equal(locked.body.encrypted, true)
+    assert.equal(locked.body.markdown, undefined)
+    assert.equal((await request(`/api/v1/public/shares/${token}/pages/pg_web_outside`)).response.status, 404)
+
+    const closed = await request(`/api/v1/shares/${share.id}/link`, tokens.owner, { method: 'PATCH', body: JSON.stringify({ enabled: false }) })
+    assert.equal((await request(`/api/v1/public/shares/${closed.body.link?.token ?? token}`)).response.status, 404)
   })
 })

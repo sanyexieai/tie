@@ -5,8 +5,8 @@ import { useBackendStore } from '@/stores/backend'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { backendService, isBackendSourceId, parseBackendWorkspaceId } from '@/services/backend'
 import {
-  AGENT_CLIENT_OPTIONS, configureAgentMcp, fetchAgentMcpStatus, loadCodexMcpPreference,
-  saveCodexMcpPreference, verifyAgentMcp, type AgentClientId, type AgentMcpStatus,
+  configureAgentMcp, ensureAgentMcpEnvironment, fetchAgentMcpStatus, loadCodexMcpPreference,
+  saveCodexMcpPreference, verifyAgentMcp, type AgentClientId, type AgentMcpEnvironment, type AgentMcpStatus,
 } from '@/services/codex-mcp'
 import { buildMcpHandoffPrompt } from '@/services/mcp-handoff'
 import { checkHttpMcpAddress, verifyHttpMcp, type McpVerification } from '@/services/mcp-connection'
@@ -18,8 +18,8 @@ const store = useWorkspaceStore()
 const preference = loadCodexMcpPreference()
 const status = ref<AgentMcpStatus | null>(null)
 const mode = ref<'http' | 'local'>(backend.connected || !supportsAgentSkills.value ? 'http' : 'local')
-const selectedClients = ref<AgentClientId[]>(preference.clients ?? ['codex', 'cursor', 'claude'])
-const promptClient = ref<AgentClientId>(selectedClients.value[0] ?? 'codex')
+const selectedClients = ref<AgentClientId[]>(preference.clients ?? [])
+let clientsInitialized = false
 const sourceId = ref<string | null>(preference.sourceId)
 const workspaceId = ref('')
 const mcpUrl = ref('')
@@ -32,6 +32,7 @@ const notice = ref('')
 const error = ref('')
 const verification = ref<McpVerification | null>(null)
 const configuredClients = ref<AgentClientId[]>([])
+const environment = ref<AgentMcpEnvironment | null>(null)
 const fallbackPrompt = ref(false)
 let alive = true
 let accountGeneration = 0
@@ -46,7 +47,7 @@ const sourceOptions = computed(() => [
   ...sources.value.map((source) => ({ value: source.id as string | null, label: source.name })),
 ])
 const workspaceOptions = computed(() => backend.workspaces.map((workspace) => ({ value: workspace.id, label: workspace.name })))
-const clientOptions = AGENT_CLIENT_OPTIONS.map((client) => ({ value: client.id, label: client.label }))
+const availableClients = computed(() => status.value?.clients.filter((client) => client.detected || client.configured) ?? [])
 const cloudAvailable = computed(() => Boolean(backend.connected && backend.mcp?.enabled && backend.mcp.running && backend.mcp.url))
 const cloudProblem = computed(() => {
   if (!backend.connected) return ''
@@ -73,14 +74,14 @@ const hasConnectionInput = computed(() => mode.value === 'local'
   : Boolean(mcpUrl.value.trim()))
 const handoff = computed(() => {
   if (mode.value === 'http') return mcpUrl.value.trim()
-    ? buildMcpHandoffPrompt({ mode: 'http', mcpUrl: mcpUrl.value.trim(), client: promptClient.value,
-      workspaceId: backend.connected ? workspaceId.value || undefined : verification.value?.workspaceId,
-      alreadyConfigured: configuredClients.value.includes(promptClient.value) }) : ''
+    ? buildMcpHandoffPrompt({ mode: 'http', mcpUrl: mcpUrl.value.trim(),
+      workspaceId: environment.value?.workspaceId || (backend.connected ? workspaceId.value || undefined : verification.value?.workspaceId),
+      environmentFile: environment.value?.environmentFile,
+      alreadyConfigured: configuredClients.value.length > 0 }) : ''
   if (!selectedSource.value || !status.value?.serverPath) return ''
   return buildMcpHandoffPrompt({
     mode: 'local', workspaceName: selectedSource.value.name, workspacePath: selectedSource.value.path,
     cliPath: status.value.serverPath,
-    clients: [{ id: promptClient.value, label: AGENT_CLIENT_OPTIONS.find((client) => client.id === promptClient.value)!.label }],
   })
 })
 const canCopy = computed(() => Boolean(handoff.value) && (mode.value === 'local' || !backend.connected || cloudAvailable.value))
@@ -99,6 +100,7 @@ function chooseWorkspace() {
 }
 
 function resetResult() {
+  environment.value = null
   verification.value = null
   configuredClients.value = []
   error.value = ''
@@ -108,7 +110,6 @@ function resetResult() {
 }
 
 watch([mode, sourceId, workspaceId, mcpUrl, token], resetResult, { flush: 'sync' })
-watch(promptClient, () => { copied.value = false })
 watch(() => `${backend.profile.endpoint}\n${backend.profile.user?.id ?? ''}`, () => {
   accountGeneration += 1
   token.value = ''
@@ -124,7 +125,13 @@ async function checkAvailability() {
   checking.value = true
   error.value = ''
   try {
-    if (canConfigure.value) status.value = await fetchAgentMcpStatus()
+    if (canConfigure.value) {
+      status.value = await fetchAgentMcpStatus()
+      const availableIds = availableClients.value.map((client) => client.id)
+      selectedClients.value = !clientsInitialized && preference.clients === undefined
+        ? availableIds : selectedClients.value.filter((id) => availableIds.includes(id))
+      clientsInitialized = true
+    }
     if (backend.connected) {
       await backend.refreshMcp()
       if (!backend.workspaces.length) await backend.refreshWorkspaces()
@@ -163,7 +170,7 @@ function toggleClient(id: AgentClientId) {
 
 async function recoverPendingLocalChanges() {
   if (mode.value !== 'http') return
-  const localClients = status.value?.clients.filter((client) => selectedClients.value.includes(client.id as AgentClientId) && client.mode === 'local') ?? []
+  const localClients = status.value?.clients.filter((client) => selectedClients.value.includes(client.id) && client.mode === 'local') ?? []
   if (!localClients.length) return
   if (!backend.connected) throw new Error('请先登录服务器并同步原本地工作区，再切回云端。')
   const pathKey = (path: string) => {
@@ -201,6 +208,12 @@ async function configure(fallbackConfirmed = false) {
     status.value = result
     saveCodexMcpPreference({ sourceId: sourceId.value, clients: selectedClients.value })
     fallbackPrompt.value = false
+    if (mode.value === 'http' && token.value.trim()) {
+      await ensureAgentMcpEnvironment({
+        mode: 'http', mcpUrl: mcpUrl.value.trim(), token: token.value.trim(), workspaceId: workspaceId.value || null,
+      })
+      if (!alive || generation !== accountGeneration) return
+    }
     token.value = ''
     configuredClients.value = [...selectedClients.value]
     notice.value = result.verification?.ok
@@ -208,7 +221,8 @@ async function configure(fallbackConfirmed = false) {
       : '配置检查完成，但服务尚未验证通过，请按下方结果处理。'
     verification.value = result.verification ?? null
   } catch (reason) {
-    if (alive && generation === accountGeneration) error.value = reason instanceof Error ? reason.message : '接入未完成，请重新检查'
+    if (alive && generation === accountGeneration) error.value = reason instanceof Error ? reason.message
+      : typeof reason === 'string' ? reason : '接入未完成，请重新检查'
   } finally { busy.value = false }
 }
 
@@ -234,8 +248,10 @@ async function copyHandoff() {
   if (!canCopy.value || waiting.value) return
   const generation = accountGeneration
   copying.value = true
+  copied.value = false
+  environment.value = null
   error.value = ''
-  let addressChecked = false
+  let readyToCopy = false
   try {
     if (mode.value === 'http' && backend.connected) {
       await backend.refreshMcp()
@@ -245,7 +261,17 @@ async function copyHandoff() {
       mcpUrl.value = await checkHttpMcpAddress(mcpUrl.value.trim())
     }
     if (!alive || generation !== accountGeneration) return
-    addressChecked = true
+    if (canConfigure.value) {
+      const prepared = await ensureAgentMcpEnvironment({
+        mode: mode.value,
+        mcpUrl: mode.value === 'http' ? mcpUrl.value.trim() : null,
+        token: mode.value === 'http' ? token.value.trim() || null : null,
+        workspaceId: mode.value === 'http' ? workspaceId.value || null : null,
+      })
+      if (!alive || generation !== accountGeneration) return
+      environment.value = prepared
+    }
+    readyToCopy = true
     try {
       await navigator.clipboard.writeText(handoff.value)
     } catch {
@@ -262,18 +288,21 @@ async function copyHandoff() {
     }
     copied.value = true
   } catch (reason) {
-    error.value = !addressChecked && reason instanceof Error ? reason.message : '复制失败，请检查浏览器剪贴板权限后重试'
+    if (!alive || generation !== accountGeneration) return
+    error.value = readyToCopy ? '复制失败，请检查浏览器剪贴板权限后重试'
+      : reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '接入环境检查失败，未复制提示词'
   }
   finally { copying.value = false }
 }
 
 onMounted(() => { void checkAvailability() })
-onBeforeUnmount(() => { alive = false; token.value = '' })
+onBeforeUnmount(() => { alive = false; token.value = ''; environment.value = null })
 </script>
 
 <template>
   <section class="minio-config-form codex-mcp-form" aria-label="Agent 接入">
     <strong>Agent 知识库</strong>
+    <small>复制通用接入提示词，交给任意支持 MCP 的 Agent 完成配置与连接验收。</small>
     <small role="status">{{ summary }}</small>
     <small v-if="cloudProblem" class="backend-error">{{ cloudProblem }}</small>
     <div class="mcp-setup-actions">
@@ -284,21 +313,30 @@ onBeforeUnmount(() => { alive = false; token.value = '' })
     <label v-if="mode === 'http' && backend.connected && workspaceOptions.length"><span>授权工作区</span><TieSelect v-model="workspaceId" :options="workspaceOptions" :disabled="waiting" aria-label="MCP 授权工作区" /></label>
     <label v-if="canConfigure && sources.length"><span>{{ mode === 'http' ? '本地备用工作区（可选）' : '本地工作区' }}</span><TieSelect v-model="sourceId" :options="sourceOptions" :disabled="waiting" aria-label="MCP 本地工作区" /></label>
     <small v-if="mode === 'http' && canConfigure && selectedSource">仅当本地工作区与目标云端工作区绑定一致时保存备用；切换到本地需要确认。</small>
-    <label v-if="mode === 'http'"><span>{{ canConfigure && backend.connected ? 'MCP 令牌（可选，默认使用已有登录完成授权）' : 'MCP 令牌' }}</span><input v-model="token" :disabled="waiting" type="password" autocomplete="off" placeholder="令牌仅用于本次配置或验证，不会复制到提示词" /></label>
+    <label v-if="mode === 'http'"><span>{{ canConfigure && backend.connected ? 'MCP 令牌（可选，默认使用已有登录完成授权）' : 'MCP 令牌' }}</span><input v-model="token" :disabled="waiting" type="password" autocomplete="off" :placeholder="canConfigure ? '令牌会保存到本机私有环境，不会复制到提示词' : '令牌仅用于本次配置或验证，不会复制到提示词'" /></label>
+    <small v-if="mode === 'http' && canConfigure">复制前会检查并补齐 MCP 授权环境；已有 Agent 进程需要重新加载环境。</small>
     <small v-if="mode === 'http' && !canConfigure">请在服务器“我的账号”签发令牌，在此验证连接；实际配置时通过 Agent 的凭据设置安全提供。</small>
-    <div v-if="canConfigure" class="codex-mcp-clients" role="group" aria-label="接入客户端">
-      <label v-for="client in AGENT_CLIENT_OPTIONS" :key="client.id" class="minio-config-checkbox">
-        <input type="checkbox" :checked="selectedClients.includes(client.id)" :disabled="waiting" @change="toggleClient(client.id)" />
-        <span>{{ client.label }}<em>{{ clientState(client.id) }}</em></span>
-      </label>
-    </div>
-    <div v-if="fallbackPrompt" class="backend-notice" role="alert">
-      <p>当前客户端使用云端连接。本地副本可能尚未同步，是否确认改用所选本地工作区？</p>
-      <button type="button" :disabled="waiting" @click="configure(true)">确认切换本地并验证</button>
-      <button type="button" @click="fallbackPrompt = false">取消</button>
-    </div>
+    <small v-if="mode === 'local'">Tie 会自动准备本机运行环境；接入参数包含所选工作区，无需为每个 Agent 重复填写环境变量。</small>
+    <small v-if="mode === 'local' && status?.mcpError" class="backend-error">{{ status.mcpError }}</small>
+    <details v-if="canConfigure && availableClients.length" class="mcp-client-shortcuts">
+      <summary>快捷配置已发现的客户端</summary>
+      <small>也可以为下列客户端直接写入配置，其他 Agent 使用通用接入提示词。</small>
+      <div class="codex-mcp-clients" role="group" aria-label="接入客户端">
+        <label v-for="client in availableClients" :key="client.id" class="minio-config-checkbox">
+          <input type="checkbox" :checked="selectedClients.includes(client.id)" :disabled="waiting" @change="toggleClient(client.id)" />
+          <span>{{ client.label }}<em>{{ clientState(client.id) }}</em></span>
+        </label>
+      </div>
+      <div v-if="fallbackPrompt" class="backend-notice" role="alert">
+        <p>当前客户端使用云端连接。本地副本可能尚未同步，是否确认改用所选本地工作区？</p>
+        <button type="button" :disabled="waiting" @click="configure(true)">确认切换本地并验证</button>
+        <button type="button" @click="fallbackPrompt = false">取消</button>
+      </div>
+      <div class="mcp-setup-actions">
+        <button type="button" class="primary" :disabled="waiting || !hasConnectionInput || !selectedClients.length" @click="configure(false)">{{ busy ? '正在配置和验证…' : '一键检查并配置' }}</button>
+      </div>
+    </details>
     <div class="mcp-setup-actions">
-      <button v-if="canConfigure" type="button" class="primary" :disabled="waiting || !hasConnectionInput || !selectedClients.length" @click="configure(false)">{{ busy ? '正在配置和验证…' : '一键检查并配置' }}</button>
       <button type="button" :disabled="waiting || !hasConnectionInput || (!canConfigure && !token.trim())" @click="verifyConnection">{{ busy ? '正在验证…' : '验证真实连接' }}</button>
     </div>
     <div v-if="verification" class="mcp-verification" role="status">
@@ -310,7 +348,6 @@ onBeforeUnmount(() => { alive = false; token.value = '' })
       <small>Agent 当前会话：待验收。请重连后粘贴接入提示词，确认能调用工具。</small>
     </div>
     <div class="mcp-handoff">
-      <label><span>提示词用于</span><TieSelect v-model="promptClient" :options="clientOptions" :disabled="waiting" aria-label="接入提示词客户端" /></label>
       <button type="button" :disabled="waiting || !canCopy" @click="copyHandoff">{{ copying ? '正在检查…' : copied ? '已复制' : '复制接入提示词' }}</button>
     </div>
     <p v-if="error" class="backend-error" role="alert">{{ error }}</p>
@@ -321,6 +358,9 @@ onBeforeUnmount(() => { alive = false; token.value = '' })
 
 <style scoped>
 .mcp-setup-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.mcp-client-shortcuts { display: grid; padding: 8px 0; border-top: 1px solid var(--border); }
+.mcp-client-shortcuts summary { cursor: pointer; font-size: 12px; }
+.mcp-client-shortcuts[open] > :not(summary) { margin-top: 10px; }
 .mcp-verification { display: grid; gap: 6px; padding: 10px 0; border-top: 1px solid var(--border); }
 .mcp-verification ul { margin: 0; padding-left: 18px; font-size: 12px; }
 .mcp-verification p { margin: 0; }

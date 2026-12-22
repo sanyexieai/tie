@@ -1,6 +1,6 @@
 ---
 name: tie-memory
-description: "Use Tie MCP for durable project memory: decisions, bugs, preferences, notes, and external file resources (PDF etc.). Trigger when the user asks to remember something, ingest a book/file, link notes to original files, record an ADR, or when a durable insight should outlive the current session."
+description: "Use Tie MCP for durable project memory: decisions, bugs, preferences, notes, external files, whole-tree structure cleanup, per-project development logs (land on release), and reusable playbooks/scripts. Trigger when remembering, organizing Tie structure, recording/archiving project work, capturing repeated strategies (release/SSH/etc.), or extracting LLM-free scripts."
 ---
 
 # Tie 外接知识库
@@ -23,9 +23,57 @@ description: "Use Tie MCP for durable project memory: decisions, bugs, preferenc
 - 排障结论、坑点 → `kind: "bug"`
 - 用户长期偏好 → `kind: "preference"`
 - 一般备忘 → `kind: "note"`
+- 项目开发流水（会话级、可归档）→ `kind: "note"` + tags 含 `devlog`（见「项目开发流水与发版落地」）
+- 可复用操作策略（发版、SSH、部署等）→ `kind: "decision"` 或 `note` + tags 含 `playbook`（见「常用策略与脚本沉淀」）
 - PDF/书籍/其它外部文件 → 本机桥接先 `tie_file_ingest`，再用 `tie_write` 整理摘要与笔记；原生 HTTP 仅引用工作区内已登记资源，不提供本机文件导入
 
-会话里临时推理、一次性命令输出：**不要**入库。
+会话里临时推理、一次性命令输出：**不要**入库。项目开发的可核对进展、命令与结论要进 `devlog`，不要只留在对话里。
+
+## 定期整理整库结构
+
+在用户要求「整理知识库 / 整理结构 / 定期整理」时，或同一主题连续写入较多、树已明显杂乱时执行。整理靠 MCP 改分类与视图，不是另起一套 Skill 引擎。
+
+1. `tie_tree({depth: 1})` 扫顶层；只对可疑分支用 `root` 再展开，不反复 dump 全树。
+2. 查重名分类、过浅/过深挂载、顶层散落页、空壳分类；用 `tie_search`（可加 `tag: "memory"`）找重复主题页。
+3. **复用已有分类**，优先 `parentId` 归位；不为整理硬造多层目录。搬动旧页、合并分类仅在用户明确同意或本次整理任务明确要求时做。
+4. 有项目视图时，用 `tie_view_list` / `tie_view_update_members` 把相关页收进视图；不为组视图改写正文或强加链接。
+5. 向用户交待：动了哪些分类/视图、建议归档或合并但仍需确认的项。禁止把密钥写进整理结果。
+
+不要把「定期整理」做成无人值守全库重排；每次有明确范围与可复查的改动列表。
+
+## 项目开发流水与发版落地
+
+针对**正在开发的具体项目**（树里已有项目节点，如「项目 → Tie」）：
+
+### 日常（临时记录）
+
+- 在该项目下维护稳定分类 **「开发流水」**（没有则建一次，之后复用其 `parentId`）。
+- 每个有实质进展的开发会话写入一条流水页：`tags` 含 `devlog`（可再加项目名），标题带日期或主题，例如 `2026-12-09 同步锁修复`。
+- 正文只记可核对事实：改了什么、关键路径/命令、验证结果、未完成项；不写密钥，不把整段对话粘进去。
+- 流水是**临时工作记忆**，允许短、碎；不要每条都升格成 decision。
+
+### 发版时（整理并归档）
+
+用户发版、打 tag、或明确说「发版整理 / 落地开发记录」时：
+
+1. 在该项目 `开发流水` 下用 `tie_search` / `tie_tree` 列出本版相关 `devlog`。
+2. **落地**：把仍有长期价值的内容合并进稳定页（发布说明、`做到哪了`、bug/decision），用 `pageId` 更新或新建；交叉链到版本号/tag。
+3. **归档**：已落地的流水页改挂到项目下的 **「开发流水归档」**（或全局「归档」下对应项目分支），可加 tag `archived`；不要物理删除，便于回溯。
+4. 新版开始后，现行「开发流水」只保留未发版/进行中的条目。
+
+发版整理与写 CHANGELOG、跑发布脚本可以并行，但知识库落地以「稳定页 + 归档流水」为准，不要只改 git。
+
+## 常用策略与脚本沉淀
+
+同一类操作（发版、SSH/远程构建、部署切换、打包上传等）**用过两次以上**，或用户明确要求沉淀时：
+
+1. 先在顶层分类 **「常用策略」** 下查找是否已有同主题页（`tie_tree` / `tie_search`，`tag: "playbook"`）。
+2. 没有则新建策略页：`parentId` 指向「常用策略」，`tags` 含 `playbook`；正文写前置条件、步骤、验收、失败常见原因；**密钥只引用凭据库 / 本机私有文件，禁止写入页面**。
+3. **尽量抽成不依赖 LLM 的脚本**：把稳定步骤落成仓库或本机脚本（shell/python 等），参数化主机、版本号；Agent 负责写/改脚本并跑通一次，以后优先执行脚本而不是逐步口述。
+4. 脚本作为文件进入知识库：本机桥接用 `tie_file_ingest`（小脚本可用 `copy`，大仓库/目录用 `link`），策略页正文只放返回的 `tie://path/…` 或 `tie://file/…` 与用法说明。
+5. 策略页随实践修订（`pageId` 更新）；脚本变更后更新登记说明或重新 ingest，避免页里手写易失效的绝对路径。
+
+「常用策略」是统一入口：所有 playbook 挂在这棵子树下，不散落在各项目角落（项目特有的仍可在项目下留链接指向策略页）。
 
 ## 操作顺序
 

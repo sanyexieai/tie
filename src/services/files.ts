@@ -103,6 +103,11 @@ function remember(sourceId: string, items: WorkspaceFileResource[]) {
   cacheBySource.set(sourceId, new Map(items.map((item) => [item.id, item])))
 }
 
+export function rememberUploadedCopy(sourceId: string, item: WorkspaceFileResource) {
+  rememberOne(sourceId, item)
+  if (item.storedPath) rememberRelativeExists(sourceId, item.storedPath, true)
+}
+
 function rememberOne(sourceId: string, item: WorkspaceFileResource) {
   const map = cacheBySource.get(sourceId) ?? new Map()
   map.set(item.id, item)
@@ -153,7 +158,7 @@ export async function openRegisteredFile(source: StorageSource, fileId: string) 
     await store.open(source, checked)
     return checked
   }
-  await getPlatformAccess().openNative(checked.openPath)
+  await getPlatformAccess().openNative(checked.openPath, checked.title)
   return checked
 }
 

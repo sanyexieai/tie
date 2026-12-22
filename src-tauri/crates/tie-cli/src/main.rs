@@ -261,8 +261,11 @@ enum Commands {
         strategy: String,
     },
     /// Speak MCP on stdin/stdout. Agents launch: tie mcp
-    /// Set TIE_MCP_LOCAL_ONLY=1 only when Tie or the user explicitly selects local mode.
+    /// Use --local-only only when Tie or the user explicitly selects local mode.
     Mcp {
+        /// Use the selected local workspace without routing content to a server.
+        #[arg(long)]
+        local_only: bool,
         /// Limit tools to shared page subtrees, e.g. {"roots":{"pg_x":"editor"}} (used by the HTTP server)
         #[arg(long)]
         scope: Option<String>,
@@ -325,6 +328,9 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
+    if let Err(error) = tie_local::runtime_environment::load() {
+        eprintln!("[tie] CLI environment unavailable: {error}");
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -384,7 +390,10 @@ fn run() -> Result<(), String> {
             backend_url,
             ..
         } if login || register || logout => sync::account(login, register, logout, backend_url.as_deref(), email.as_deref(), password.as_deref(), name.as_deref()),
-        Commands::Mcp { scope } => {
+        Commands::Mcp { scope, local_only } => {
+            if local_only {
+                std::env::set_var("TIE_MCP_LOCAL_ONLY", "1");
+            }
             mcp::install_scope(scope)?;
             mcp::serve(workspace_flag.as_deref(), source_id.as_deref())
         }

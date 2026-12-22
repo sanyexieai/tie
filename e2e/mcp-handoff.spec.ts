@@ -95,7 +95,7 @@ async function openBrowserAgentSettings(page: Page, mcp: McpStatus) {
   const copy = settings.getByRole('button', { name: '复制接入提示词', exact: true })
   await expect(copy).toBeVisible()
   await expect(settings.getByRole('button', { name: /一键检查并配置|(?:安装|构建|更新).*(?:CLI|Tie|桥接)|管理 Skills|复制桥接提示词|复制 HTTP 提示词/ })).toHaveCount(0)
-  await expect(settings.getByRole('button', { name: '接入提示词客户端', exact: true })).toBeVisible()
+  await expect(settings.getByRole('button', { name: '接入提示词客户端', exact: true })).toHaveCount(0)
   await expect(settings.locator('.codex-mcp-form button[type="submit"]')).toHaveCount(0)
   await expect(settings.getByRole('group', { name: '接入客户端' })).toHaveCount(0)
   await page.waitForLoadState('networkidle')
@@ -113,7 +113,7 @@ async function openBrowserAgentSettings(page: Page, mcp: McpStatus) {
   return { settings, copy, health, copiedPrompts, expectNoLocalEffects }
 }
 
-test('copies a fixed HTTP handoff only after the browser confirms the current server endpoint', async ({ page }) => {
+test('copies a generic HTTP handoff only after the browser confirms the current server endpoint', async ({ page }) => {
   const cachedUrl = `${endpoint}/cached/mcp`
   const { settings, copy, health, copiedPrompts, expectNoLocalEffects } = await openBrowserAgentSettings(page, {
     enabled: true, running: true, url: cachedUrl,
@@ -141,7 +141,8 @@ test('copies a fixed HTTP handoff only after the browser confirms the current se
   expect(prompt).toMatch(/transport:\s*["']http["']/)
   expect(prompt).not.toContain(cachedUrl)
   expect(prompt).not.toMatch(/\/health|tie_connection|localWorkspace|stdio|TIE_WORKSPACE|TIE_MCP_LOCAL_ONLY|tie-cli|tie mcp|SKILL\.md|tie-mcp-connect|tie-upgrade-cli|file:\/\/|\/(?:home|Users|mnt|tmp)\/|[A-Za-z]:\\/)
-  expect(prompt).toContain('codex mcp add tie --url')
+  expect(prompt).toContain('当前 Agent')
+  expect(prompt).not.toMatch(/Codex|Cursor|Claude|codex mcp|claude mcp|TIE_MCP_TOKEN|bearer_token_env_var/)
   expect(prompt).toContain('当前 Agent 会话已连通')
   expect(prompt).toContain('不能报告')
   expect(prompt).not.toContain('browser-session-fixture')

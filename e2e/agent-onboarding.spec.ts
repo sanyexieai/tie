@@ -13,6 +13,9 @@ interface SetupOptions {
   verificationAuthorized?: boolean
   syncConflicts?: boolean
   legacyBridge?: boolean
+  clients?: { id: string; label: string; detected: boolean }[]
+  environmentPending?: boolean
+  environmentError?: string
 }
 
 type NativeCall = { command: string; args: Record<string, unknown> }
@@ -42,7 +45,11 @@ async function openAgentSetup(page: Page, options: SetupOptions) {
     const calls: NativeCall[] = []
     const unexpectedCommands: string[] = []
     const copied: string[] = []
-    Object.assign(window, { __TIE_ONBOARDING_TEST__: { calls, unexpectedCommands, copied } })
+    let releaseEnvironment!: () => void
+    const environmentReady = options.environmentPending
+      ? new Promise<void>((resolve) => { releaseEnvironment = resolve }) : Promise.resolve()
+    Object.assign(window, { __TIE_ONBOARDING_TEST__: { calls, unexpectedCommands, copied,
+      releaseEnvironment: () => releaseEnvironment?.() } })
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
       writeText: async (text: string) => { copied.push(text) },
     } })
@@ -57,10 +64,10 @@ async function openAgentSetup(page: Page, options: SetupOptions) {
     let fallbackRequired = options.legacyBridge ?? false
     const status = () => ({
       mcpReady: true, serverPath: 'C:\\Tie\\tie-cli.exe', mcpError: null,
-      clients: ['codex', 'cursor', 'claude'].map((id) => ({
-        id, label: id, configured: configuredMode !== null, mode: configuredMode,
-        workspacePath: localPath, configPath: `C:\\Users\\Fixture\\${id}-config`,
-        error: null, detected: true, backupAvailable: configuredMode === 'http', restartRequired: false,
+      clients: (options.clients ?? [{ id: 'fixture-agent', label: 'Fixture Agent', detected: true }]).map((client) => ({
+        ...client, configured: configuredMode !== null, mode: configuredMode,
+        workspacePath: localPath, configPath: `C:\\Users\\Fixture\\${client.id}-config`,
+        error: null, backupAvailable: configuredMode === 'http', restartRequired: false,
         fallbackRequired,
       })),
     })
@@ -98,6 +105,13 @@ async function openAgentSetup(page: Page, options: SetupOptions) {
             case 'plugin:app|version': return '1.0.76'
             case 'plugin:updater|check': return null
             case 'agent_mcp_status': return status()
+            case 'ensure_agent_mcp_environment':
+              await environmentReady
+              if (options.environmentError) throw options.environmentError
+              return args.mode === 'local' ? null : {
+                environmentFile: 'C:\\Users\\Fixture\\Tie\\mcp-environment.sh',
+                workspaceId: args.workspaceId || workspaceId,
+              }
             case 'configure_agent_mcp':
               configuredMode = args.mode as 'http' | 'local'
               fallbackRequired = false
@@ -180,6 +194,7 @@ test('uses a logged-in desktop account to configure native HTTP and keeps servic
     desktop: true, loggedIn: true, cloudHealthy: true,
   })
   await expect(form.getByRole('button', { name: 'MCP 接入方式', exact: true })).toContainText('云端 HTTP 直连')
+  await form.locator('summary', { hasText: '快捷配置已发现的客户端' }).click()
   await form.getByRole('button', { name: '一键检查并配置', exact: true }).click()
   await expect(form).toContainText('Tie 服务验证通过')
   await expect(form).toContainText('Agent 当前会话：待验收')
@@ -201,8 +216,105 @@ test('uses a logged-in desktop account to configure native HTTP and keeps servic
   expect(copied).toHaveLength(1)
   expect(copied[0]).toContain('不要覆盖 Authorization')
   expect(copied[0]).toContain('不再次索要令牌')
-  expect(copied[0]).not.toMatch(/Bearer <MCP token>|bearer_token_env_var|fixture-account-session/)
+  expect(copied[0]).toContain('当前 Agent')
+  expect(copied[0]).toContain('Bearer <MCP token>')
+  expect(copied[0]).toContain('TIE_MCP_TOKEN')
+  expect(copied[0]).toContain('C:\\Users\\Fixture\\Tie\\mcp-environment.sh')
+  expect(copied[0]).not.toMatch(/Codex|Cursor|Claude|bearer_token_env_var|fixture-account-session/)
   expect(copied[0]).not.toContain(canary)
+  expect((await state()).unexpectedCommands).toEqual([])
+  expect(unexpectedRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('waits for the desktop credential environment before copying and clears it when switching to local', async ({ page }) => {
+  const { form, state, unexpectedRequests, pageErrors } = await openAgentSetup(page, {
+    desktop: true, loggedIn: true, cloudHealthy: true, environmentPending: true,
+  })
+  const token = 'fixture-copy-time-token'
+  await form.locator('input[type="password"]').fill(token)
+  await form.getByRole('button', { name: '复制接入提示词', exact: true }).click()
+  await expect.poll(async () => (await state()).calls.filter((call) => call.command === 'ensure_agent_mcp_environment').length).toBe(1)
+  expect((await state()).copied).toEqual([])
+  expect((await state()).calls.find((call) => call.command === 'ensure_agent_mcp_environment')?.args).toEqual({
+    mode: 'http', mcpUrl: `${endpoint}/mcp`, workspaceId, token,
+  })
+  await page.evaluate(() => (window as unknown as {
+    __TIE_ONBOARDING_TEST__: { releaseEnvironment: () => void }
+  }).__TIE_ONBOARDING_TEST__.releaseEnvironment())
+  await expect(form.getByRole('button', { name: '已复制', exact: true })).toBeVisible()
+  expect((await state()).copied[0]).toContain('TIE_MCP_TOKEN')
+  expect((await state()).copied[0]).not.toContain(token)
+  await form.getByRole('button', { name: 'MCP 接入方式', exact: true }).click()
+  await form.getByRole('option', { name: '本地 MCP', exact: true }).click()
+  await form.getByRole('button', { name: '复制接入提示词', exact: true }).click()
+  await expect(form.getByRole('button', { name: '已复制', exact: true })).toBeVisible()
+  const { calls, copied, unexpectedCommands } = await state()
+  expect(calls.filter((call) => call.command === 'ensure_agent_mcp_environment')[1]?.args).toEqual({
+    mode: 'local', mcpUrl: null, workspaceId: null, token: null,
+  })
+  expect(copied).toHaveLength(2)
+  expect(copied[1]).toContain('--local-only')
+  expect(copied[1]).not.toMatch(/TIE_MCP_TOKEN|mcp-environment\.sh|fixture-copy-time-token/)
+  expect(unexpectedCommands).toEqual([])
+  expect(unexpectedRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('persists a manually configured desktop token before clearing it so a logged-out user can copy', async ({ page }) => {
+  const { form, state, unexpectedRequests, pageErrors } = await openAgentSetup(page, {
+    desktop: true, loggedIn: false, cloudHealthy: true,
+  })
+  await form.getByRole('button', { name: 'MCP 接入方式', exact: true }).click()
+  await form.getByRole('option', { name: '云端 HTTP 直连', exact: true }).click()
+  await form.locator('input[type="url"]').fill(`${endpoint}/mcp`)
+  const token = 'fixture-logged-out-configured-token'
+  await form.locator('input[type="password"]').fill(token)
+  await form.locator('summary', { hasText: '快捷配置已发现的客户端' }).click()
+  await form.getByRole('button', { name: '一键检查并配置', exact: true }).click()
+  await expect(form.locator('input[type="password"]')).toHaveValue('')
+  await expect(form).toContainText('Tie 服务验证通过')
+  const prepared = (await state()).calls.filter((call) => call.command === 'ensure_agent_mcp_environment')
+  expect(prepared).toHaveLength(1)
+  expect(prepared[0]?.args).toEqual({ mode: 'http', mcpUrl: `${endpoint}/mcp`, token, workspaceId: null })
+  await form.getByRole('button', { name: '复制接入提示词', exact: true }).click()
+  await expect(form.getByRole('button', { name: '已复制', exact: true })).toBeVisible()
+  const result = await state()
+  expect(result.calls.filter((call) => call.command === 'ensure_agent_mcp_environment')[1]?.args.token).toBeNull()
+  expect(result.copied[0]).toContain('TIE_MCP_TOKEN')
+  expect(result.copied[0]).not.toContain(token)
+  expect(result.unexpectedCommands).toEqual([])
+  expect(unexpectedRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('retains the manually configured token when saving its desktop environment fails', async ({ page }) => {
+  const { form, state, unexpectedRequests, pageErrors } = await openAgentSetup(page, {
+    desktop: true, loggedIn: false, cloudHealthy: true, environmentError: '无法写入 MCP 私有环境文件',
+  })
+  await form.getByRole('button', { name: 'MCP 接入方式', exact: true }).click()
+  await form.getByRole('option', { name: '云端 HTTP 直连', exact: true }).click()
+  await form.locator('input[type="url"]').fill(`${endpoint}/mcp`)
+  const token = 'fixture-retained-configured-token'
+  await form.locator('input[type="password"]').fill(token)
+  await form.locator('summary', { hasText: '快捷配置已发现的客户端' }).click()
+  await form.getByRole('button', { name: '一键检查并配置', exact: true }).click()
+  await expect(form.getByRole('alert')).toContainText('无法写入 MCP 私有环境文件')
+  await expect(form.locator('input[type="password"]')).toHaveValue(token)
+  expect((await state()).copied).toEqual([])
+  expect((await state()).unexpectedCommands).toEqual([])
+  expect(unexpectedRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('reports desktop environment write failure without copying an incomplete handoff', async ({ page }) => {
+  const { form, state, unexpectedRequests, pageErrors } = await openAgentSetup(page, {
+    desktop: true, loggedIn: true, cloudHealthy: true, environmentError: '无法写入 MCP 私有环境文件',
+  })
+  await form.getByRole('button', { name: '复制接入提示词', exact: true }).click()
+  await expect(form.getByRole('alert')).toContainText('无法写入 MCP 私有环境文件')
+  expect((await state()).copied).toEqual([])
+  await expect(form.getByRole('button', { name: '已复制', exact: true })).toHaveCount(0)
   expect((await state()).unexpectedCommands).toEqual([])
   expect(unexpectedRequests).toEqual([])
   expect(pageErrors).toEqual([])
@@ -213,6 +325,7 @@ test('configures an installed but logged-out desktop as an explicit local connec
     desktop: true, loggedIn: false, cloudHealthy: false,
   })
   await expect(form.getByRole('button', { name: 'MCP 接入方式', exact: true })).toContainText('本地 MCP')
+  await form.locator('summary', { hasText: '快捷配置已发现的客户端' }).click()
   await form.getByRole('button', { name: '一键检查并配置', exact: true }).click()
   await expect(form).toContainText('实际通道：local')
   const configured = (await state()).calls.filter((call) => call.command === 'configure_agent_mcp')
@@ -230,6 +343,7 @@ for (const legacyBridge of [false, true]) {
       configuredMode: legacyBridge ? 'local' : 'http', legacyBridge,
     })
     await expect(form.getByRole('button', { name: 'MCP 接入方式', exact: true })).toContainText('本地 MCP')
+    await form.locator('summary', { hasText: '快捷配置已发现的客户端' }).click()
     await form.getByRole('button', { name: '一键检查并配置', exact: true }).click()
     await expect(form.getByRole('button', { name: '确认切换本地并验证', exact: true })).toBeVisible()
     expect((await state()).calls.filter((call) => call.command === 'configure_agent_mcp')).toHaveLength(0)
@@ -249,6 +363,7 @@ test('blocks local-to-HTTP recovery when the original local workspace has confli
   await expect(form.getByRole('button', { name: 'MCP 接入方式', exact: true })).toContainText('云端 HTTP 直连')
   await form.getByRole('button', { name: 'MCP 本地工作区', exact: true }).click()
   await form.getByRole('option', { name: '不配置本地备用', exact: true }).click()
+  await form.locator('summary', { hasText: '快捷配置已发现的客户端' }).click()
   const syncsBefore = (await state()).calls.filter((call) => call.command === 'sync_backend_workspace').length
   await form.getByRole('button', { name: '一键检查并配置', exact: true }).click()
   await expect(form.getByRole('alert')).toContainText('本地仍有待同步内容或冲突')
@@ -274,23 +389,68 @@ test('verifies HTTP from a browser without native tools and never copies the sup
   expect(rpcCalls.map((call) => call.method)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'tools/call', 'tools/call'])
   expect(rpcCalls.filter((call) => call.method === 'tools/call').map((call) => call.params?.name)).toEqual(['tie_doctor', 'tie_tree', 'tie_get'])
   expect(rpcCredentials.every((credential) => credential === `Bearer ${token}`)).toBe(true)
-  await form.getByRole('button', { name: '接入提示词客户端', exact: true }).click()
-  await form.getByRole('option', { name: 'Cursor', exact: true }).click()
+  await expect(form.getByRole('button', { name: '接入提示词客户端', exact: true })).toHaveCount(0)
   await form.getByRole('button', { name: '复制接入提示词', exact: true }).click()
   await expect(form.getByRole('button', { name: '已复制', exact: true })).toBeVisible()
   const copied = (await state()).copied
   expect(copied).toHaveLength(1)
-  expect(copied[0]).toContain('目标客户端：Cursor')
   expect(copied[0]).toContain(`${endpoint}/mcp`)
-  expect(copied[0]).toContain('${env:TIE_MCP_TOKEN}')
+  expect(copied[0]).toContain('凭据')
   expect(copied[0]).not.toContain(token)
-  expect(copied[0]).not.toMatch(/tie-cli|TIE_WORKSPACE|TIE_MCP_LOCAL_ONLY|stdio|tie mcp|C:\\Tie/)
-  await form.getByRole('button', { name: '接入提示词客户端', exact: true }).click()
-  await form.getByRole('option', { name: 'Codex', exact: true }).click()
-  await expect(form.getByRole('button', { name: '已复制', exact: true })).toHaveCount(0)
-  await expect(form.getByRole('button', { name: '复制接入提示词', exact: true })).toBeEnabled()
+  expect(copied[0]).not.toMatch(/Codex|Cursor|Claude|TIE_MCP_TOKEN|tie-cli|TIE_WORKSPACE|TIE_MCP_LOCAL_ONLY|stdio|tie mcp|C:\\Tie/)
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain(token)
   expect((await state()).calls).toEqual([])
+  expect(unexpectedRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('offers quick setup for the clients discovered by the backend', async ({ page }) => {
+  const { form, state, unexpectedRequests, pageErrors } = await openAgentSetup(page, {
+    desktop: true, loggedIn: false, cloudHealthy: false,
+    clients: [
+      { id: 'example-agent', label: 'Example Agent', detected: true },
+      { id: 'absent-agent', label: 'Absent Agent', detected: false },
+    ],
+  })
+  await expect(form.getByRole('button', { name: '接入提示词客户端', exact: true })).toHaveCount(0)
+  await expect(form.getByRole('button', { name: '一键检查并配置', exact: true })).toBeHidden()
+  await expect(form.getByRole('button', { name: '复制接入提示词', exact: true })).toBeVisible()
+  await expect(form.getByRole('button', { name: '验证真实连接', exact: true })).toBeVisible()
+  await form.locator('summary', { hasText: '快捷配置已发现的客户端' }).click()
+  await expect(form.getByRole('checkbox')).toHaveCount(1)
+  await expect(form.getByRole('checkbox', { name: /Example Agent/ })).toBeChecked()
+  await expect(form).not.toContainText('Absent Agent')
+  await form.getByRole('button', { name: '一键检查并配置', exact: true }).click()
+  await expect(form).toContainText('Tie 服务验证通过')
+  const configured = (await state()).calls.filter((call) => call.command === 'configure_agent_mcp')
+  expect(configured).toHaveLength(1)
+  expect(configured[0]!.args.clients).toEqual(['example-agent'])
+  expect((await state()).unexpectedCommands).toEqual([])
+  expect(unexpectedRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('supports generic local handoff and verification without a discovered client', async ({ page }) => {
+  const { form, state, unexpectedRequests, pageErrors } = await openAgentSetup(page, {
+    desktop: true, loggedIn: false, cloudHealthy: false, clients: [],
+  })
+  await expect(form.getByRole('checkbox')).toHaveCount(0)
+  await expect(form.getByRole('button', { name: '接入提示词客户端', exact: true })).toHaveCount(0)
+  await form.getByRole('button', { name: '验证真实连接', exact: true }).click()
+  await expect(form).toContainText('实际通道：local')
+  await form.getByRole('button', { name: '复制接入提示词', exact: true }).click()
+  await expect(form.getByRole('button', { name: '已复制', exact: true })).toBeVisible()
+  const { calls, copied, unexpectedCommands } = await state()
+  expect(copied).toHaveLength(1)
+  expect(copied[0]).toContain('--workspace')
+  expect(copied[0]).toContain('--local-only')
+  expect(copied[0]).not.toMatch(/Codex|Cursor|Claude|TIE_WORKSPACE|TIE_MCP_LOCAL_ONLY|TIE_ACTOR/)
+  expect(calls.filter((call) => call.command === 'verify_agent_mcp')).toHaveLength(1)
+  expect(calls.filter((call) => call.command === 'configure_agent_mcp')).toHaveLength(0)
+  expect(calls.filter((call) => call.command === 'ensure_agent_mcp_environment').map((call) => call.args)).toEqual([
+    { mode: 'local', mcpUrl: null, workspaceId: null, token: null },
+  ])
+  expect(unexpectedCommands).toEqual([])
   expect(unexpectedRequests).toEqual([])
   expect(pageErrors).toEqual([])
 })

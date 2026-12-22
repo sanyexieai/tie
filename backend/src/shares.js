@@ -2,7 +2,9 @@ import crypto from 'node:crypto'
 import { newId, nowIso } from './accounts.js'
 import { allows, higherRole, workspaceKind } from './access.js'
 import { store } from './store.js'
-import { getWorkspacePage } from './workspace-pages.js'
+import { isEncryptedMarkdown } from './page-format.js'
+import { getWorkspacePage, listWorkspacePages } from './workspace-pages.js'
+import { resolveViewMembers } from '../../shared/view-members.js'
 
 export const SHARE_ROLES = ['editor', 'commenter', 'reader']
 const MAX_DEPTH = 256
@@ -53,7 +55,10 @@ export function shareForPage(ownerId, workspace, pageId) {
     }
     return existing
   }
-  const share = { id: newId('sh'), ownerId, workspaceId: workspace.id, rootPageId: pageId, createdAt: nowIso(), members: [], link: newLink('reader') }
+  const share = {
+    id: newId('sh'), ownerId, workspaceId: workspace.id, rootPageId: pageId, createdAt: nowIso(), members: [], link: newLink('reader'),
+    view: viewFor({ rootPageId: pageId }),
+  }
   save([...shares, share])
   return share
 }
@@ -86,6 +91,54 @@ export function shareByLinkToken(token) {
   return load().find((share) => share.link?.token && sameToken(share.link.token, token)) ?? null
 }
 
+function viewFor(share) {
+  const stored = share.view && typeof share.view === 'object' ? share.view : {}
+  const depth = Number(stored.linkDepth)
+  return {
+    anchors: Array.isArray(stored.anchors) && stored.anchors.length ? stored.anchors : [share.rootPageId],
+    includeSubtree: stored.includeSubtree === true,
+    linkDepth: Number.isFinite(depth) ? Math.min(4, Math.max(0, Math.trunc(depth))) : 0,
+    pins: Array.isArray(stored.pins) ? stored.pins : [],
+    excludes: Array.isArray(stored.excludes) ? stored.excludes : [],
+    excludedPages: Array.isArray(stored.excludedPages) ? stored.excludedPages : [],
+    notes: stored.notes && typeof stored.notes === 'object' ? stored.notes : {},
+  }
+}
+
+function workspacePages(workspaceId) {
+  return listWorkspacePages(workspaceId)
+}
+
+function shareMembers(share, pages = workspacePages(share.workspaceId)) {
+  return resolveViewMembers(pages, viewFor(share))
+}
+
+export function publicShareDocument(token, pageId) {
+  const share = shareByLinkToken(token)
+  if (!share) throw fail('分享不存在或已收回', 404)
+  const pages = workspacePages(share.workspaceId)
+  const members = shareMembers(share, pages)
+  const root = pages.find((page) => page.id === share.rootPageId && !page.deletedAt)
+  if (!root || !members.length) throw fail('分享不存在或已收回', 404)
+  const visible = new Set(members.map((member) => member.id))
+  if (!pageId) {
+    return {
+      title: root.title || '无标题',
+      rootPageId: root.id,
+      pages: members.map((member) => {
+        const page = pages.find((item) => item.id === member.id)
+        const parentId = page?.parentId && visible.has(page.parentId) ? page.parentId : null
+        return { id: member.id, parentId, title: member.title || '无标题' }
+      }),
+    }
+  }
+  if (!visible.has(pageId)) throw fail('页面不存在', 404)
+  const page = pages.find((item) => item.id === pageId)
+  const title = page?.title || '无标题'
+  if (!page || isEncryptedMarkdown(page.markdown)) return { id: pageId, title, encrypted: true }
+  return { id: page.id, title, encrypted: false, markdown: page.markdown ?? '' }
+}
+
 export function shareSummary(share, userId) {
   const users = new Map(store.loadUsers().map((user) => [user.id, user]))
   const mine = share.ownerId === userId
@@ -113,7 +166,7 @@ export function shareDetail(share, userId) {
     self: item.accountId === userId,
     ...(summary.mine ? { email: users.get(item.accountId).email } : {}),
   }))
-  return { ...summary, members, ...(summary.mine ? { link: share.link ? { token: share.link.token, role: share.link.role } : null } : {}) }
+  return { ...summary, view: viewFor(share), members, ...(summary.mine ? { link: share.link ? { token: share.link.token, role: share.link.role } : null } : {}) }
 }
 
 export function listSharesFor(userId) {
@@ -183,36 +236,40 @@ export function hasSharesIn(workspaceId, userId) {
 }
 
 export function shareScopeFor(workspaceId, userId) {
-  const roots = {}
+  const views = []
   for (const share of sharesInWorkspaceFor(workspaceId, userId)) {
     const page = readPage(workspaceId, share.rootPageId)
     if (!page || page.deletedAt) continue
-    roots[share.rootPageId] = higherRole(roots[share.rootPageId], memberOf(share, userId).role)
+    views.push({ role: memberOf(share, userId).role, ...viewFor(share) })
   }
-  return Object.keys(roots).length ? { roots } : null
+  return views.length ? { views } : null
+}
+
+export function updateShareView(shareId, ownerId, change) {
+  return updateShare(shareId, (share) => {
+    if (share.ownerId !== ownerId) throw fail('分享不存在', 404)
+    const view = viewFor(share)
+    if (change.includeSubtree !== undefined) view.includeSubtree = change.includeSubtree === true
+    if (change.linkDepth !== undefined) {
+      const depth = Number(change.linkDepth)
+      if (!Number.isInteger(depth) || depth < 0 || depth > 4) throw fail('引用层数无效')
+      view.linkDepth = depth
+    }
+    share.view = view
+  })
 }
 
 export function sharedRootIds(workspaceId, userId) {
   return new Set(sharesInWorkspaceFor(workspaceId, userId).map((share) => share.rootPageId))
 }
 
-export function shareRoleForChain(workspaceId, startPageId, userId) {
+export function shareRoleFor(workspaceId, pageId, userId) {
   const shares = sharesInWorkspaceFor(workspaceId, userId)
-  if (!shares.length || !startPageId) return null
-  const byRoot = new Map()
-  for (const share of shares) byRoot.set(share.rootPageId, higherRole(byRoot.get(share.rootPageId), memberOf(share, userId).role))
+  if (!shares.length || !pageId) return null
+  const pages = workspacePages(workspaceId)
   let role = null
-  let current = startPageId
-  const seen = new Set()
-  for (let depth = 0; current && depth < MAX_DEPTH && !seen.has(current); depth += 1) {
-    seen.add(current)
-    const page = readPage(workspaceId, current)
-    if (!page) break
-    if (byRoot.has(current)) {
-      if (page.deletedAt) return role
-      role = higherRole(role, byRoot.get(current))
-    }
-    current = page.parentId ?? null
+  for (const share of shares) {
+    if (shareMembers(share, pages).some((member) => member.id === pageId)) role = higherRole(role, memberOf(share, userId).role)
   }
   return role
 }
@@ -228,51 +285,54 @@ function chainIncludes(workspaceId, startPageId, targetId) {
   return false
 }
 
+function chosenPage(share, pageId) {
+  const view = viewFor(share)
+  return view.anchors.includes(pageId) || view.pins.includes(pageId)
+}
+
+function visibleAfter(share, pages, pageId, parentId) {
+  const next = pages.map((page) => page.id === pageId ? { ...page, parentId } : page)
+  if (!next.some((page) => page.id === pageId)) next.push({ id: pageId, parentId, title: '', markdown: '', deletedAt: null, sortKey: 0 })
+  return shareMembers(share, next).some((member) => member.id === pageId)
+}
+
 export function assertSharedWrite(workspaceId, userId, pageId, existing, next) {
+  const shares = sharesInWorkspaceFor(workspaceId, userId).filter((share) => allows(memberOf(share, userId).role, 'editor'))
+  const pages = workspacePages(workspaceId)
   const parentId = typeof next?.parentId === 'string' && next.parentId ? next.parentId : null
   if (existing) {
-    if (!allows(shareRoleForChain(workspaceId, pageId, userId), 'editor')) throw fail('没有编辑这一页的权限', 403)
+    if (!shares.some((share) => shareMembers(share, pages).some((member) => member.id === pageId))) throw fail('没有编辑这一页的权限', 403)
     const moved = parentId !== (existing.parentId ?? null)
     const trashed = (next?.deletedAt ?? null) !== (existing.deletedAt ?? null)
-    if (sharedRootIds(workspaceId, userId).has(pageId) && (moved || trashed)) throw fail('分享给你的起始页面不能移动或删除', 403)
+    if (shares.some((share) => chosenPage(share, pageId)) && (moved || trashed)) throw fail('分享给你的起始页面不能移动或删除', 403)
     if (!moved) return
   }
-  if (!parentId || !allows(shareRoleForChain(workspaceId, parentId, userId), 'editor')) {
-    throw fail('只能在有编辑权限的分享页面下面新建或移入页面', 403)
+  if (!parentId || !shares.some((share) => visibleAfter(share, pages, pageId, parentId) && shareMembers(share, pages).some((member) => member.id === parentId))) {
+    throw fail(existing ? '只能把页面移到有编辑权限的分享页面下面' : '只能在有编辑权限的分享页面下面新建或移入页面', 403)
   }
   if (existing && chainIncludes(workspaceId, parentId, pageId)) throw fail('不能把页面移到它自己的子页面下')
 }
 
 export function assertSharedDelete(workspaceId, userId, pageIds) {
-  const roots = sharedRootIds(workspaceId, userId)
+  const shares = sharesInWorkspaceFor(workspaceId, userId)
   for (const pageId of pageIds) {
-    if (roots.has(pageId)) throw fail('分享给你的起始页面不能删除', 403)
-    if (!allows(shareRoleForChain(workspaceId, pageId, userId), 'editor')) throw fail('没有删除这一页的权限', 403)
+    if (shares.some((share) => chosenPage(share, pageId))) throw fail('分享给你的起始页面不能删除', 403)
+    if (!allows(shareRoleFor(workspaceId, pageId, userId), 'editor')) throw fail('没有删除这一页的权限', 403)
   }
 }
 
 export function sharedPagesFor(workspaceId, userId, pages) {
   const shares = sharesInWorkspaceFor(workspaceId, userId)
   if (!shares.length) return []
-  const children = new Map()
-  for (const page of pages) {
-    const key = page.parentId ?? null
-    if (!children.has(key)) children.set(key, [])
-    children.get(key).push(page)
-  }
-  const byId = new Map(pages.map((page) => [page.id, page]))
   const access = new Map()
-  const visit = (page, role) => {
-    const merged = higherRole(access.get(page.id), role)
-    if (merged === access.get(page.id)) return
-    access.set(page.id, merged)
-    for (const child of children.get(page.id) ?? []) visit(child, merged)
-  }
+  const roots = new Set()
   for (const share of shares) {
-    const root = byId.get(share.rootPageId)
-    if (root && !root.deletedAt) visit(root, memberOf(share, userId).role)
+    const role = memberOf(share, userId).role
+    for (const member of shareMembers(share, pages)) {
+      access.set(member.id, higherRole(access.get(member.id), role))
+      if (chosenPage(share, member.id)) roots.add(member.id)
+    }
   }
-  const roots = new Set(shares.map((share) => share.rootPageId))
   return pages.filter((page) => access.has(page.id)).map((page) => ({
     ...page,
     access: access.get(page.id),

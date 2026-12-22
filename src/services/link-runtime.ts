@@ -177,7 +177,7 @@ export function assetToPathUrl(src: string, sourceId?: string | null) {
 
 const TIE_FILE_OR_PATH_HREF = /tie:\/\/(?:file|path)\/[^\s)\]>'"]+/g
 
-/** Rewrite legacy `tie://file/{id}` / `tie://path/{rel}` to include the page source. */
+/** Add a source to legacy links; page-owned file copies follow the page's current workspace. */
 export function rewriteLegacyWorkspaceHrefs(markdown: string, pageSourceId?: string | null) {
   const source = String(pageSourceId || '').trim()
   const text = String(markdown || '')
@@ -191,6 +191,7 @@ export function rewriteLegacyWorkspaceHrefs(markdown: string, pageSourceId?: str
     const relative = parsePathUrl(href)
     if (relative) {
       if (relative.sourceId) return href
+      if (/^\.tie\/files\/file_[0-9a-f]{8,32}\/original(?:\.[a-z0-9]+)?$/.test(relative.relativePath)) return href
       return buildPathUrl(relative.relativePath, source)
     }
     return href
