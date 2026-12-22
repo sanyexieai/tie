@@ -7,6 +7,11 @@ export function isCloudStorageSourceId(sourceId: string | null | undefined) {
     || id.startsWith('backend-s3:')
 }
 
+/** Dedicated per-device and per-account root. Ordinary local folders may be cloud replicas. */
+export function isPrivateSourceId(id: string | null | undefined) {
+  return id?.startsWith('src_local_private_') ?? false
+}
+
 export function isLocalStorageSourceId(sourceId: string | null | undefined) {
   const id = sourceId?.trim() ?? ''
   return Boolean(id) && !isCloudStorageSourceId(id)

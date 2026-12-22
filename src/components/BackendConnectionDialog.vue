@@ -159,9 +159,9 @@ async function submit() {
         : '已登录。文档以后台为准。'
       return
     }
-    await store.syncBackendNow()
     await syncWorkspacePages()
-    notice.value = '已绑定服务器，云同步已开启。'
+    await store.syncBackendNow()
+    notice.value = backend.error || '已登录。可在设置 → 存储核对参与同步的目录。'
   } catch { /* store exposes message */ }
 }
 async function keepBackendDocuments() {
@@ -193,7 +193,7 @@ async function logout() {
   mcpTokens.value = []
   mcpTokensNotice.value = ''
   mcpTokensError.value = ''
-  backend.logout()
+  await backend.logout()
   await syncWorkspacePages()
 }
 </script>

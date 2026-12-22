@@ -18,7 +18,7 @@ declare global {
   }
 }
 
-export async function openSyncWorkspace(page: Page, options: { platform?: 'linux' | 'android'; connected?: boolean; width?: number } = {}) {
+export async function openSyncWorkspace(page: Page, options: { platform?: 'linux' | 'android'; connected?: boolean; width?: number; deviceNotes?: boolean } = {}) {
   const platform = options.platform ?? 'linux'
   const connected = options.connected !== false
   if (platform === 'android') await page.setViewportSize({ width: options.width ?? 390, height: 844 })
@@ -35,7 +35,7 @@ export async function openSyncWorkspace(page: Page, options: { platform?: 'linux
   })
   await page.route('**/*latest.json', (route) => route.fulfill({ json: { version: '1.0.52', platforms: {} }, headers: { 'access-control-allow-origin': '*' } }))
   await page.routeWebSocket('wss://sync.example.test/api/v1/live', () => {})
-  await page.addInitScript(({ endpoint, user, platform, connected }) => {
+  await page.addInitScript(({ endpoint, user, platform, connected, deviceNotes }) => {
     if (platform === 'android') Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36', configurable: true })
     localStorage.clear()
     localStorage.setItem('tie-backend-servers-v1', JSON.stringify([{ id: 'sync-fixture', endpoint, defaultPrompt: true }]))
@@ -43,8 +43,17 @@ export async function openSyncWorkspace(page: Page, options: { platform?: 'linux
     const updatedAt = '2026-11-25T00:00:00Z'
     const snapshot = {
       workspace: { id: 'local_progress', name: '进度测试', sources: [{ id: sourceId, name: '资料库', kind: 'local', path: '/fixture/progress', available: true }] },
-      pages: [{ id: 'pg_progress', title: '测试页面', markdown: '# 测试页面\n', icon: '', tags: [], parentId: null,
+      pages: [{ id: 'pg_progress', title: '测试页面', markdown: '# 测试页面\n', icon: '', tags: [] as string[], parentId: null,
         sortKey: 0, storageSourceId: sourceId, storageSourceIds: [sourceId], createdAt: updatedAt, updatedAt, deletedAt: null }],
+    }
+    if (deviceNotes) {
+      const id = 'src_local_private_fixture'
+      snapshot.workspace.sources.push({ id, name: '本机知识', kind: 'local', path: '/fixture/device', available: true })
+      snapshot.pages.push({ ...snapshot.pages[0]!, id: 'pg_device', storageSourceId: id, storageSourceIds: [id],
+        title: '设备配置', markdown: '# 设备配置', tags: ['project:tie', 'device:office', 'team:研发'] })
+    }
+    let privateDirectory: { revision: string; catalog: unknown } = {
+      revision: 'r1', catalog: { entities: [], bindings: [], emptyRevision: 'new' },
     }
     let nextCallback = 1
     const callbacks = new Map<number, (data: unknown) => void>()
@@ -91,12 +100,29 @@ export async function openSyncWorkspace(page: Page, options: { platform?: 'linux
           if (command === 'plugin:updater|check') return null
           if (command === 'load_backend_session') return !connected ? null : { endpoint, accessToken: 'fixture-access', refreshToken: '', accessExpiresAt: '', userId: user.id, email: user.email, name: user.name }
           if (command === 'load_workspace' || command === 'load_mobile_workspace') { control.loadCalls += 1; return snapshot }
-          if (command === 'save_page') { control.saveCalls += 1; snapshot.pages[0] = args.page as typeof snapshot.pages[number]; return args.page }
+          if (command === 'save_page') {
+            const draft = args.page as typeof snapshot.pages[number]
+            const index = snapshot.pages.findIndex(row => row.id === draft.id)
+            if (args.expectedUpdatedAt && snapshot.pages[index]?.updatedAt !== args.expectedUpdatedAt) throw new Error('页面已在其他设备更新')
+            control.saveCalls += 1
+            if (index < 0) snapshot.pages.push(draft)
+            else snapshot.pages[index] = draft
+            return draft
+          }
           if (command === 'resolve_backend_sync_conflict') {
             control.resolveCalls += 1
             if (control.failResolution) throw new Error('503 fixture service unavailable')
             return { pushed: 1, pulled: 0, conflicts: [] }
           }
+          if (command === 'read_private_relations' || command === 'save_private_relations') {
+            if (args.sourceId !== 'src_local_private_fixture') throw new Error('wrong partition')
+            if (command === 'save_private_relations') {
+              if (args.expected !== privateDirectory.revision) throw new Error('stale update')
+              privateDirectory = { revision: crypto.randomUUID(), catalog: args.catalog }
+            }
+            return JSON.parse(JSON.stringify(privateDirectory))
+          }
+          if (command === 'backend_directory_bindings') return { [sourceId]: 'bound' }
           if (command === 'backend_sync_cursor') return { pg_progress: { local: updatedAt, remote: updatedAt } }
           if (command === 'sync_backend_workspace') {
             control.calls += 1
@@ -108,7 +134,7 @@ export async function openSyncWorkspace(page: Page, options: { platform?: 'linux
         },
       },
     })
-  }, { endpoint, user, platform, connected })
+  }, { endpoint, user, platform, connected, deviceNotes: options.deviceNotes })
   await page.goto('/')
   if (platform === 'android') {
     const onboarding = page.getByRole('dialog', { name: '绑定服务器', exact: true })

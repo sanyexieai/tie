@@ -7,7 +7,7 @@ import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { AllSelection, Selection, TextSelection, type SelectionBookmark, type Transaction } from '@tiptap/pm/state'
 import { closeHistory } from '@tiptap/pm/history'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
+import { DOMSerializer, type Node as ProseMirrorNode } from '@tiptap/pm/model'
 import StarterKit from '@tiptap/starter-kit'
 import Link from '@tiptap/extension-link'
 import { TieCodeBlock } from '@/extensions/code-block'
@@ -1053,9 +1053,15 @@ function focusNextWritingLine(event: MouseEvent) {
   if (lastBlock && event.clientY <= lastBlock.getBoundingClientRect().bottom + 1) return false
 
   event.preventDefault()
-  const lastNode = current.state.doc.lastChild
-  if (lastNode?.type.name === 'paragraph' && lastNode.content.size === 0) current.chain().focus('end').run()
-  else current.chain().insertContentAt(current.state.doc.content.size, { type: 'paragraph' }).focus('end').run()
+  if (!current.isEditable || !flushSource({ close: true })) return false
+  const { tr, schema } = current.state
+  const lastNode = tr.doc.lastChild
+  if (lastNode?.type.name !== 'paragraph' || lastNode.content.size) {
+    tr.insert(tr.doc.content.size, schema.nodes.paragraph!.create())
+  }
+  // 同步定位到写入行，避免延后的 focus('end') 抢回即时源码输入框的焦点。
+  current.view.dispatch(tr.setSelection(Selection.atEnd(tr.doc)).scrollIntoView())
+  current.view.focus()
   return true
 }
 
@@ -1122,6 +1128,20 @@ const tieLinkOptions = {
 /** Bake relative/absolute chip classes into <a> so ProseMirror re-renders keep ADR styles. */
 const TieLink = Link.extend({
   parseMarkdown: parseLinkMarkdown,
+  addMarkView() {
+    return ({ mark, view, inline }) => {
+      const rendered = DOMSerializer.renderSpec(view.dom.ownerDocument, mark.type.spec.toDOM!(mark, inline))
+      return {
+        ...rendered,
+        // 文件状态刷新只改变样式和提示信息。重新解析这些属性会移除相邻的即时源码输入框。
+        ignoreMutation(mutation) {
+          if (mutation.type !== 'attributes' || mutation.target !== rendered.dom) return false
+          const name = mutation.attributeName ?? ''
+          return name === 'class' || name === 'data-local-link' || name.startsWith('data-link-') || name.startsWith('data-file-')
+        },
+      }
+    }
+  },
   renderHTML({ HTMLAttributes }) {
     const href = String(HTMLAttributes.href || '')
     const allowed = this.options.isAllowedUri(href, {
@@ -1331,7 +1351,15 @@ const editor = useEditor({
         requestAutoSource()
         return false
       },
-      focus: () => { requestAutoSource(); return false },
+      focus: (view, event) => {
+        // 键盘或程序把焦点从即时源码交回正文时，先显示原段落并同步选区。
+        // 否则浏览器会在隐藏段落以外寻找插入点，首字可能被写到文档开头。
+        if (event.target === view.dom && !richPointerDown && sourceInstant.value && flushSource({ close: true })) {
+          view.focus()
+        }
+        requestAutoSource()
+        return false
+      },
     },
     handleKeyDown: (_view, event) => {
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing) {
@@ -1530,6 +1558,14 @@ function closeBlockSource() {
   refreshSourceView()
 }
 
+function containsPendingUpload(node: ProseMirrorNode) {
+  let pending = false
+  node.forEach((child) => {
+    if (child.marks.some((mark) => mark.type.name === 'link' && uploadIdFromHref(mark.attrs.href))) pending = true
+  })
+  return pending
+}
+
 function openBlockSource(options: { instant?: boolean } = {}) {
   const current = editor.value
   if (!props.enableBlockSource || !current?.markdown || !flushSource({ close: true, preserveSelection: true })) return false
@@ -1537,6 +1573,8 @@ function openBlockSource(options: { instant?: boolean } = {}) {
   if (!session) return false
   if (options.instant) {
     const node = session.original.firstChild
+    // 上传占位链接还会被异步替换，防止即时源码把旧链接当作未提交的草稿。
+    if (node && containsPendingUpload(node)) return false
     const map = node && buildInlineSourceMap(node, session.markdown, current.markdown.instance)
     if (!map || !current.state.selection.empty) return false
     session.initialSelection = { from: map.toSource(current.state.selection.from - session.from - 1), to: map.toSource(current.state.selection.to - session.from - 1) }
@@ -2305,30 +2343,10 @@ function createFileInsertionTarget(coords?: { left: number; top: number }) {
       })
       if (!changed) return false
       tr.setMeta('preventAutolink', true)
-      tr.setStoredMarks([])
-      const bookmark = current.state.selection.getBookmark().map(tr.mapping)
-      tr.setSelection(bookmark.resolve(tr.doc))
+      // 仅更新链接标记，保留用户此刻的选区、输入格式和焦点（可能已切到即时源码或标题）。
+      tr.setMeta('addToHistory', false)
+      tr.setStoredMarks(current.state.storedMarks)
       current.view.dispatch(tr)
-      const restore = () => {
-        if (current.isDestroyed) return
-        const selection = bookmark.resolve(current.state.doc)
-        if (!current.state.selection.eq(selection)) {
-          current.view.dispatch(current.state.tr.setSelection(selection).setMeta('addToHistory', false))
-        }
-        const found = current.view.domAtPos(current.state.selection.head)
-        const range = current.view.dom.ownerDocument.createRange()
-        const offset = found.node.nodeType === Node.TEXT_NODE
-          ? Math.min(found.offset, found.node.textContent?.length ?? 0)
-          : Math.min(found.offset, found.node.childNodes.length)
-        range.setStart(found.node, offset)
-        range.collapse(true)
-        const domSelection = current.view.dom.ownerDocument.getSelection()
-        domSelection?.removeAllRanges()
-        domSelection?.addRange(range)
-      }
-      restore()
-      queueMicrotask(restore)
-      requestAnimationFrame(restore)
       scheduleDecorateFileLinks()
       return true
     },

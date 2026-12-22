@@ -133,7 +133,10 @@ enum Action {
 }
 
 pub fn enable(ws: &LocalWorkspace, url: &str, workspace_id: &str) -> Result<BackendSyncReport, String> {
-    write_config(ws.root(), url, workspace_id)?;
+    tie_local::private_workspace::ensure_sync_allowed(ws.root())?;
+    let dir = tie_local::backend_session::app_data_dir()?;
+    let session = ensure_session_at(&dir, false)?;
+    confirm_binding_at(ws, url, workspace_id, &session.user_id, &dir)?;
     sync_workspace(ws)
 }
 
@@ -244,6 +247,7 @@ fn sync_workspace_with_progress(
     let target = read_config(ws.root())?.ok_or("未配置后台。请指定 --backend-url 和 --backend-workspace")?;
     let session = ensure_session_at(session_directory, false)?;
     report_progress(observe, BackendSyncStage::Connecting, 1, 3);
+    check_binding(ws.root(), &target.url, &target.workspace_id, &session)?;
     let result = sync_as_user(&target, &session, ws, observe);
     match &result {
         Ok(report) => write_status(ws.root(), report),
@@ -450,11 +454,16 @@ pub fn ensure_session_at(directory: &Path, force: bool) -> Result<tie_local::bac
     }
     match rotate_session(&session) {
         Ok(next) => {
+            if next.user_id != session.user_id || !session_still_current(directory, &session)? {
+                return Err("登录身份已变化，已取消刷新".into());
+            }
             tie_local::backend_session::write_session_at(directory, &next)?;
             Ok(next)
         }
         Err(message) if message == "unauthorized" => {
-            tie_local::backend_session::clear_session_at(directory)?;
+            if session_still_current(directory, &session)? {
+                tie_local::backend_session::clear_session_at(directory)?;
+            }
             Err("登录已失效，请重新登录".to_owned())
         }
         Err(_) => Ok(session),
@@ -508,6 +517,7 @@ pub fn same_backend_endpoint(left: &str, right: &str) -> bool {
 
 #[derive(Deserialize)]
 struct Me {
+    id: String,
     email: String,
 }
 
@@ -528,7 +538,11 @@ fn fetch_me(
     if !status.is_success() {
         return Err(format!("读取当前用户失败：{status} {text}"));
     }
-    serde_json::from_str(&text).map_err(|error| error.to_string())
+    let me: Me = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    if me.id.is_empty() || me.id != session.user_id {
+        return Err("后台返回的身份与当前登录不一致，已暂停同步".into());
+    }
+    Ok(me)
 }
 
 fn list_owned_workspaces(
@@ -554,6 +568,7 @@ fn list_owned_workspaces(
     let workspaces: Vec<Value> = serde_json::from_str(&text).map_err(|error| error.to_string())?;
     Ok(workspaces
         .into_iter()
+        .filter(|item| item["ownerId"].as_str() == Some(&session.user_id) && item["kind"] != "team")
         .filter_map(|item| item.get("id").and_then(|id| id.as_str()).map(str::to_owned))
         .collect())
 }
@@ -742,6 +757,7 @@ pub fn mcp_http_target(root: &Path) -> Option<McpHttpTarget> {
 }
 
 fn read_config(root: &Path) -> Result<Option<BackendTarget>, String> {
+    tie_local::private_workspace::ensure_sync_allowed(root)?;
     let path = root.join(SYNC_FILE);
     if !path.is_file() {
         return Ok(None);
@@ -762,7 +778,8 @@ fn read_config(root: &Path) -> Result<Option<BackendTarget>, String> {
     Ok(Some(BackendTarget { url, workspace_id }))
 }
 
-fn write_config(root: &Path, url: &str, workspace_id: &str) -> Result<(), String> {
+fn write_config(root: &Path, url: &str, workspace_id: &str, owner_id: &str) -> Result<(), String> {
+    tie_local::private_workspace::ensure_sync_allowed(root)?;
     let url = url.trim().trim_end_matches('/').to_owned();
     let workspace_id = workspace_id.trim().to_owned();
     validate_target(&url, &workspace_id)?;
@@ -772,8 +789,11 @@ fn write_config(root: &Path, url: &str, workspace_id: &str) -> Result<(), String
         "engine": "backend",
         "url": url,
         "workspaceId": workspace_id,
+        "ownerId": owner_id,
     });
-    fs::write(tie.join("sync.json"), format!("{body}\n")).map_err(|error| error.to_string())?;
+    let pending = tie.join("sync.json.pending");
+    fs::write(&pending, format!("{body}\n")).map_err(|error| error.to_string())?;
+    fs::rename(&pending, tie.join("sync.json")).map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -812,9 +832,59 @@ fn write_cursor(root: &Path, cursor: &HashMap<String, CursorEntry>) -> Result<()
     fs::rename(pending, tie.join("sync-cursor.json")).map_err(|error| error.to_string())
 }
 
-/// Desktop and `tie sync` share this entry. An existing `.tie/sync.json` for the same
-/// server is kept, so a folder stays on the workspace it already aligned with.
-/// Otherwise the folder binds to the account workspace the caller picked.
+fn session_still_current(dir: &Path, expected: &tie_local::backend_session::BackendSession) -> Result<bool, String> {
+    Ok(tie_local::backend_session::read_session_at(dir)?.is_some_and(|current| {
+        current.user_id == expected.user_id && current.access_token == expected.access_token
+            && same_backend_endpoint(&current.endpoint, &expected.endpoint)
+    }))
+}
+
+fn check_binding(root: &Path, url: &str, workspace_id: &str, session: &tie_local::backend_session::BackendSession) -> Result<(), String> {
+    use tie_local::sync_binding::{state, State};
+    if !same_backend_endpoint(url, &session.endpoint) {
+        return Err("TIE_SCOPE: 后台已变化，目录保持原绑定".into());
+    }
+    match state(root, Some(session), Some(workspace_id))? {
+        State::Bound => Ok(()),
+        State::Unbound | State::Legacy => Err("TIE_UNCLAIMED: 请在设置 → 存储中核对目录并确认绑定".into()),
+        _ => Err("TIE_SCOPE: 目录属于其他账号、工作区或同步方式，已暂停同步".into()),
+    }
+}
+
+/// The user explicitly selected this folder and personal workspace. Never re-point an existing binding.
+pub fn confirm_binding_at(ws: &LocalWorkspace, url: &str, workspace_id: &str, user_id: &str, directory: &Path) -> Result<(), String> {
+    use tie_local::sync_binding::{state, State};
+    let root = ws.root();
+    tie_local::private_workspace::ensure_sync_allowed(root)?;
+    let url = normalize_endpoint(url)?;
+    validate_target(&url, workspace_id)?;
+    let session = ensure_session_at(directory, false)?;
+    if user_id.trim().is_empty() || session.user_id != user_id || !same_backend_endpoint(&url, &session.endpoint) {
+        return Err("登录身份已变化，请重新选择目录".into());
+    }
+    let tie = root.join(".tie");
+    fs::create_dir_all(&tie).map_err(|e| e.to_string())?;
+    let guard = fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .open(tie.join("binding.lock")).map_err(|e| e.to_string())?;
+    guard.try_lock().map_err(|_| "目录绑定正在处理中".to_owned())?;
+    match state(root, Some(&session), Some(workspace_id))? {
+        State::Bound => return Ok(()),
+        State::Legacy | State::Unbound => (),
+        _ => return Err("该目录已绑定到其他目标，不能自动迁移".into()),
+    }
+    let client = http_client()?;
+    fetch_me(&client, &session)?;
+    if !list_owned_workspaces(&client, &session)?.iter().any(|id| id == workspace_id)
+        || !session_still_current(directory, &session)? {
+        return Err("无法验证当前个人工作区归属，未更改目录".into());
+    }
+    if !matches!(state(root, Some(&session), Some(workspace_id))?, State::Unbound | State::Legacy) {
+        return Err("目录绑定已变化，请重新核对".into());
+    }
+    write_config(root, &url, workspace_id, user_id)
+}
+
+/// Background alignment cannot claim folders or change their destination.
 pub fn align(ws: &LocalWorkspace, url: &str, workspace_id: &str) -> Result<BackendSyncReport, String> {
     align_with_progress(ws, url, workspace_id, |_| {})
 }
@@ -835,13 +905,9 @@ pub fn align_with_progress_at(
     session_directory: &Path,
     mut observe: impl FnMut(BackendSyncProgress),
 ) -> Result<BackendSyncReport, String> {
-    let url = normalize_endpoint(url)?;
-    if let Some(target) = read_config(ws.root())? {
-        if normalize_endpoint(&target.url)? == url {
-            return sync_workspace_with_progress(ws, session_directory, &mut observe);
-        }
-    }
-    write_config(ws.root(), &url, workspace_id.trim())?;
+    tie_local::private_workspace::ensure_sync_allowed(ws.root())?;
+    let session = ensure_session_at(session_directory, false)?;
+    check_binding(ws.root(), url, workspace_id, &session)?;
     sync_workspace_with_progress(ws, session_directory, &mut observe)
 }
 
@@ -853,6 +919,7 @@ pub fn resolve_conflict(ws: &LocalWorkspace, page_id: &str, keep_local: bool) ->
 pub fn resolve_conflict_at(ws: &LocalWorkspace, page_id: &str, keep_local: bool, session_directory: &Path) -> Result<BackendSyncReport, String> {
     let target = read_config(ws.root())?.ok_or("未配置后台。请先同步一次")?;
     let session = ensure_session_at(session_directory, false)?;
+    check_binding(ws.root(), &target.url, &target.workspace_id, &session)?;
     if !same_backend_endpoint(&session.endpoint, &target.url) {
         return Err("当前登录的后台和这个工作区配置的后台不是同一台".to_owned());
     }
@@ -1701,10 +1768,10 @@ mod tests {
         let root = remote.root().to_owned();
         let server = crate::test_http::Server::start(move |request, body| {
             if request.starts_with("GET /api/v1/me ") {
-                return (200, br#"{"email":"test@example.com"}"#.to_vec());
+                return (200, br#"{"id":"test-user","email":"test@example.com"}"#.to_vec());
             }
             if request.starts_with("GET /api/v1/workspaces ") {
-                return (200, br#"[{"id":"ws_test"}]"#.to_vec());
+                return (200, br#"[{"id":"ws_test","ownerId":"test-user"}]"#.to_vec());
             }
             let request = request.replace("/api/v1/workspaces/ws_test", "");
             if let Some(response) = incremental::fixture_response(&root, &request) { return response; }
@@ -1733,6 +1800,15 @@ mod tests {
             email: "test@example.com".into(), name: "test".into(),
         }).unwrap();
         let mut progress = Vec::new();
+        let align = |url: &str, id: &str| align_with_progress_at(&local, url, id, &session_dir, |_| {});
+        assert!(align(&server.url, "ws_test").unwrap_err().contains("TIE_UNCLAIMED"));
+        assert!(!local.root().join(SYNC_FILE).exists());
+        assert!(confirm_binding_at(&local, &server.url, "ws_test", "other", &session_dir).is_err());
+        confirm_binding_at(&local, &server.url, "ws_test", "test-user", &session_dir).unwrap();
+        let pinned = fs::read(local.root().join(SYNC_FILE)).unwrap();
+        assert!(align("https://other.invalid", "ws_test").is_err());
+        assert!(align(&server.url, "ws_other").is_err());
+        assert_eq!(pinned, fs::read(local.root().join(SYNC_FILE)).unwrap());
         let result = align_with_progress_at(&local, &server.url, "ws_test", &session_dir, |step| progress.push(step));
         let report = result.unwrap();
         assert_eq!((report.pushed, report.pulled), (1, 1));

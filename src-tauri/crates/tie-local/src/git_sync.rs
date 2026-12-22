@@ -1,5 +1,5 @@
 //! Git alignment for a workspace tree. Page reads and writes stay in the workspace API.
-//! Desktop and `tie sync` both call this so they share one lock and one commit sequence.
+//! Used by desktop local/SMB replicas. Backend sync runs separately.
 
 use serde::Serialize;
 use std::{
@@ -94,13 +94,18 @@ pub fn read_sync_status(root: &Path) -> Result<Option<serde_json::Value>, String
 }
 
 pub fn enable_and_sync(git: &Path, root: &Path, url: &str) -> Result<SyncReport, String> {
+    crate::private_workspace::ensure_sync_allowed(root)?;
     let url = url.trim();
     validate_remote_url(url)?;
+    if !matches!(crate::sync_binding::state(root, None, None)?, crate::sync_binding::State::Git | crate::sync_binding::State::Unbound) {
+        return Err("此目录保留了后台绑定，不能直接切换为 Git 同步".into());
+    }
     write_sync_config(root, url)?;
     sync_workspace(git, root)
 }
 
 pub fn sync_workspace(git: &Path, root: &Path) -> Result<SyncReport, String> {
+    crate::private_workspace::ensure_sync_allowed(root)?;
     let _lock = match try_acquire_lock(root)? {
         Some(lock) => lock,
         None => {
@@ -307,7 +312,7 @@ fn ensure_sync_gitignore(tie: &Path) -> Result<(), String> {
         String::new()
     };
     let mut changed = false;
-    for line in ["sync.json", "sync-status.json", "sync-cursor.json", "sync-cursor.json.tmp", "sync-index.json", "sync-index.json.tmp", "sync.lock", "backend-sync.lock", "page-locks/", "search-index/"] {
+    for line in ["sync.json", "sync.json.pending", "binding.lock", "sync-status.json", "sync-cursor.json", "sync-cursor.json.tmp", "sync-index.json", "sync-index.json.tmp", "sync.lock", "backend-sync.lock", "page-locks/", "search-index/"] {
         if !text.lines().any(|existing| existing.trim() == line) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -405,6 +410,9 @@ fn libc_kill(pid: u32) -> bool {
 
 fn run_git(git: &Path, root: &Path, args: &[&str]) -> Result<Output, String> {
     Command::new(git)
+        // A pull with rebase also creates commits. A fresh Git installation
+        // may have no committer identity. Keep Tie's identity command-local.
+        .args(["-c", "user.name=Tie", "-c", "user.email=tie@localhost"])
         .args(args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -469,19 +477,7 @@ fn commit_tree(git: &Path, root: &Path) -> Result<bool, String> {
     if diff.status.code() != Some(1) {
         return Err(git_text(&diff));
     }
-    git_ok(run_git(
-        git,
-        root,
-        &[
-            "-c",
-            "user.name=Tie",
-            "-c",
-            "user.email=tie@localhost",
-            "commit",
-            "-m",
-            "tie: sync workspace",
-        ],
-    )?)?;
+    git_ok(run_git(git, root, &["commit", "-m", "tie: sync workspace"])?)?;
     Ok(true)
 }
 
@@ -564,6 +560,48 @@ mod tests {
         assert!(validate_remote_url("file:///tmp/tie.git").is_ok());
         assert!(validate_remote_url("notes.git").is_err());
         assert!(validate_remote_url("https://example.com/tie git").is_err());
+    }
+
+    #[test]
+    fn sync_after_offline_edits_without_git_identity() {
+        let Ok(git) = resolve_git() else { return };
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("tie-offline-{stamp}"));
+        let root = base.join("local");
+        let peer = base.join("peer");
+        let bare = base.join("remote.git");
+        let run = |dir: &Path, args: &[&str]| git_ok(run_git(&git, dir, args).unwrap()).unwrap();
+        fs::create_dir_all(root.join("pages")).unwrap();
+        fs::create_dir_all(&bare).unwrap();
+        run(&bare, &["init", "--bare", "-b", "main"]);
+        let url = format!("file:///{}", bare.display().to_string().replace('\\', "/"));
+        for n in 0..25 {
+            fs::write(root.join(format!("pages/{n}.md")), "initial\n").unwrap();
+        }
+        enable_and_sync(&git, &root, &url).unwrap();
+        // Mask any identity inherited from the developer's global Git config.
+        run(&root, &["config", "--local", "user.name", ""]);
+        run(&root, &["config", "--local", "user.email", ""]);
+        run(&base, &["clone", &url, "peer"]);
+        for n in 0..24 {
+            fs::write(root.join(format!("pages/{n}.md")), "offline\n").unwrap();
+        }
+        assert!(sync_workspace(&base.join("missing-git"), &root).is_err());
+        fs::write(peer.join("pages/24.md"), "peer\n").unwrap();
+        sync_workspace(&git, &peer).unwrap();
+        assert!(sync_workspace(&git, &root).unwrap().pushed);
+        let received = fs::read_to_string(root.join("pages/24.md")).unwrap();
+        assert_eq!(received.lines().collect::<Vec<_>>(), ["peer"]);
+        assert_eq!(
+            run(&bare, &["rev-parse", "main"]),
+            run(&root, &["rev-parse", "HEAD"])
+        );
+        let uploaded = run(&bare, &["grep", "-l", "offline", "main", "--", "pages"]);
+        assert_eq!(uploaded.lines().count(), 24);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -7,7 +7,8 @@ import {
 } from '@/services/backend'
 import { isRetryableStorageError, queueFailureMessage } from '@/services/storage/retry'
 import { emptySyncResult, mergeSyncPages } from '@/services/storage/sync-merge'
-import { syncQueue } from '@/services/storage/sync-queue'
+import { currentBackendProfile } from '@/services/backend-profile'
+import { queueScope, requireQueueScope, syncQueue } from '@/services/storage/sync-queue'
 import { backendS3BlobStore } from '@/services/storage/blobs-remote'
 import type { SavePageOptions, StorageAdapter, StorageCapabilities, SyncResult, SyncSourceContext } from '@/services/storage/types'
 
@@ -33,7 +34,7 @@ export const backendS3StorageAdapter: StorageAdapter = {
     return []
   },
   async loadPages(sourceId) {
-    const profile = backendService.loadProfile()
+    const profile = currentBackendProfile()
     if (!profile.accessToken) return { pages: [], error: '请先连接自定义后台' }
     try {
       const providerId = parseBackendProviderId(sourceId)
@@ -44,8 +45,9 @@ export const backendS3StorageAdapter: StorageAdapter = {
     }
   },
   async savePage(page, options?: SavePageOptions) {
-    const profile = backendService.loadProfile()
+    const profile = currentBackendProfile()
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
+    const scope = queueScope(profile)
     const writeId = options?.writeSourceId ?? page.storageSourceId
     try {
       const saved = await backendService.saveProviderPage(
@@ -54,38 +56,43 @@ export const backendS3StorageAdapter: StorageAdapter = {
         page,
         options?.force ? undefined : options?.expectedUpdatedAt,
       )
-      syncQueue.removeForPage(page.id)
+      requireQueueScope(scope)
+      syncQueue.removeForPage(page.id, writeId)
       return { ...saved, storageSourceId: page.storageSourceId, storageSourceIds: page.storageSourceIds }
     } catch (error) {
+      requireQueueScope(scope)
       if (options?.queueOnFailure !== false && isRetryableStorageError(error, 'backend')) {
-        syncQueue.enqueueSave(page, options?.expectedUpdatedAt)
+        syncQueue.enqueueSave({ ...page, storageSourceId: writeId, storageSourceIds: [writeId] }, options?.expectedUpdatedAt)
         throw new Error(queueFailureMessage(error, '保存', 'backend'))
       }
       throw error
     }
   },
   async permanentlyDeletePages(sourceId, pages) {
-    const profile = backendService.loadProfile()
+    const profile = currentBackendProfile()
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
+    const scope = queueScope(profile)
     const pageIds = pages.map((page) => page.id)
     try {
       await backendService.deleteProviderPages(profile, parseBackendProviderId(sourceId), pageIds)
-      pageIds.forEach((pageId) => syncQueue.removeForPage(pageId))
+      requireQueueScope(scope)
+      pageIds.forEach((pageId) => syncQueue.removeForPage(pageId, sourceId))
     } catch (error) {
+      requireQueueScope(scope)
       if (isRetryableStorageError(error, 'backend')) {
-        syncQueue.enqueueDelete(sourceId, pages)
+        syncQueue.enqueueDelete(sourceId, pages.map((page) => ({ ...page, storageSourceId: sourceId, storageSourceIds: [sourceId] })))
         throw new Error(queueFailureMessage(error, '删除', 'backend'))
       }
       throw error
     }
   },
   async listPageRevisions(page) {
-    const profile = backendService.loadProfile()
+    const profile = currentBackendProfile()
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
     return backendService.listProviderPageRevisions(profile, parseBackendProviderId(page.storageSourceId), page.id)
   },
   async readPageRevision(page, revisionId) {
-    const profile = backendService.loadProfile()
+    const profile = currentBackendProfile()
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
     const revision = await backendService.readProviderPageRevision(
       profile,
@@ -96,7 +103,7 @@ export const backendS3StorageAdapter: StorageAdapter = {
     return { ...revision, storageSourceId: page.storageSourceId }
   },
   async readLatestPage(page) {
-    const profile = backendService.loadProfile()
+    const profile = currentBackendProfile()
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
     const remote = await backendService.getProviderPage(profile, parseBackendProviderId(page.storageSourceId), page.id)
     return { ...remote, storageSourceId: page.storageSourceId }
@@ -114,7 +121,7 @@ export const backendS3StorageAdapter: StorageAdapter = {
 }
 
 export async function loadAllBackendS3Pages(localPages: Page[] = []): Promise<SyncResult[]> {
-  const profile = backendService.loadProfile()
+  const profile = currentBackendProfile()
   if (!profile.accessToken) return []
   try {
     const pages = await backendService.loadAllProviderPages(profile, (providerId) => `backend-s3:${providerId}`)
@@ -134,7 +141,7 @@ export async function loadAllBackendS3Pages(localPages: Page[] = []): Promise<Sy
 }
 
 export async function listBackendS3Sources(): Promise<StorageSource[]> {
-  const profile = backendService.loadProfile()
+  const profile = currentBackendProfile()
   if (!profile.accessToken) return []
   const providers = await backendService.listProviders(profile)
   return providers.filter((provider) => provider.kind === 's3').map((provider) => backendS3ProviderSource(provider))

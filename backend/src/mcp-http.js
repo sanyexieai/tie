@@ -9,6 +9,7 @@ import { higherRole, mcpToolAllowed, memberRole, workspaceKind } from './access.
 import { shareScopeFor } from './shares.js'
 import { notifyWorkspace } from './live.js'
 import { serializeViewWrite } from './view-write-queue.js'
+import { appendPlaybooks } from './mcp-playbooks.js'
 
 const LOCAL_FILE_TOOLS = new Set(['tie_file_ingest', 'tie_file_open_hint', 'tie_export', 'tie_import'])
 const SHARE_TOOLS = new Set([
@@ -23,7 +24,11 @@ export function mcpAccessFor(workspace, userId) {
   if (workspaceKind(workspace) === 'team') return null
   const scope = shareScopeFor(workspace.id, userId)
   if (!scope) return null
-  return { role: scope.views.reduce((best, view) => higherRole(best, view.role), null), scope }
+  // Older servers return a roots map, recent servers return individual views.
+  // Pass the original scope to the installed CLI so exclusions stay intact.
+  const roles = Array.isArray(scope.views) ? scope.views.map(view => view.role) : Object.values(scope.roots ?? {})
+  const sharedRole = roles.reduce((best, item) => higherRole(best, item), null)
+  return sharedRole ? { role: sharedRole, scope } : null
 }
 
 function toolAllowed(caller, name) {
@@ -221,12 +226,21 @@ export async function handleMcpRequest(req, res, jwtSecret) {
     if (collaborative) origin.actor = caller.userName
     const protectionCall = message.method === 'tools/call' && (message.params?.name === 'tie_page_protection' || message.params?.arguments?.password !== undefined)
     const args = ['--workspace', workspaceDir, 'mcp', ...(caller.scope ? ['--scope', JSON.stringify(caller.scope)] : [])]
-    const exchange = () => exchangeWithTie(status.cli, args, message, protectionCall ? 120000 : 20000, {
+    const extraEnv = {
       TIE_CHANGE_ORIGIN: JSON.stringify(origin),
       ...(collaborative ? { TIE_MCP_REQUIRE_EXPECTED: '1' } : {}),
-    })
+    }
+    // An independently deployed playbook CLI must never handle existing writes,
+    // authentication or shared access. Normally everything uses the main CLI.
+    const extension = !caller.scope && process.env.TIE_MCP_PLAYBOOK_CLI
+    const isLookup = message.method === 'tools/call' && message.params?.name === 'tie_playbook'
+    const exchange = () => exchangeWithTie(extension && isLookup ? extension : status.cli, args, message, protectionCall ? 120000 : 20000, extraEnv)
     const viewWrite = message.method === 'tools/call' && ['tie_view_save', 'tie_view_update_members', 'tie_view_delete'].includes(message.params?.name)
     const response = viewWrite ? await serializeViewWrite(workspace.id, message.params?.arguments?.id, exchange) : await exchange()
+    if (extension && !isLookup && !response.error && !response.result?.isError) {
+      await appendPlaybooks(message, response.result, (input, mode = 'mcp') =>
+        exchangeWithTie(extension, ['--workspace', workspaceDir, mode], input, 12000, extraEnv))
+    }
     if (viewWrite && !response.error && !response.result?.isError) notifyWorkspace(workspace.id)
     if (message.method === 'tools/list' && Array.isArray(response.result?.tools)) {
       const tools = response.result.tools.filter((tool) => !LOCAL_FILE_TOOLS.has(tool.name) && !isVaultTool(tool.name) && toolAllowed(caller, tool.name))

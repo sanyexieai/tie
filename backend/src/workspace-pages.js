@@ -98,7 +98,7 @@ function resolveWorkspaceFile(workspaceId, relative) {
   return path.join(store.workspaceDir(workspaceId), ...parts)
 }
 
-function headingTitle(markdown) {
+export function headingTitle(markdown) {
   if (isEncryptedMarkdown(markdown)) return ''
   const line = String(markdown ?? '').replace(/^\uFEFF/, '').split(/\r?\n/).find((item) => item.startsWith('# '))
   return line ? line.slice(2).trim() : ''

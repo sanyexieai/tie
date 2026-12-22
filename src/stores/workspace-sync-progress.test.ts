@@ -49,6 +49,64 @@ afterEach(() => {
 })
 
 describe('desktop backend sync progress', () => {
+  it('does not restore a delayed write or a waiting draft after switching the original login', async () => {
+    const store = setup(['local:a'])
+    const backend = useBackendStore()
+    const original: Page = { id: 'pg_saved', title: 'Old', markdown: 'original', icon: '', tags: [], parentId: null, sortKey: 0,
+      createdAt: '2026-11-25T00:00:00Z', updatedAt: '2026-11-25T00:00:00Z', deletedAt: null, storageSourceId: 'local:a', storageSourceIds: ['local:a'] }
+    store.pages = [original]
+    const pending = deferred<Page>()
+    vi.spyOn(workspaceService, 'readLatestPage').mockResolvedValue(original)
+    const save = vi.spyOn(workspaceService, 'savePage').mockImplementation(() => pending.promise)
+    const first = store.persist({ ...original, markdown: 'old login' })
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    const waiting = store.persist({ ...original, markdown: 'queued' })
+    backend.profile.user!.id = 'bob'
+    backend.profile.user!.id = 'usr_test'
+    store.pages = []
+    const observed = Promise.allSettled([first, waiting])
+    pending.resolve({ ...original, markdown: 'old login' })
+    expect((await observed).map(r => r.status)).toEqual(['rejected', 'rejected'])
+    expect(store.pages).toEqual([])
+    expect(save).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports an inaccessible linked copy without sending it to another available workspace', async () => {
+    const id = 'src_local_private_alice'
+    const store = setup([id])
+    const page: Page = { id: 'pg_local', title: 'Local', markdown: 'original', icon: '', tags: [], parentId: null, sortKey: 0,
+      createdAt: '2026-11-25T00:00:00Z', updatedAt: '2026-11-25T00:00:00Z', deletedAt: null, storageSourceId: id, storageSourceIds: [id] }
+    store.pages = [page]
+    const digest = 'a'.repeat(64)
+    vi.stubGlobal('localStorage', { getItem: (key: string) => key.startsWith('tie-link-') ? JSON.stringify({
+      version:1, pageId:'pg_copy', workspaceId:'ws_lost', audience:digest, paused:false,
+      base:{ title:digest, body:digest, lines:[], salt:'test' },
+    }) : null })
+    vi.spyOn(backendService, 'listShares').mockResolvedValue([])
+    const request = vi.fn()
+    vi.stubGlobal('fetch', request)
+    await store.syncBackendNow()
+    expect(store.publicationStates[page.id]?.message).toContain('原目标库不可用')
+    expect(store.linkedIssues).toBe(1)
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('stops before the next folder and discards a late result even after A -> B -> A', async () => {
+    const store = setup(['local:a', 'local:b'])
+    const backend = useBackendStore()
+    const pending = deferred<Report>()
+    native.invoke.mockImplementation((command) => command === 'sync_backend_workspace' ? pending.promise : Promise.resolve({}))
+    const flight = store.syncBackendNow()
+    await vi.waitFor(() => expect(native.invoke).toHaveBeenCalledWith('sync_backend_workspace', expect.any(Object)))
+    backend.profile.user!.id = 'bob'
+    backend.profile.user!.id = 'usr_test'
+    pending.resolve({ pushed: 0, pulled: 4, conflicts: ['secret'] })
+    await expect(flight).resolves.toEqual({ pushed: 0, pulled: 0, conflicts: [] })
+    expect(store.syncConflictsCount).toBe(0)
+    expect(store.backendSyncLastCompletedAt).toBeNull()
+    expect(native.invoke.mock.calls.filter(([cmd]) => cmd === 'sync_backend_workspace')).toHaveLength(1)
+  })
+
   it('keeps an idle interval check quiet and applies only reported changed pages', async () => {
     const surface = Object.assign(new EventTarget(), { __TAURI_INTERNALS__: {} })
     vi.stubGlobal('window', surface)
@@ -252,6 +310,23 @@ describe('desktop backend sync progress', () => {
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ markdown: 'edited after failed sync' }),
       { expectedUpdatedAt: pulled.updatedAt, force: false })
     expect(useBackendStore().error).toBe('附件同步失败：503')
+  })
+
+  it.each(['TIE_SCOPE', 'TIE_UNCLAIMED'])('does not mask a transfer error after pausing a directory for %s', async (reason) => {
+    const store = setup(['src_local_private_alice', 'local:a', 'local:b'])
+    native.invoke.mockImplementation((command, args: { sourceId: string }) => {
+      if (command !== 'sync_backend_workspace') return Promise.resolve({})
+      if (args.sourceId === 'local:a') return Promise.reject(`${reason}: 需要核对绑定`)
+      return Promise.reject('同步失败：连接中断')
+    })
+    await expect(store.syncBackendNow()).rejects.toBe('同步失败：连接中断')
+    const attempts = native.invoke.mock.calls.filter(([name]) => name === 'sync_backend_workspace')
+    expect(attempts.map(([, args]) => [args.sourceId, args.userId])).toEqual([
+      ['local:a', 'usr_test'], ['local:b', 'usr_test'],
+    ])
+    expect(useBackendStore().error).toBe('同步失败：连接中断')
+    expect(store.backendSyncMode).toBe('error')
+    expect(store.backendSyncLastCompletedAt).toBeNull()
   })
 
   it('keeps completed source changes if a later native source rejects', async () => {

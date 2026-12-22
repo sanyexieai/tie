@@ -122,7 +122,7 @@ function setCargoLockVersion(version) {
   const content = fs.readFileSync(filePath, 'utf8')
   fs.writeFileSync(
     filePath,
-    replaceOnce(content, /^name = "tie"\nversion = ".*"$/m, `name = "tie"\nversion = "${version}"`),
+    replaceOnce(content, /^(name = "tie"\r?\n)version = ".*"$/m, `$1version = "${version}"`),
     'utf8',
   )
 }

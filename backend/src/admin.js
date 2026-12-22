@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { assertUniqueUserIdentity, enabledAdmins, newId, nowIso, publicUser, userRole } from './accounts.js'
+import { deleteWorkspaceKnowledge } from './knowledge-catalog.js'
 import { deleteWorkspacePages, ensureWorkspaceSolution, getWorkspacePage, listWorkspacePages, saveWorkspacePage } from './workspace-pages.js'
 import { deleteMcpTokensForUser, deleteMcpTokensForWorkspace } from './mcp-tokens.js'
 import { watchWorkspace } from './live.js'
@@ -81,6 +82,7 @@ function createWorkspace(name, ownerId) {
 }
 
 function removeWorkspaceFiles(workspaceId) {
+  deleteWorkspaceKnowledge(workspaceId)
   const dir = store.workspaceDir(workspaceId)
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
 }

@@ -13,7 +13,20 @@
 | 同步进程 | 在持有本地工作区的机器上：先 `tie sync login` 或 `tie sync register`（桌面端登录会写同一份会话），再 `tie sync --backend-url http://主机:8787 --backend-workspace <该用户的工作区 id>`。`--watch` 按间隔反复对齐 | 把本地页面树和当前登录用户在这一台后台上的工作区对齐。只一边改过就推或拉；两边都改过则按较新 `updatedAt` 自动选边（相同取后台），落败方留在修改记录 / 页面历史，不要求用户手动选边 |
 | 后台进程 | `npm run backend:start`（`backend/src/server.js`） | 多租户 API，是同步的对端，也是 HTTP MCP 的宿主。它不在自己的数据目录里再起同步 |
 
-`.tie/sync.json` 只记 `engine: backend`、后台地址和工作区 id。登录会话在应用数据目录的 `backend-session.json`（桌面登录 / 退出，或 `tie sync login` / `tie sync register` / `tie sync --logout`）。同步前向后台确认当前用户，工作区不属于这个用户就拒绝。未登录不能同步。令牌和密码不写入工作区，也不写入页面。
+当前后台同步目录的 `.tie/sync.json` 记录 `engine: backend`、后台地址、`workspaceId` 和 `ownerId`。登录会话在应用数据目录的 `backend-session.json`（桌面登录 / 退出，或 `tie sync login` / `tie sync register` / `tie sync --logout`）。同步前向后台确认当前用户，工作区不属于这个用户就拒绝。未登录不能同步。令牌和密码不写入工作区，也不写入页面。
+
+## 首次绑定与旧目录
+
+- 在「设置 → 存储」中按目录核对路径、服务器、当前账号和目标个人工作区，再点「确认绑定」。CLI 使用明确指定目标的 `tie sync --backend-url … --backend-workspace …`。两端都向服务器核对本人身份和库所有者。常规后台对齐不会替用户认领目录或更换目标。
+- 旧后台目录缺少所有者标识时暂停自动读取与同步，原文件保留。请使用原服务器、账号与工作区核对。其他账号已确认的目录不能改绑。完全退出登录后，旧无主目录只保留明确选择的离线 CLI 访问，不启用后台任务。
+- 旧版离线队列未记录账号，保留在原设备，不能默认归给新登录者。新队列按服务器和账号分开，记录中还保留来源。换账号后原操作暂停，重新登录原目标后才可继续。
+- 本机知识分区独立存放。给页面加上设备维度不会改变它所在工作区的同步设置。详见[维度说明](knowledge-dimensions.md)和[共域接入](commons-knowledge/implementation.md)。
+
+### Windows 并发保存
+
+正文、讨论和变更记录通过排他创建各自的锁文件串行保存。在 Windows 上，前一个锁文件等待删除时，另一个进程尝试打开同名文件可能收到拒绝访问。行为见 [Microsoft DeleteFileW 说明](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-deletefilew)。两条 Rust 写入路径采用相同规则，只有在尚未取得锁时才重试，最多等待 5 秒。后台写讨论记录时也对 Windows 上短暂的权限错误做有限重试，持续失败仍返回原错误。不会主动清除别的进程持有的锁，也不会重放已执行的写入。
+
+出现同一错误码不能单独证明是锁竞争。若持续失败，应检查失败阶段、原目录绑定、文件权限和具体报错。不要通过删除页面、历史、队列或锁文件强制同步。
 
 ## 连接状态
 

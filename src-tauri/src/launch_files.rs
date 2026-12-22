@@ -96,7 +96,12 @@ mod tests {
             ],
             &root,
         );
-        assert_eq!(paths, vec![file.to_string_lossy().into_owned()]);
+        assert_eq!(paths.len(), 1);
+        // Windows may shorten the temporary directory to its 8.3 alias.
+        assert_eq!(
+            std::fs::canonicalize(&paths[0]).unwrap(),
+            std::fs::canonicalize(&file).unwrap()
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Original\n");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();

@@ -135,7 +135,7 @@ async function convert() {
       lockProtectedPage({ ...page, storageSourceId: sourceId })
       delete reviewState.byPage[reviewPageKey(page.id, sourceId)]
     }
-    syncQueue.removeForPage(page.id)
+    syncQueue.removeForPage(page.id, page.storageSourceId)
     if (toEncrypted) {
       cacheProtectedPage(primary, { ...primary, markdown: plaintext }, key)
       setWorkspaceEncryptionKey(page.storageSourceId, key)

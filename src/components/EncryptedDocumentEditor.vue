@@ -58,7 +58,12 @@ async function open(candidate: CryptoKey, expectedScope = scope.value, expectedG
   setWorkspaceEncryptionKey(snapshot.storageSourceId, candidate)
 }
 
+let releaseUnlock: (() => void) | undefined
 async function unlock() {
+  if (opening.value) return
+  // Defer background pulls as well as explicit editor refreshes until authorization is resolved.
+  const release = store.holdPageForProtectionChange(props.page.id)
+  releaseUnlock = release
   opening.value = true; error.value = ''
   const currentScope = scope.value
   const current = generation
@@ -71,7 +76,12 @@ async function unlock() {
       if (!disposed) remembered.value = true
     }
   } catch (reason) { if (!disposed) error.value = reason instanceof Error ? reason.message : '无法解锁页面' }
-  finally { password.value = ''; opening.value = false }
+  finally {
+    release()
+    if (releaseUnlock === release) releaseUnlock = undefined
+    password.value = ''
+    opening.value = false
+  }
 }
 
 async function forgetDevice() {
@@ -222,6 +232,7 @@ onMounted(async () => {
   finally { opening.value = false }
 })
 onBeforeUnmount(() => {
+  releaseUnlock?.()
   const flushed = editor.value?.saveNow() ?? Promise.resolve(true)
   disposed = true; generation += 1
   void flushed.finally(() => {

@@ -227,13 +227,22 @@ test('keeps protected-page images encrypted and rejects ordinary files before st
   expect(persisted.workspace).not.toContain('受保护的图片.png')
 })
 
-test('keeps live-source edits and file order when typing continues during an asynchronous upload', async ({ page }) => {
+async function holdFileReads(page: Page) {
   await page.evaluate(() => {
+    const pending = new Promise<void>((resolve) => {
+      window.addEventListener('resume-file-upload', () => resolve(), { once: true })
+    })
+    const read = File.prototype.arrayBuffer
     File.prototype.arrayBuffer = async function () {
-      await new Promise((resolve) => setTimeout(resolve, 1200))
-      return Blob.prototype.arrayBuffer.call(this)
+      await pending
+      return read.call(this)
     }
   })
+  return () => page.evaluate(() => window.dispatchEvent(new Event('resume-file-upload')))
+}
+
+test('keeps live-source edits and file order when typing continues during an asynchronous upload', async ({ page }) => {
+  const resume = await holdFileReads(page)
   await page.getByRole('button', { name: '即时源码', exact: true }).click()
   const rich = page.locator('.tiptap')
   await rich.click()
@@ -252,11 +261,40 @@ test('keeps live-source edits and file order when typing continues during an asy
   await rich.click()
   await rich.press('Control+End')
   await rich.pressSequentially('上传期间继续输入。')
+  const source = rich.locator('textarea.block-source-input')
+  await expect(source).toHaveValue('上传期间继续输入。')
+  await expect(source).toBeFocused()
+  await resume()
   const done = rich.locator('a[href^="tie://path/"]')
   await expect(done).toHaveCount(2)
   await expect(done.nth(0)).toHaveText('one.txt')
   await expect(done.nth(1)).toHaveText('two.txt')
   await expect(uploadButton).toBeEnabled()
   await expect(rich).toContainText('上传期间继续输入。')
+  await expect(done.nth(1)).toHaveAttribute('data-link-form', 'relative')
+  await expect(source).toBeFocused()
+  await page.keyboard.insertText('完成后继续。')
+  await expect(source).toHaveValue('上传期间继续输入。完成后继续。')
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate((id) => {
+    const stored = JSON.parse(localStorage.getItem('tie-demo-workspace-v1')!)
+    return stored.pages.find((item: { id: string }) => item.id === id).markdown as string
+  }, pageId)).toMatch(/原有正文。\s+\[one\.txt\]\(tie:\/\/path\/[^)]+\)\s+\[two\.txt\]\(tie:\/\/path\/[^)]+\)\s+上传期间继续输入。完成后继续。/)
   await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('finishing an upload keeps a selection in the page title', async ({ page }) => {
+  const resume = await holdFileReads(page)
+  const rich = page.locator('.tiptap')
+  await rich.press('Control+End')
+  await page.getByLabel('选择上传文件', { exact: true }).setInputFiles(firstFile)
+  await expect(rich.locator('a[href^="tie://upload/"]')).toHaveCount(1)
+  const title = page.getByRole('textbox', { name: '页面标题', exact: true })
+  await title.selectText()
+  await resume()
+  await expect(rich.locator('a[href^="tie://path/"]')).toHaveAttribute('data-link-form', 'relative')
+  await expect(title).toBeFocused()
+  await page.keyboard.insertText('替换标题')
+  await expect(title).toHaveValue('替换标题')
+  await expect(rich).toContainText('原有正文。')
 })

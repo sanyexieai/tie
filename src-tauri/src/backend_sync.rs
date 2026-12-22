@@ -12,6 +12,50 @@ fn open_workspace(app: &AppHandle, source_id: &str) -> Result<tie_storage::local
 }
 
 #[tauri::command]
+pub(crate) async fn backend_directory_bindings(
+    app: AppHandle, url: String, workspace_id: String, user_id: String,
+) -> Result<BTreeMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tie_storage::local::sync_binding::{state, State};
+        let session = tie_storage::local::backend_session::read_session_at(&app_data_dir(&app)?)?
+            .ok_or("请先登录后台")?;
+        if session.user_id != user_id || !backend_sync::same_backend_endpoint(&session.endpoint, &url) {
+            return Err("后台登录已变化，请重新选择".into());
+        }
+        let (sources, _) = crate::common::settings::registered_sources(&app)?;
+        let mut result = BTreeMap::new();
+        for source in sources {
+            if source.temporary || tie_storage::local::private_workspace::private_id(&source.id) { continue; }
+            let status = match state(Path::new(&source.path), Some(&session), Some(&workspace_id)) {
+                Ok(State::Unbound) => "unbound",
+                Ok(State::Legacy) => "legacy",
+                Ok(State::Bound) => "bound",
+                Ok(State::Git) => "git",
+                _ => "paused",
+            };
+            result.insert(source.id, status.to_owned());
+        }
+        Ok(result)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn confirm_backend_binding(
+    app: AppHandle, source_id: String, url: String, workspace_id: String, user_id: String, expected_path: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (sources, _) = crate::common::settings::registered_sources(&app)?;
+        let source = sources.iter().find(|item| item.id == source_id && item.path == expected_path)
+            .ok_or("工作区路径已变化，请重新核对")?;
+        if source.temporary || tie_storage::local::private_workspace::private_id(&source.id) {
+            return Err("该目录仅在本机使用".into());
+        }
+        let ws = tie_storage::local::LocalWorkspace::open(Path::new(&source.path), Some(&source_id))?;
+        backend_sync::confirm_binding_at(&ws, &url, &workspace_id, &user_id, &app_data_dir(&app)?)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn backend_sync_cursor(app: AppHandle, source_id: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let ws = open_workspace(&app, &source_id)?;
@@ -27,9 +71,15 @@ pub(crate) async fn sync_backend_workspace(
     source_id: String,
     url: String,
     workspace_id: String,
+    user_id: String,
     view_page_versions: Option<BTreeMap<String, String>>,
 ) -> Result<BackendSyncReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let dir = app_data_dir(&app)?;
+        let session = tie_storage::local::backend_session::read_session_at(&dir)?.ok_or("请先登录后台")?;
+        if session.user_id != user_id || !backend_sync::same_backend_endpoint(&session.endpoint, &url) {
+            return Err("TIE_SCOPE: 后台登录已变化".into());
+        }
         let ws = open_workspace(&app, &source_id)?;
         let mut last_emit = None;
         let aligned = backend_sync::align_with_progress_at(&ws, &url, &workspace_id, &app_data_dir(&app)?, |progress| {

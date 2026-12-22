@@ -58,6 +58,13 @@ class ClientReleaseTest(unittest.TestCase):
         after = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         self.assertEqual(before, after)
 
+    def test_windows_can_preview_both_platforms_but_cannot_build_linux(self):
+        with patch.object(release.sys, "platform", "win32"):
+            preview = release.publish(release.parser().parse_args(["--dry-run"]), root=self.root)
+            self.assertEqual(preview["platforms"], ["linux", "windows"])
+            with self.assertRaisesRegex(ValueError, "Linux"):
+                release.publish(release.parser().parse_args(["--build-only"]), root=self.root)
+
     def test_source_and_lock_versions_must_agree(self):
         (self.root / "backend/package-lock.json").write_text('{"version":"1.2.2", "packages":{"":{"version":"1.2.2"}}}')
         with self.assertRaisesRegex(ValueError, "package-lock.json"):
@@ -109,9 +116,12 @@ class ClientReleaseTest(unittest.TestCase):
         self.assertEqual(release.source_version(self.root), "1.2.3")
         subprocess.run(["node", str(script), "--prepare-only", "patch"], check=True, capture_output=True)
         self.assertEqual(release.source_version(self.root), "1.2.4")
+        lock = self.root / "src-tauri/Cargo.lock"
+        lock.write_bytes(b'[[package]]\r\nname = "tie"\r\nversion = "1.2.3"\r\n')
         (self.root / "backend/package.json").write_text('{"version":"1.0.0"}')
         subprocess.run(["node", str(script), "--prepare-only", "1.2.4"], check=True, capture_output=True)
         self.assertEqual(release.source_version(self.root), "1.2.4")
+        self.assertEqual(lock.read_bytes(), b'[[package]]\r\nname = "tie"\r\nversion = "1.2.4"\r\n')
         self.assertFalse((self.root / ".git").exists())
 
 

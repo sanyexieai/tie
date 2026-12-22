@@ -1067,7 +1067,11 @@ pub(crate) fn remove_storage_source(
         return load_workspace_snapshot(&app);
     }
     let existing_settings = load_settings(&app)?;
-    let (mut sources, _) = workspace_sources(&app)?;
+    if !workspace_sources(&app)?.0.iter().any(|s| s.id == source_id) {
+        return Err("请先核对目录所属账号和服务器".into());
+    }
+    let (mut sources, _) = crate::common::settings::registered_sources(&app)?;
+    sources.retain(|s| !tie_storage::local::private_workspace::private_id(&s.id));
     if sources.len() <= 1 {
         return Err("至少需要保留一个存储源".to_owned());
     }
@@ -1120,7 +1124,10 @@ pub(crate) fn rename_storage_source(
         return load_workspace_snapshot(&app);
     }
     let existing_settings = load_settings(&app)?;
-    let (mut sources, _) = workspace_sources(&app)?;
+    if !workspace_sources(&app)?.0.iter().any(|s| s.id == source_id) {
+        return Err("请先核对目录所属账号和服务器".into());
+    }
+    let (mut sources, _) = crate::common::settings::registered_sources(&app)?;
     let source = sources
         .iter_mut()
         .find(|source| source.id == source_id)

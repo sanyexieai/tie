@@ -22,8 +22,8 @@ pub fn source_root(sources: &[StorageSource], storage_source_id: &str) -> Result
     Ok(PathBuf::from(&source.path))
 }
 
-struct PageLock(PathBuf);
-impl Drop for PageLock {
+struct WriteLock(PathBuf);
+impl Drop for WriteLock {
     fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
@@ -31,16 +31,35 @@ pub(crate) fn with_page_lock<T>(root: &Path, page_id: &str, run: impl FnOnce() -
     validate_history_component(page_id, "页面 ID")?;
     let directory = root.join(".tie/page-locks");
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let path = directory.join(format!("{page_id}.lock"));
+    with_write_lock(directory.join(format!("{page_id}.lock")), "页面", run)
+}
+
+// A lock file marked for deletion can still exist on Windows until the last
+// handle closes. Only retry the exclusive create. Never remove someone else's
+// lock and never retry a partially executed write.
+fn lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || (cfg!(windows) && error.raw_os_error() == Some(5))
+}
+
+pub(crate) fn with_write_lock<T>(path: PathBuf, operation: &str, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let started = std::time::Instant::now();
     let _lock = loop {
         match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
-            Ok(_) => break PageLock(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && started.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(error) => return Err(format!("页面正忙或无法写入：{error}")),
+            Ok(_) => break WriteLock(path),
+            Err(error) if lock_contended(&error) && started.elapsed() < std::time::Duration::from_secs(5) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(error) => return Err(format!("{operation}正忙或无法写入：{error}")),
         }
     };
     run()
+}
+
+/// Serialize the existence check and creation of a playbook across MCP processes.
+/// Actual page writes still take their normal, independent per-page locks.
+pub fn with_playbook_lock<T>(root: &Path, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_page_lock(root, "playbook-capture", run)
 }
 
 /// Write a page into a single workspace root (shared by Tauri multi-source and CLI).
@@ -130,6 +149,11 @@ pub fn save_page(
 ) -> Result<Page, String> {
     let page = normalize_page_sources(page);
     let write_id = write_source_id.unwrap_or(page.storage_source_id.as_str());
+    if crate::private_workspace::private_id(write_id) || page.storage_source_ids.iter().any(|s|crate::private_workspace::private_id(s)) {
+        if page.storage_source_id != write_id || page.storage_source_ids.iter().any(|s|s != write_id) {
+            return Err("本机知识不能同时绑定其他工作区".into());
+        }
+    }
     let source = sources
         .iter()
         .find(|source| source.id == write_id)
@@ -310,6 +334,15 @@ pub fn read_file_page_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_and_review_lock_retry_only_contention_or_windows_delete_pending() {
+        use std::io::{Error, ErrorKind};
+        assert!(lock_contended(&Error::from(ErrorKind::AlreadyExists)));
+        assert_eq!(lock_contended(&Error::from_raw_os_error(5)), cfg!(windows));
+        assert!(!lock_contended(&Error::from(ErrorKind::NotFound)));
+        assert!(!lock_contended(&Error::from(ErrorKind::InvalidInput)));
+    }
     use std::env;
 
     fn sample(id: &str, title: &str) -> Page {

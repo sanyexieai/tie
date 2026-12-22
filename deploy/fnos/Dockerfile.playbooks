@@ -1,0 +1,9 @@
+# Build on the installed backend, retaining its original CLI, UI and API.
+# The build context contains the files below and a Bookworm-built tie-cli.
+ARG BASE_IMAGE=tie-backend:latest
+FROM ${BASE_IMAGE}
+ARG ORIGINAL_MCP_SHA256
+RUN echo "$ORIGINAL_MCP_SHA256  /app/backend/src/mcp-http.js" | sha256sum -c -
+COPY --chmod=0755 tie-cli /usr/local/libexec/tie-playbooks
+COPY backend/src/mcp-http.js backend/src/mcp-playbooks.js /app/backend/src/
+ENV TIE_MCP_PLAYBOOK_CLI=/usr/local/libexec/tie-playbooks

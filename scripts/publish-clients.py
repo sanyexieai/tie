@@ -168,7 +168,7 @@ def publish(args: argparse.Namespace, *, root: Path = ROOT) -> dict:
     if args.artifacts and not args.skip_build:
         raise ValueError("--artifacts 必须与 --skip-build 一起使用")
     platforms = list(DESKTOP) if args.platform == "all" else [args.platform]
-    if not args.skip_build and (sys.platform not in ("linux", "win32") or (sys.platform == "win32" and "linux" in platforms)):
+    if not args.dry_run and not args.skip_build and (sys.platform not in ("linux", "win32") or (sys.platform == "win32" and "linux" in platforms)):
         raise ValueError("双端构建请使用 Linux；Windows 本机使用 --platform windows")
     print(f"Tie {version}: {', '.join(platforms)}；{'仅构建验收' if args.build_only else '验收后发布 PackHub'}", flush=True)
     if args.dry_run:

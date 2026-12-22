@@ -186,6 +186,8 @@ mod tests {
         let server = thread::spawn(move || {
             while !stopping.load(Ordering::Relaxed) {
                 let Ok((mut stream, _)) = listener.accept() else { thread::sleep(Duration::from_millis(2)); continue; };
+                // Windows inherits the listener's nonblocking mode. Read the request with a timeout.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut first = String::new(); reader.read_line(&mut first).unwrap();

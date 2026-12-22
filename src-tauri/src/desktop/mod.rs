@@ -98,10 +98,16 @@ pub(crate) fn ensure_local_source_at(
     if !root.is_dir() {
         return Err("工作区路径不是目录".to_owned());
     }
+    let session = tie_storage::local::backend_session::read_session_at(&crate::common::app_data_dir(app)?)?;
+    if !tie_storage::local::sync_binding::visible(&root, session.as_ref()) {
+        return Err("工作区归属未核实，请在存储设置里核对后再打开".into());
+    }
+    tie_storage::local::private_workspace::ensure_sync_allowed(&root)?;
     fs::create_dir_all(root.join("pages")).map_err(|error| error.to_string())?;
 
     let existing_settings = load_settings(app)?;
-    let (mut sources, _) = workspace_sources(app)?;
+    // Preserve registrations belonging to signed-out accounts when adding a folder.
+    let (mut sources, _) = crate::common::settings::registered_sources(app)?;
     if let Some(existing) = sources
         .iter()
         .find(|source| tie_storage::fs_path::paths_equal(Path::new(&source.path), &root))
@@ -201,6 +207,10 @@ pub(crate) fn transfer_page_storage(
     page: Page,
     target_source_id: String,
 ) -> Result<Page, String> {
+    if tie_storage::local::private_workspace::private_id(&page.storage_source_id)
+        || tie_storage::local::private_workspace::private_id(&target_source_id) {
+        return Err("本机知识不能与其他工作区建立副本".into());
+    }
     if page.storage_source_id == target_source_id {
         return Ok(page);
     }

@@ -160,7 +160,9 @@ export async function listPageReviews(page: Page): Promise<ReviewFile> {
   const key = reviewPageKey(page.id, page.storageSourceId)
   const context = authorization(storedPage(page.id, page.storageSourceId, page)!, key)
   if (isBackendSourceId(page.storageSourceId) && !useBackendStore().connected) throw new Error('请先登录服务器')
-  return remember(page, await readPageReviewStorage(page), false, key, context)
+  // A completed public read belongs to its original account cache. Never show it to another account.
+  const result = await remember(page, await readPageReviewStorage(page), false, key, context)
+  return key === reviewPageKey(page.id, page.storageSourceId) ? result : { entries: [] }
 }
 
 /** Storage transfers copy the original payload, including opinions on locked pages. */
@@ -169,7 +171,8 @@ export async function readPageReviewStorage(page: Page): Promise<ReviewFile> {
   if (isBackendSourceId(page.storageSourceId)) {
     const profile = currentBackendProfile()
     if (!profile.accessToken) throw new Error('请先连接自定义后台')
-    file = await backendService.listPageReviews(profile, parseBackendWorkspaceId(page.storageSourceId), page.id)
+    const owner = { ...profile, user: profile.user && { ...profile.user } }
+    file = await backendService.listPageReviews(owner, parseBackendWorkspaceId(page.storageSourceId), page.id)
   } else file = desktop() ? await invoke<ReviewFile>('list_page_reviews', { sourceId: page.storageSourceId, pageId: page.id }) : { entries: [] }
   if (protectedPage(page)) assertProtectedReviewEntries(file.entries)
   return file

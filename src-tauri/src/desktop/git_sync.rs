@@ -112,6 +112,14 @@ fn probe_git(path: &Path) -> Option<String> {
 }
 
 fn resolve_git(app: &AppHandle) -> Option<(PathBuf, &'static str, String)> {
+    let result = detect_git(app);
+    if let Ok(dir) = app_data_dir(app) {
+        let _ = tie_storage::local::backend_session::record_git_probe(&dir, result.is_some());
+    }
+    result
+}
+
+fn detect_git(app: &AppHandle) -> Option<(PathBuf, &'static str, String)> {
     if let Ok(override_path) = std::env::var("TIE_GIT") {
         let path = PathBuf::from(override_path.trim());
         if let Some(version) = probe_git(&path) {

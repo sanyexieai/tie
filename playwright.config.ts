@@ -13,7 +13,7 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      use: { ...devices['Desktop Chrome'], ...(process.env.TIE_TEST_CHROME === '1' ? { channel: 'chrome' } : {}) },
     },
   ],
   webServer: {

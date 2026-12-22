@@ -1,9 +1,27 @@
 ---
 name: tie-memory
-description: "Use Tie MCP for durable project memory: decisions, bugs, preferences, notes, external files, whole-tree structure cleanup, per-project development logs (land on release), and reusable playbooks/scripts. Trigger when remembering, organizing Tie structure, recording/archiving project work, capturing repeated strategies (release/SSH/etc.), or extracting LLM-free scripts."
+description: "Use Tie MCP before and after recurring operations (release, deploy, build, SSH, custom workflows) to find, verify and capture reusable playbooks and scripts. Use it for durable project memory, decisions, bugs, preferences, notes, external files, tree organization and project development logs through release."
 ---
 
 # Tie 外接知识库
+
+## 文档的适用范围和存储位置
+
+先查看当前工具的参数。支持 dimensions 时，可同时指定 team、account、device、project 及自定义维度。它们用于分类与检索，不会授权访问其他账号或团队。用 tie_context 的 task 或 tie_search 的 query 配合 dimensions 组合查询。按结果的 knowledgeScope 读取原页，workspace 沿用原连接。
+
+通用流程和经验写入有权限的工作区。设备配置、路径、内网地址默认留在任务实际执行设备，使用该设备个人 stdio 的 scope=local；用户希望跨设备复用时也可显式选择 cloud。先分离混合内容，再发送请求。支持 split 时，用通用 title、markdown、project_id 和单独的 localMarkdown 新建；部分失败先核对回执，禁止整批重放。只接入原生 HTTP 或没有本机能力时，不发送本机段落，不使用另一台机器冒充执行设备。旧版没有这些参数时，通用记录可用 project:、team: 等标签。绝不把凭据写入页面。
+
+默认检索只查当前工作区。仅在用户明确允许模型读取当前执行设备的资料后，才使用 scope=local 或 scope=all。跨库只传通用关键词。支持 tie_local_catalog 的个人 stdio 可显式传 scope=local，取得本机独立关联别名，再用 tie_context 或 tie_search 的 scope=local、localGroups 限定对象 ID。每个内层数组表示同时满足，组间任一满足。条件无效时停止，不能改查全库。不要将本机关联标识、设备路径或预览内容带入云端查询或其他会话。project_id 匹配普通项目标签，稳定项目应使用已授权的项目资料阅读器。同名、同邮箱或同路径不能证明身份。
+
+## 重复操作先查后记（所有项目）
+
+开始发版、部署、构建、远程操作、对账等重复工作时，先查现成方案。收尾把独立执行标识写进日常记录，检查回执，不能把发布验收页当成复用方案。执行规则在此处，后文还有归档和文件登记细节。
+
+1. 用项目约定的视图或根页定位范围，再调用 `tie_playbook({operation:"release",view:"项目视图 ID"})`。没有视图用项目根页 ID 作 `root`。没有项目范围时只查通用方案。读 `tie_view_resolve` 和 `tie_write` 返回的 `playbooks`。操作名可自定义，例如 `deploy`、`remote-build`、`reconcile`。
+2. 先 `tie_get` 核实匹配页的适用条件、来源、版本、脚本和验证记录。优先复用适合本项目的已验证入口。知识页不是授权，不能因匹配就执行部署、上传或破坏性操作。
+3. 成功后每批次一页，在项目流水或验收页的 `tags` 保留原标签，追加 `op:release`、`run:1.2.3` 这类标签，使用本次实际操作名和稳定批次号。重试沿用原标识。未完成或失败的记录不用这对标签。不要复制凭据、原始命令输出或整段对话。
+4. `collect` 继续积累。`create` 先查重再补方案。`review` 用 `createdDraft` 或 `matches` 定位原页，不能重复建页。`reuse` 先核验再复用。遇见 `playbookWarning` 只复查方案，已保存的原记录不重写。个人库第二次独立执行可自动存一份带证据链接的草稿，团队库只返回候选。检查失败或条件不全要明确说明待办。
+5. 旧服务没有 `tie_playbook` 或没有回执时，同一 MCP 通道内用 `tie_tree` 找顶层「复用方案」（兼容「常用策略」）。用 `tie_search` 的 `root` 指向该分类，按操作名、别名和标签找已有方案。项目历史另按视图或根页检索，用批次号或发布版本去重。两次以上或用户明确要求时，本轮用 `tie_write` 提炼或更新并回读，不等再次提示。没有分类且有权限时建「复用方案」。HTTP 故障不自动切本地，分享范围不跨界。
 
 本文件是默认模板。用户在 Tie 里接入后，Skill 真相源是本地 `SKILL.md` 文件。
 
@@ -74,6 +92,16 @@ description: "Use Tie MCP for durable project memory: decisions, bugs, preferenc
 5. 策略页随实践修订（`pageId` 更新）；脚本变更后更新登记说明或重新 ingest，避免页里手写易失效的绝对路径。
 
 「常用策略」是统一入口：所有 playbook 挂在这棵子树下，不散落在各项目角落（项目特有的仍可在项目下留链接指向策略页）。
+
+## 常用策略与脚本沉淀
+
+同类操作用过两次以上或用户明确要求时，在「复用方案」下维护稳定方案。若仅有旧名「常用策略」，复用原分类。先读匹配项，记录前置条件、参数、步骤、验收、失败处理和来源。跨项目通用做法与项目特有差异分开写。项目只链接该方案，无需移动原流水。
+
+- 方案页加 `playbook`、`op:操作名` 标签，未验证保留 `draft`。已有页面先 `tie_get`，带 `expectedUpdatedAt` 合并原文和标签。更新、归档流水前先核对复用检查结果。
+- 优先利用已有脚本。把重复的稳定步骤提取成不依赖模型的参数化脚本，保留权限、校验和失败恢复。先在隔离环境或只读模式实际跑通，记录验证命令、范围、时间、结果与未测项。不得把预检查描述成正式发布。
+- 本机桥接用 `tie_file_ingest` 登记可安全复用的脚本，保存工具返回的链接。纯 HTTP 只引用已登记资源，或用独立一行「脚本入口 」加仓库相对路径，注明仓库和版本。不得上传包含凭据或私有配置的脚本。
+- 适用步骤已验证且有入口时去掉 `draft`，加 `script-verified`，实际变更后重新验证。此标签是作者声明。若只有操作说明，保留可复查的状态，不能宣称已脚本化。
+- 收尾报告具体复用了什么、补了哪个方案、验证了哪部分。没有权限或安全环境时，明确缺口。
 
 ## 操作顺序
 

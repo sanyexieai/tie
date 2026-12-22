@@ -13,6 +13,7 @@ export const sourceStatusStore = {
   get(sourceId: string): SourceRuntimeStatus {
     return statuses.get(sourceId) ?? defaultSourceStatus(sourceId)
   },
+  clear() { statuses.clear() },
   getAll(): SourceRuntimeStatus[] {
     return [...statuses.values()]
   },

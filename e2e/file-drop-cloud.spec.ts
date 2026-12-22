@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const pageId = 'pg_file_drop_cloud'
 const pageTitle = '原生拖入文件验收'
+type NativeRead = { path: string; offset?: number; length?: number }
 type Backend = { url: string; data: string; workspaceId: string; profile: Record<string, unknown> }
 
 const test = base.extend<{ backend: Backend }>({
@@ -71,9 +72,8 @@ test('uploads URI-only native drops as real file bytes and downloads them in an 
   ]
   const nativePaths = uploads.map((file) => path.join(nativeRoot, file.name))
   uploads.forEach((file, index) => fs.writeFileSync(nativePaths[index]!, file.bytes))
-  const nativeCalls: string[] = []
-  await page.exposeFunction('__readDroppedNativeFixture', (command: string, args: { path: string }) => {
-    nativeCalls.push(command)
+  const reads: NativeRead[] = []
+  await page.exposeFunction('__readDroppedNativeFixture', (command: string, args: NativeRead) => {
     if (command === 'get_change_origin') return {
       clientId: 'tie-desktop', clientName: 'Tie 桌面', clientVersion: 'test', deviceId: 'dev_drop_fixture',
       deviceName: 'File drop fixture', platform: 'linux', actor: 'File Drop Owner',
@@ -83,15 +83,23 @@ test('uploads URI-only native drops as real file bytes and downloads them in an 
       const stat = fs.statSync(args.path)
       return { exists: true, isDirectory: stat.isDirectory(), size: stat.size }
     }
-    if (command === 'read_native_file_bytes') return [...fs.readFileSync(args.path)]
+    if (command === 'read_native_file_range') {
+      const { offset = -1, length = -1 } = args
+      const bytes = fs.readFileSync(args.path)
+      expect(Number.isSafeInteger(offset) && offset >= 0).toBe(true)
+      expect(Number.isSafeInteger(length) && length > 0 && length <= 8 * 1024 * 1024).toBe(true)
+      expect(offset + length).toBeLessThanOrEqual(bytes.length)
+      reads.push(args)
+      return [...bytes.subarray(offset, offset + length)]
+    }
     throw new Error(`Unexpected native upload command: ${command}`)
   })
   // Only the IPC boundary is simulated. It reads real files, while upload,
   // metadata, persistence and subsequent download use the actual backend.
   await page.evaluate(() => {
     const fixture = window as unknown as {
-      __readDroppedNativeFixture: (command: string, args: { path: string }) => Promise<unknown>
-      __TAURI_INTERNALS__: { invoke: (command: string, args: { path: string }) => Promise<unknown> }
+      __readDroppedNativeFixture: (command: string, args: NativeRead) => Promise<unknown>
+      __TAURI_INTERNALS__: { invoke: (command: string, args: NativeRead) => Promise<unknown> }
     }
     fixture.__TAURI_INTERNALS__ = { invoke: (command, args) => fixture.__readDroppedNativeFixture(command, args) }
   })
@@ -133,7 +141,9 @@ test('uploads URI-only native drops as real file bytes and downloads them in an 
     expect(downloaded.status).toBe(200)
     expect(Buffer.from(await downloaded.arrayBuffer())).toEqual(file.bytes)
   }
-  expect(nativeCalls.filter((command) => command === 'read_native_file_bytes')).toHaveLength(uploads.length)
+  expect(reads).toEqual(uploads.map((file, index) => ({
+    path: nativePaths[index], offset: 0, length: file.bytes.length,
+  })))
   await page.keyboard.press('Control+s')
   await expect.poll(async () => {
     const saved = await (await fetch(`${backend.url}/api/v1/workspaces/${backend.workspaceId}/pages/${pageId}`, { headers })).json()

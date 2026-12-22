@@ -16,7 +16,8 @@ pub fn load_file_workspace(
     let settings = load(data_dir)?;
     let default_root = default_workspace_root(data_dir);
     let (mut sources, is_default_source) = workspace_sources(&settings, &default_root);
-    if is_default_source {
+    let session = crate::backend_session::read_session_at(data_dir)?;
+    if is_default_source && crate::sync_binding::visible(std::path::Path::new(&sources[0].path), session.as_ref()) {
         let root = PathBuf::from(&sources[0].path);
         fs::create_dir_all(root.join("pages")).map_err(|error| error.to_string())?;
         ensure_demo(&root, &sources[0].id)?;
@@ -24,6 +25,22 @@ pub fn load_file_workspace(
     let mut pages = Vec::new();
     for source in &mut sources {
         let root = PathBuf::from(&source.path);
+        use crate::sync_binding::{state, State};
+        match state(&root, session.as_ref(), None) {
+            Ok(State::Unbound | State::Bound | State::Git) => {}
+            Ok(State::Legacy) => {
+                source.available = false;
+                continue;
+            }
+            _ => {
+                // Keep the original registration on disk. A different login must not learn
+                // the folder label or path from settings, search or page metadata.
+                source.available = false;
+                source.name = "其他账号或待核验的目录".into();
+                source.path.clear();
+                continue;
+            }
+        }
         let pages_dir = root.join("pages");
         if fs::create_dir_all(&pages_dir).is_err() {
             source.available = false;
@@ -126,6 +143,7 @@ pub fn register_storage_source(
     if !root.is_dir() {
         return Err("所选路径不是目录".to_owned());
     }
+    crate::private_workspace::ensure_sync_allowed(&root)?;
     if !matches!(kind.as_str(), "local" | "smb") {
         return Err("不支持的存储源类型".to_owned());
     }

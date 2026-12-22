@@ -633,6 +633,7 @@ fn collect_skill_workspaces(app: &AppHandle) -> Vec<PathBuf> {
 
     if let Ok((sources, _)) = crate::common::workspace_sources(app) {
         for source in sources {
+            if tie_storage::local::private_workspace::private_id(&source.id) { continue; }
             if source.kind == "local" || source.kind == "smb" {
                 push(PathBuf::from(source.path));
             }
@@ -1745,6 +1746,7 @@ mod tests {
             let handle = thread::spawn(move || {
                 while !stopping.load(Ordering::Relaxed) {
                     let Ok((mut stream, _)) = listener.accept() else { thread::sleep(Duration::from_millis(2)); continue; };
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                     let mut reader = BufReader::new(&mut stream);
                     let mut first = String::new(); reader.read_line(&mut first).unwrap();

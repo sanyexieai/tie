@@ -270,6 +270,9 @@ enum Commands {
         #[arg(long)]
         scope: Option<String>,
     },
+    /// Process a successful HTTP write from an independently versioned CLI.
+    #[command(hide = true)]
+    PlaybookReceipt,
     /// Align this local workspace with the bound Tie backend.
     Sync {
         /// Keep running and align with the backend on an interval
@@ -402,6 +405,7 @@ fn run() -> Result<(), String> {
                 .ok_or("请通过 --workspace 或 TIE_WORKSPACE 指定工作区根目录或 .tie 解决方案")?;
             let ws = LocalWorkspace::open_entry(&root, source_id.as_deref())?;
             match other {
+                Commands::PlaybookReceipt => mcp::playbook_receipt(&ws),
                 Commands::Pack { out } => print_json(&pack_tiez(ws.root(), &out)?),
                 Commands::Solution { action } => match action {
                     SolutionCmd::Write { name } => {

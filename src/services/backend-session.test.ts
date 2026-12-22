@@ -46,6 +46,27 @@ describe('native backend login sessions', () => {
     expect(native.invoke).toHaveBeenLastCalledWith('clear_backend_session')
   })
 
+  it('does not replace a profile with a session from a different owner or endpoint', async () => {
+    for (const changed of [{ userId: 'second' }, { endpoint: 'https://elsewhere.test' }]) {
+      const current = structuredClone(profile)
+      native.invoke.mockResolvedValue({ ...stored, ...changed, accessToken: 'other' })
+      await expect(backendService.refresh(current, true)).rejects.toMatchObject({ status: 409 })
+      expect(current).toEqual(profile)
+    }
+  })
+
+  it('rejects a refresh that finishes after logout even for the original identity', async () => {
+    let release!: (value: unknown) => void
+    native.invoke.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    const current = structuredClone(profile)
+    const refresh = backendService.refresh(current, true)
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    backendService.clearProfile(stored.endpoint)
+    release({ ...stored, accessToken: 'old' })
+    await expect(refresh).rejects.toMatchObject({ status: 409 })
+    expect(current).toEqual(profile)
+  })
+
   it('uses the persisted native refresh and replaces both rotated tokens in the active profile', async () => {
     native.invoke.mockResolvedValue({ ...stored, accessToken: 'rotated-access', refreshToken: 'rotated-refresh' })
     const current = structuredClone(profile)

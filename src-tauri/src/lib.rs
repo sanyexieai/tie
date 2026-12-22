@@ -204,6 +204,8 @@ pub fn run() {
             backend_session::refresh_backend_session,
             backend_session::save_backend_session,
             backend_session::clear_backend_session,
+            backend_sync::backend_directory_bindings,
+            backend_sync::confirm_backend_binding,
             backend_sync::backend_sync_cursor,
             backend_sync::sync_backend_workspace,
             backend_sync::resolve_backend_sync_conflict,
@@ -215,6 +217,10 @@ pub fn run() {
             desktop::backend_sync::merge_page_reviews,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             desktop::backend_sync::resolve_page_opinion,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            common::settings::read_private_relations,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            common::settings::save_private_relations,
             common::settings::get_device_identity,
             common::settings::get_change_origin,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

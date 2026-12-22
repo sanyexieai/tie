@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>项目资料 · Tie × 共域设计演示</title>
+<style>
+:root{--paper:#f5f6f3;--ink:#192f32;--muted:#54696e;--line:#dbe3e0;--primary:#11695e;--lt:#e0f2ea;--orange:#8a4807;--ol:#fff2df;--blue:#355493;--danger:#a43232;--pad:clamp(16px,3.2vw,40px)}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.66 system-ui,"Microsoft YaHei","PingFang SC",sans-serif;background:var(--paper);color:var(--ink)}
+button,select{font:inherit;color:inherit;cursor:pointer;border:1px solid var(--line);border-radius:10px;background:white;min-height:42px;padding:7px 14px;text-align:center}
+button{font-weight:600}button:hover:not(:disabled){border-color:var(--primary);color:var(--primary)}button:disabled,select:disabled{cursor:default;opacity:.56}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #4c89cb;outline-offset:3px}
+input{accent-color:var(--primary);width:18px;height:18px;margin:3px 0;flex:none}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(23px,3.3vw,34px);line-height:1.35;letter-spacing:-.03em}h2{font-size:19px}h3{font-size:16px}
+small,.note{font-size:13px;color:var(--muted);font-weight:400}
+strong{font-weight:650}
+.wrap{max-width:1180px;margin:0 auto;padding:0 var(--pad)}
+.top{background:#fff;border-bottom:1px solid var(--line)}
+.row,.brand,.tabs,.chips,.actions,.flex{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row{justify-content:space-between}
+.brand{font-size:19px;font-weight:720;gap:9px}
+.brand em{font-size:15px;font-style:normal;color:#7f908c}
+.logo{width:31px;height:31px;border-radius:10px;background:var(--primary);color:white;display:inline-grid;place-items:center;font:bold 20px/1 system-ui}
+.top .row{min-height:68px}
+.textbtn{font-size:14px;color:var(--muted);background:none;border:0;min-height:38px;padding:6px 9px}
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;background:#edf1ef;padding:3px 9px;border-radius:6px;font-weight:550;color:#42585b}
+.on,.tag.on{color:var(--primary);background:var(--lt)}
+.cool{color:var(--blue);background:#ebf0ff}
+.bad{color:var(--orange);background:var(--ol)}
+.stop{background:#fcebea;color:var(--danger)}
+.hero{padding-top:27px;padding-bottom:19px;display:grid;gap:7px}
+.hero p{color:var(--muted)}
+.tabs{gap:6px;border-bottom:1px solid #c7d5d1;margin-bottom:21px;flex-wrap:nowrap}
+.tabs button{background:none;border:0;border-radius:0;position:relative;padding:12px 18px;font-size:16px;color:var(--muted);white-space:nowrap}
+.tabs button[aria-pressed=true]{color:var(--primary)}.tabs button[aria-pressed=true]:after{content:"";height:3px;border-radius:6px;position:absolute;bottom:-1px;left:5px;right:5px;background:var(--primary)}
+.tabs small{margin-right:6px;font-size:12px;color:inherit;font-variant-numeric:tabular-nums}
+.layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:20px;align-items:start}
+.panel{background:white;border:1px solid var(--line);border-radius:17px;box-shadow:0 3px 5px #193b3510;padding:21px;min-width:0}
+.side{display:grid;gap:6px;padding:15px}
+.side h2{font-size:14px;padding:3px 7px 5px;color:var(--muted);font-weight:600}
+.side button{text-align:left;padding:11px 12px;border:1px solid transparent;line-height:1.5}
+.side button small{display:block;margin-top:4px}
+.side button[aria-pressed=true]{background:#eaf6f0;color:var(--primary);border-color:#bcded2}
+.side .note{padding:12px 8px 2px;border-top:1px solid var(--line);margin-top:6px}
+.stack{display:grid;gap:14px;min-width:0}
+.frame{background:#173e3e;color:white;padding:20px 22px;border-radius:17px;min-width:0}
+.frame p{font-size:18px;font-weight:600;line-height:1.6;padding-bottom:14px}
+.frame small{color:#c0dcd6}
+.steps{display:grid;grid-template-columns:1fr auto 1fr auto 1fr;gap:14px;align-items:center}
+.steps div{display:grid;gap:2px}.steps b{font-size:15px;font-weight:600}
+.arrow{color:#84b5a8;font-size:20px}
+.steps .offline{color:#ffd295}
+.hint{padding:13px 16px;border-radius:11px;line-height:1.65;font-size:14px;overflow-wrap:anywhere}
+.hint strong{display:block;margin-bottom:4px}
+.box{border:1px solid var(--line);border-radius:12px;display:grid;gap:8px;padding:15px;background:white}
+label.box{cursor:pointer}label.box:has(input:checked){border-color:#66a99b;background:#f7fcfa}
+.box p{font-size:14px;color:#374e52;overflow-wrap:anywhere}
+.box .flex{align-items:flex-start;flex-wrap:nowrap}
+.divider{border-top:1px solid var(--line);padding-top:14px}
+.primary,.primary:hover:not(:disabled){color:white;background:var(--primary);border-color:var(--primary)}.primary:hover:not(:disabled){background:#09594f;color:white}
+.actions{justify-content:space-between}
+.actions .note{flex:1;min-width:156px}
+.filters{display:grid;gap:8px}
+.filter{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.filter b{min-width:44px;font-size:14px}
+.chip{font-size:14px;font-weight:500;background:#f5f7f6;border:1px solid transparent;padding:5px 12px;min-height:36px}
+.chip[aria-pressed=true]{background:var(--lt);border-color:#94c8b6;color:var(--primary);font-weight:650}
+.docgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.control{display:grid;gap:6px;font-size:14px;font-weight:600}
+select{width:100%;font-size:14px;min-width:0;text-align:left}
+.offer{font-size:14px;background:#f4f7f6;border-radius:8px;display:flex;align-items:flex-start;padding:10px 12px;gap:8px}
+code{font-size:14px;overflow-wrap:anywhere;font-family:Consolas,monospace}
+summary{cursor:pointer;color:var(--primary);font-size:14px;font-weight:600}
+details div{padding-top:8px;font-size:14px;color:var(--muted)}
+footer{padding:24px 0 32px;font-size:13px;color:var(--muted)}
+#content{min-height:350px}.compact{display:none}
+@media(max-width:800px){
+.layout{grid-template-columns:1fr;gap:14px}.side{display:none}.compact{display:grid;gap:5px}.compact select{font-size:16px}
+.tabs{margin-bottom:14px}.panel{padding:17px}.hero{padding:20px 0 10px}
+}
+@media(max-width:540px){
+body{font-size:14px}.top .row{min-height:57px}.brand{font-size:17px;gap:6px}.brand .tag{font-size:11px;margin-left:2px}
+.logo{width:27px;height:27px;font-size:18px}.hero p{font-size:13px}.tabs{justify-content:space-between;gap:0}.tabs button{padding:11px 7px;font-size:15px}
+.tabs small{font-size:11px;margin-right:4px}.frame{padding:16px}.frame p{font-size:16px}.steps{gap:4px}.steps b{font-size:13px}.steps small{font-size:11px}
+.arrow{font-size:14px}.pair,.docgrid{grid-template-columns:1fr}.stack{gap:12px}.panel{padding:14px}
+.actions button{width:100%}.box{padding:12px}.chip{padding:5px 10px}.filter{gap:6px}.hint{padding:12px}.actions .note{min-width:100%}
+}
+@media(max-width:365px){.tabs small{display:none}.brand .tag{display:none}.steps b{font-size:12px}.steps .arrow{font-size:12px}.steps{gap:3px}.frame{padding:12px}.steps small{font-size:10px}}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap row"><div class="brand"><span class="logo">T</span>Tie <em>×</em> 共域 <span class="tag on">离线设计演示</span></div><button class="textbtn" data-action="reset">重置演示</button></div></header>
+<main class="wrap">
+<section class="hero"><h1>同一份知识，换个场景怎么用？</h1><p>试着切换账号与设备，查看哪些资料能引用、哪些内容会同步。</p></section>
+<nav class="tabs" aria-label="演示步骤" id="tabs"></nav>
+<div id="content"></div>
+<footer>评审稿 v0.1　·　全部为虚构示例。操作仅影响本页内存，不联网、不调用 Agent、不写入文件，刷新后重置。</footer>
+</main>
+<script>
+'use strict'
+const scenarios=[
+ ['offline','故障电脑离线','甲发消息 · 乙未参与','甲','Windows A','Windows B','离线'],
+ ['owner','本人跨设备','同一账号 · 目标可核实','甲','Windows A','Windows B','在线'],
+ ['colleague','换成团队同事','乙用自己的 Agent 查同一项目','乙','Linux C','Windows B','未核实'],
+ ['borrow','借用其他人的 Agent','甲借用乙的共享实例','甲','乙的 Agent','Windows B','未核实'],
+ ['conflict','两条记录互相矛盾','第四条资料是有效反证','甲','Windows A','Windows B','在线'],
+ ['revoked','在交付前撤权','先勾选资料，再模拟权限变化','甲','Windows A','Windows B','在线']
+]
+const pages=[
+ {id:'guide',title:'Windows 同步排查',team:'研发',project:'Tie',device:'',account:'',place:'团队库',excerpt:'先保留尚未同步的修改，再检查运行同步的进程能否找到 Git，核对冲突提示。',source:'排障手册 · 第 3 版',why:'当前项目 · Windows'},
+ {id:'manual',title:'Windows B 维护手册',team:'研发',project:'Tie',device:'Windows B',account:'',place:'团队库',excerpt:'这台电脑由维护人员管理。变更工具版本后，需要再次核实应用进程的运行环境。',source:'设备手册 · 第 2 版',why:'目标设备 · Windows B'},
+ {id:'pref',title:'我的排障记录格式',team:'',project:'Tie',device:'',account:'甲',place:'个人库',excerpt:'回复时请分列已核实的事实和待检查的项目，并附原始出处。',source:'个人偏好 · 第 1 版',why:'仅甲可读 · 项目 Tie'},
+ {id:'path',title:'Windows B 的工具位置',team:'研发',project:'Tie',device:'Windows B',account:'甲',place:'仅此设备',excerpt:'本地环境记录，工具目录和项目路径留在这台设备。项目归类不会改变读者。',source:'设备记录 · 私有',why:'当前设备'},
+ {id:'other',title:'共域项目联调手册',team:'研发',project:'共域',device:'',account:'',place:'团队库',excerpt:'项目目录发生变化后，重新确认目标设备和绑定。',source:'联调手册 · 第 1 版',why:'项目共域'}
+]
+const defaults=()=>({tab:0,scenario:'offline',picked:[],state:'preview',identity:'甲',device:'Windows B',filters:{project:['Tie'],team:[],account:[],device:[]},target:'local',common:'team',includePath:false,simulate:'normal',saved:null})
+let s=defaults()
+const $=id=>document.getElementById(id)
+const tag=(label,style='')=>`<span class="tag ${style}">${label}</span>`
+const hint=(head,msg,type='on')=>`<div class="hint ${type}" role="status"><strong>${head}</strong>${msg}</div>`
+const options=(items,key)=>items.map(([v,t])=>`<option value="${v}" ${key===v?'selected':''}>${t}</option>`).join('')
+const choice=(title,name,items,key,disabled=false)=>`<label class="control"><span>${title}</span><select id="${name}" ${disabled?'disabled':''}>${options(items,key)}</select></label>`
+const chip=(a,v,t,on)=>`<button class="chip" data-action="${a}" data-value="${v}" aria-pressed="${on}">${t}</button>`
+const why=(title,body)=>`<details><summary>${title}</summary><div>${body}</div></details>`
+const btn=(a,title,disabled=false,style='primary')=>`<button class="${style}" data-action="${a}" ${disabled?'disabled':''}>${title}</button>`
+function scenarioMenu(){
+ return `<aside class="panel side"><h2>切换会话场景</h2>${scenarios.map(([v,t,d])=>`<button data-action="scenario" data-value="${v}" aria-pressed="${s.scenario===v}">${t}<small>${d}</small></button>`).join('')}<p class="note">切换场景会清空原来的预览和选择，重新核对资料范围。</p></aside>
+ <div class="compact">${choice('切换会话场景','scene',scenarios,s.scenario)}</div>`
+}
+function lookup(){
+ const [scene,,,owner,host,target,online]=scenarios.find(x=>x[0]===s.scenario)
+ const revoked=s.state==='denied', borrowed=scene==='borrow'
+ const conflict={...pages[1],id:'counter',title:'同一进程的检查记录相互矛盾',source:'两份已关联的实测 · 待复核',why:'存在反证',excerpt:'相同设备、进程与时间段，一份记录称 Git 可见，另一份称找不到。暂不判断原因。'}
+ const visible=borrowed||revoked?[]:scene==='conflict'?[pages[0],conflict,pages[1]]:pages.slice(0,owner==='甲'?3:2)
+ let note=scene==='offline'?hint('Windows B 离线，只能提供参考','可以引用云端手册。未核实 B 的实际安装状态，不能用 A 的工具路径替代。','bad'):
+ scene==='borrow'?hint('共享实例不能从这里查询宿主的 Tie','甲可在自己的 Tie 阅读器中查阅。借用乙的 Agent 不会获得乙的个人登录。该入口的限制不代表原生工具已经隔离。','stop'):
+ scene==='colleague'?hint('乙使用自己的团队权限','乙能复用团队手册。只有项目相同，无法据此确认目标设备的现状。'):
+ scene==='conflict'?hint('发现反证，暂停依赖它的操作','前三条原始结果有重复。另查已授权的冲突记录时，第 4 条给出了相反结论。这里预留一条展示冲突。','bad'):
+ scene==='revoked'?hint('试试在发送前撤销成员权限','选中一条材料，点“检查本轮交付”，再模拟提交。此时系统将重新检查权限。','bad'):
+ hint('目标在线，仍需另行授权检查','已找到对应的云端手册。取得读取权限不会立即运行设备命令。')
+ if(revoked)note=hint('权限已变化，交付已取消','预览和勾选已清空。这次没有向模型提供任何资料。','stop')
+ const selected=visible.filter(x=>s.picked.includes(x.id))
+ const cards=visible.map(p=>`<label class="box"><div class="row"><div class="flex"><input type="checkbox" value="${p.id}" ${s.picked.includes(p.id)?'checked':''} ${s.state!=='preview'?'disabled':''}><strong>${p.title}</strong></div>${tag(p.place,p.place==='个人库'?'cool':'on')}</div><p>${p.excerpt}</p><small>${p.source}　·　${p.why}</small></label>`).join('')
+ const confirm=`<div class="stack divider">${hint('准备交给 '+owner+' 的本人私聊 · 示例模型','只交付所选 '+selected.length+' 条摘录。将复核账号、会话、项目、模型与内容版本。本次注入后的回复或历史可能保留副本。','cool')}<div class="actions">${btn('back','返回修改',false,'')}${btn('send',scene==='revoked'?'模拟撤权后提交':'模拟确认交付')}</div></div>`
+ const footer=s.state==='preview'?`<div class="actions divider"><span class="note">已选 ${selected.length} 条 · 当前仅本人预览</span>${btn('confirm','检查本轮交付',!selected.length)}</div>`:s.state==='confirm'?confirm:
+ `<div class="stack divider">${hint('已模拟交付 '+selected.length+' 条摘录','仅限原消息与选定模型。本次没有发起设备操作。'+(scene==='offline'?'故障电脑仍离线。':''))}<div class="actions">${btn('clear','重新预览',false,'')}${btn('toWrite','查看写回设计')}</div></div>`
+ return `<div class="layout">${scenarioMenu()}<div class="stack">
+ <div class="frame"><p>“帮我查一下这个项目的 Windows 同步排障办法，附上出处。”</p>
+ <div class="steps"><div><small>发起端 · ${owner}</small><b>手机 H</b></div><span class="arrow">→</span><div><small>Agent 宿主</small><b>${host}</b></div><span class="arrow">→</span><div><small>故障目标 · ${online}</small><b class="${online==='离线'?'offline':''}">${target}</b></div></div></div>
+ ${note}<section class="panel stack"><div class="row"><h2>项目资料 · Tie</h2>${tag(borrowed?'共享会话':revoked?'已撤权':owner+' 的本人私聊',borrowed||revoked?'stop':'on')}</div>
+ ${visible.length?`<p class="note">授权阅读器直查 · 仅展示摘录 · 最多三条</p>${cards}${footer}`:`<p>此场景不提供资料。可以更换场景重新演示。</p>${btn('clear','重置本场景',false,'')}`}
+ ${why('怎样防止查错资料？','本人查阅走独立阅读器，聊天和模型没有收到预览。勾选并确认后由原执行端重新核验一次。换人、换项目、换模型、改变内容或撤权，原选择失效。')}</section></div></div>`
+}
+const dimensions=[['project','项目'],['team','团队'],['account','账号'],['device','设备']]
+function library(){
+ const available=pages.filter(p=>(!p.account||p.account===s.identity)&&(p.place!=='仅此设备'||p.device===s.device))
+ const list=available.filter(p=>dimensions.every(([k])=>!s.filters[k].length||s.filters[k].includes(p[k])))
+ const filters=dimensions.map(([k,t])=>{
+  const values=[...new Set(available.map(p=>p[k]).filter(Boolean))]
+  return `<div class="filter"><b>${t}</b>${chip('dim',k+'|','不限',!s.filters[k].length)}${values.map(v=>chip('dim',k+'|'+v,v,s.filters[k].includes(v))).join('')}</div>`
+ }).join('')
+ const cards=list.map(p=>`<article class="box"><div class="row"><h3>${p.title}</h3>${tag(p.place,p.place==='仅此设备'?'bad':p.place==='个人库'?'cool':'on')}</div><p>${p.excerpt}</p><div class="chips">${dimensions.filter(([k])=>p[k]).map(([k,t])=>tag(t+' · '+p[k])).join('')}</div><small>${p.place==='仅此设备'?'设备私有 · 无同步任务':p.place==='团队库'?'研发团队可读 · 随工作区同步':'账号甲可读 · 随个人库同步'}</small></article>`).join('')
+ return `<div class="panel stack"><div class="row"><h2>在 Tie 按维度查看</h2>${btn('filterReset','清除筛选',false,'textbtn')}</div>
+ <div class="pair">${choice('当前 Tie 账号','identity',[['甲','甲 · 研发成员'],['乙','乙 · 研发成员']],s.identity)}
+ ${choice('正在查看的设备','device',[['Windows B','Windows B'],['Windows A','Windows A']],s.device)}</div>
+ <div class="filters divider">${filters}</div>
+ <p class="note">同一行选中任一值即可，不同行要同时满足。切换身份和设备会清除原有筛选。</p>
+ <div class="row divider"><h3>当前可见 · ${list.length} 篇</h3>${tag('只显示当前权限下的文档','on')}</div>
+ ${cards?`<div class="docgrid">${cards}</div>`:hint('没有符合全部条件的可见文档','试着减少一项筛选条件。','cool')}
+ ${hint('试着只选“设备 · Windows B”','切换查看设备后再筛选一次。已同步的维护手册可以跨设备阅读，私有文档只在所属设备的对应账号出现。')}
+ ${why('为什么本地记录也能归入研发团队？','团队维度表示它与谁有关。实际读者由所在工作区和授权决定，添加分类不会把设备私有内容分享到团队。')}
+ </div>`
+}
+function writeback(){
+ const done=!!s.saved, publishing=s.target!=='local', include=publishing&&s.includePath
+ const destination=s.target==='local'?'仅 Windows B · 账号甲':s.target==='private'?'甲的个人库':'研发团队库'
+ const receiver=s.common==='team'?'研发团队库':'甲的个人库'
+ const payload=include?'配置示例，路径 C:\\Demo\\Tie。':'配置示例，工具位置由目标设备解析。'
+ const localResult=s.simulate==='missing'?'待核对 · 没有收到设备回执':'已落盘 · Windows B 独立分区'
+ let result=''
+ if(done){
+  result=`<section class="panel stack"><h2>模拟保存结果</h2>${hint('通用步骤 · '+receiver,'服务器已确认，新建文档 1 份。')}
+  ${hint('设备原件 · '+localResult,s.simulate==='missing'?'不能断言保存完成。原设备重新核验后，按操作号查回执，不重发通用步骤。':'原件仅在 Windows B，未启用整库同步。',s.simulate==='missing'?'bad':'on')}
+  ${publishing?(s.simulate==='missing'?hint('发布副本 · 未开始','等待原设备确认后，由用户重新预览目标内容。','bad'):s.simulate==='receipt'?hint('发布副本 · 待核对','目标服务响应丢失。按原操作号查询，不创建第二份文档。','bad'):hint('已模拟发布 · '+destination,'目标库独立副本一份。修改本地原件不会同步更新该副本。')):''}
+  <div class="actions">${btn('edit','再试一次',false,'')}${publishing&&s.simulate==='receipt'?btn('receipt','模拟查回原回执'):''}</div></section>`
+ }
+ return `<div class="stack"><section class="panel stack"><div class="row"><h2>整理成两份经验</h2>${tag('独立场景 · 甲在 Windows B','cool')}</div>
+ <p class="note">模拟目标电脑已重新授权。这里不沿用查阅演示里的会话。选择只改变本页示例。</p>
+ <div class="pair"><section class="box"><div class="row">${tag('01　通用步骤','on')}${tag('项目 · Tie')}</div><h3>安装 Git 后的检查</h3><p>确认应用进程可见 Git，保留未同步修改，再判断是否存在冲突。</p>${choice('保存到','common',[['team','研发团队库'],['private','甲的个人库']],s.common,done)}<small>新建普通页 · 随工作区同步</small></section>
+ <section class="box"><div class="row">${tag('02　设备记录','bad')}${tag('设备 · Windows B')}</div><h3>这台电脑的工具位置</h3><p>本地原件包含演示路径 <code>C:\\Demo\\Tie</code>。默认留在设备。</p>${choice('本地保存后','target',[['local','仅留在 Windows B'],['private','另发副本到个人库'],['team','另发副本到研发团队库']],s.target,done)}
+ <small>原件保持私有 · 可按需发布独立副本</small></section></div>
+ ${publishing?`<label class="offer"><input id="includePath" type="checkbox" ${include?'checked':''} ${done?'disabled':''}>显式保留示例路径。${destination}的读者将能看到该路径。</label>`:''}
+ <div class="stack divider"><h3>确认前预览</h3>
+ <div class="box" id="payload"><strong>服务器会收到的内容</strong><p>${receiver} · 安装 Git 后的检查与上方通用步骤。</p>${publishing?`<p>${destination} · Windows B 设备说明。${payload}</p>`:'<p>没有设备记录、路径或本地页标识。</p>'}</div>
+ ${include?hint('示例路径将离开设备','仅在读者与内容均符合预期时确认。密钥和凭据禁止写入。','bad'):publishing?hint('发布副本，后续各自保存','如果需要持续同步，请在目标库中继续编辑这份设备文档。','cool'):''}
+ ${choice('模拟回执','simulate',[['normal','全部正常'],['missing','设备保存没有回执'],...(publishing?[['receipt','发布成功但响应丢失']]:[])],s.simulate,done)}
+ ${done?'':btn('save','模拟确认保存')}</div></section>${result}</div>`
+}
+function draw(){
+ $('tabs').innerHTML=['查资料','按维度看','写回经验'].map((label,i)=>`<button data-action="tab" data-value="${i}" aria-pressed="${s.tab===i}"><small>0${i+1}</small>${label}</button>`).join('')
+ $('content').innerHTML=[lookup,library,writeback][s.tab]()
+}
+function clearPreview(){s.state='preview';s.picked=[]}
+function clearFilters(){s.filters={project:[],team:[],account:[],device:[]}}
+function refresh(focus,scroll){
+ draw()
+ const next=focus&&document.querySelector(focus)
+ if(next&&!next.disabled)next.focus({preventScroll:true})
+ if(scroll)document.querySelector(scroll)?.scrollIntoView({block:'nearest'})
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button')
+ if(!b||b.disabled)return
+ const a=b.dataset.action,v=b.dataset.value
+ let scroll='',focus='button[data-action="'+a+'"]'+(v?'[data-value="'+v+'"]':'')
+ switch(a){
+  case 'reset':s=defaults();break
+  case 'tab':s.tab=Number(v);clearPreview();break
+  case 'toWrite':s.tab=2;clearPreview();scroll='#tabs';break
+  case 'scenario':s.scenario=v;clearPreview();break
+  case 'clear':clearPreview();break
+  case 'confirm':if(!s.picked.length)return;s.state='confirm';scroll='[data-action="send"]';focus=scroll;break
+  case 'back':s.state='preview';focus='[data-action="confirm"]';break
+  case 'send':if(s.state!=='confirm'||!s.picked.length)return
+    if(s.scenario==='revoked'){clearPreview();s.state='denied';scroll='.hint'}else{s.state='sent';scroll='[data-action="toWrite"]'}break
+  case 'dim':{const [k,n]=v.split('|'),arr=s.filters[k];s.filters[k]=!n?[]:arr.includes(n)?arr.filter(x=>x!==n):[...arr,n];break}
+  case 'filterReset':clearFilters();break
+  case 'save':s.saved=true;scroll='[data-action="edit"]';break
+  case 'receipt':s.simulate='normal';scroll='[data-action="edit"]';break
+  case 'edit':s.saved=null;scroll='#target';break
+  default:return
+ }
+ refresh(focus,scroll)
+})
+document.addEventListener('change',e=>{
+ const el=e.target,key=el.id,v=el.value
+ let focus=key?'#'+key:'input[value="'+v+'"]'
+ if(key==='scene'){s.scenario=v;clearPreview()}
+ else if(key==='identity'||key==='device'){s[key]=v;clearFilters()}
+ else if(key==='includePath')s.includePath=el.checked
+ else if(key==='common'||key==='target'||key==='simulate'){
+  s[key]=v
+  if(key==='target'){s.includePath=false;s.simulate='normal'}
+ }
+ else if(el.type==='checkbox'){s.picked=el.checked?[...s.picked,v]:s.picked.filter(x=>x!==v)}
+ refresh(focus)
+})
+draw()
+</script>
+</body>
+</html>

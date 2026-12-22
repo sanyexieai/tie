@@ -137,6 +137,40 @@ it('does not run backend sync or cursor reads for temporary sources', async () =
   expect(store.pageBackendSync('external')).toBeNull()
 })
 
+it('keeps device pages outside implicit sync and clears them when account changes', async () => {
+  const store = setup()
+  const backend = useBackendStore()
+  backend.profile = {
+    endpoint: 'https://backend.example.test', accessToken: 'fixture', refreshToken: null, accessExpiresAt: null,
+    user: { id: 'usr_fixture', name: 'Fixture', email: 'fixture@example.test', createdAt: '' },
+  }
+  const id = 'src_local_private_fixture'
+  store.workspace!.sources.unshift({ id, name: '本机知识', path: '/device', kind: 'local' })
+  store.pages.push({ ...page('note', id), tags: ['team:test', 'device:pc', 'project:tie'] })
+  expect(store.defaultStorageSourceId).toBe('local:a')
+  vi.spyOn(backendService, 'listWorkspaces').mockResolvedValue([{ id: 'ws_fixture', name: 'Fixture', ownerId: 'usr_fixture', createdAt: '' }])
+  native.invoke.mockImplementation(async (command: string) => command === 'sync_backend_workspace' ? { pushed: 0, pulled: 0, conflicts: [] } : {})
+  await store.syncBackendNow()
+  expect(native.invoke.mock.calls.some(([, args]) => args?.sourceId === id)).toBe(false)
+  expect(store.pageBackendSync('note')).toBeNull()
+  expect(await store.movePage('note', 'local')).toBe(false)
+  const create = vi.spyOn(workspaceService, 'createPage').mockResolvedValue({ ...page('child', id), parentId: 'note' })
+  await store.createPage('note')
+  expect(create).toHaveBeenCalledWith('note', id)
+  const save = vi.spyOn(workspaceService, 'savePage').mockImplementation(async p => p)
+  Object.assign(window, { setTimeout: vi.fn(), clearTimeout: vi.fn() })
+  expect(await store.copyPageTree('note', null)).toEqual([])
+  expect(save).not.toHaveBeenCalled()
+  expect(store.publicationPage?.id).toBe('note')
+  expect(store.pages.some(p => p.id === 'note')).toBe(true)
+  store.activePageId = 'note'
+  backend.profile.user!.id = 'other'
+  expect(store.publicationPage).toBeNull()
+  expect(store.activePageId).toBeNull()
+  expect(store.pages.some(p => p.storageSourceId === id)).toBe(false)
+  expect(store.allSources.some(s => s.id === id)).toBe(false)
+})
+
 it.each(['switch', 'open', 'close'])('waits for the actual registered save before %s changes the visible page or session source', async (action) => {
   const store = setup()
   store.openPage('external')
