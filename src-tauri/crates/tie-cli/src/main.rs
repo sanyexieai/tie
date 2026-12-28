@@ -197,8 +197,10 @@ enum Commands {
     Get {
         id_or_title: String,
     },
-    /// Search pages by query and/or tag
+    /// Hybrid page search. Use --lexical for full text alone.
     Search {
+        #[arg(long)]
+        lexical: bool,
         #[arg(default_value = "")]
         query: String,
         #[arg(long)]
@@ -464,8 +466,9 @@ fn run() -> Result<(), String> {
                         .ok_or_else(|| format!("页面不存在：{id_or_title}"))?;
                     print_json(&page)
                 }
-                Commands::Search { query, tag, limit } => {
-                    let results = ws.search(&query, tag.as_deref(), limit, false)?;
+                Commands::Search { query, tag, limit, lexical } => {
+                    let mode = if lexical { tie_local::SearchMode::Lexical } else { tie_local::SearchMode::Hybrid };
+                    let results = ws.search_with_mode(&query, tag.as_deref(), limit, false, None, &[], None, None, mode)?;
                     print_json(&serde_json::json!({
                         "workspace": ws.root().display().to_string(),
                         "results": results,

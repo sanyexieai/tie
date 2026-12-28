@@ -23,6 +23,7 @@ import { workspaceService } from '@/services/workspace'
 import { useBackendStore } from '@/stores/backend'
 import { encryptMarkdown, isEncryptedMarkdown, lockAllWorkspaceEncryption } from '@/services/encrypted-markdown'
 import { cacheProtectedPage, clearProtectedPages, protectedPageAuthorization, protectedPageView } from '@/services/protected-pages'
+import { fuseSearchResults, useSemanticSearch } from '@/services/hybrid-search'
 import { SearchEngine, loadPinyin, pinyinReady, wantsPinyin, type SearchDoc } from '@/services/search'
 import { deleteView as deleteStoredView, loadViews, saveView, updateViewMembers } from '@/services/view-store'
 import { emptyView, memberIds, renamedView, resolveView, withAnchor, withoutAnchor, withScope, type ViewDefinition, type ViewMember, type ViewMembersPatch } from '@/services/views'
@@ -379,10 +380,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     markdown: protectedPageView(page)?.markdown ?? null,
     updatedAt: page.updatedAt,
   })))
+  const semanticHits = useSemanticSearch(() => {
+    if (!searchQuery.value.trim() || !desktopCanSync()) return null
+    return {
+      query: searchQuery.value, pages: searchPages.value, sources: allSources.value,
+      scoped: !!activeView.value && !searchOutsideView.value,
+    }
+  })
   const searchResults = computed<SearchResult[]>(() => {
     if (!searchQuery.value.trim()) return []
     void pinyinVersion.value
-    return searchEngine.search(searchDocs.value, searchQuery.value, { signals: searchSignals.value }).flatMap((hit) => {
+    const lexical = searchEngine.search(searchDocs.value, searchQuery.value, { signals: searchSignals.value })
+    return fuseSearchResults(lexical, semanticHits.value, searchPages.value, searchQuery.value).flatMap((hit) => {
       const page = searchPages.value.get(hit.id)
       if (!page) return []
       const source = allSources.value.find((item) => item.id === page.storageSourceId)

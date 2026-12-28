@@ -127,6 +127,7 @@ pub fn run() {
             s3::files::ingest_s3_workspace_file,
             s3::files::prepare_s3_workspace_file,
             local::commands::load_workspace,
+            local::commands::semantic_workspace_search,
             local::commands::page_file_path,
             local::commands::list_workspace_views,
             local::commands::save_workspace_view,

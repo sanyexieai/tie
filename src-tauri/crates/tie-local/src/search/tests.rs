@@ -25,7 +25,7 @@ fn write(ws: &LocalWorkspace, title: &str, markdown: &str, tags: &[&str]) -> Str
 }
 
 fn request(query: &str) -> Request<'_> {
-    Request { query, tag: None, limit: 20, include_deleted: false, root: None, exclude: &[], password: None, only: None }
+    Request { mode: SearchMode::Hybrid, query, tag: None, limit: 20, include_deleted: false, root: None, exclude: &[], password: None, only: None }
 }
 
 fn ids(hits: &[SearchHit]) -> Vec<String> {
@@ -263,6 +263,8 @@ fn search_benchmark() {
     println!("index size: {} KiB", size / 1024);
     let _ = fs::remove_dir_all(&dir);
 }
+
+mod hybrid;
 
 #[test]
 fn epoch_days_matches_known_dates() {

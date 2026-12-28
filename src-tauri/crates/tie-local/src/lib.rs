@@ -35,7 +35,7 @@ pub use links::*;
 pub use pack::*;
 pub use page::*;
 pub use paths::*;
-pub use search::SearchIndexStatus;
+pub use search::{SearchIndexStatus, SearchMode};
 pub use views::{resolve_members, with_view_lock, ResolvedView, ViewDefinition, ViewMember, ViewMembersPatch, ViewReason};
 pub use settings::*;
 pub use solution::*;

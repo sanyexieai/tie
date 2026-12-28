@@ -37,6 +37,7 @@ pub struct PageSummary {
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     pub page: PageSummary,
+    pub locked: bool,
     pub score: i32,
     pub snippet: String,
     /// Ancestors from the top-level category to the direct parent.
@@ -321,7 +322,16 @@ impl LocalWorkspace {
         password: Option<&str>,
         only: Option<&HashSet<String>>,
     ) -> Result<Vec<SearchHit>, String> {
-        crate::search::search(self, &crate::search::Request { query, tag, limit, include_deleted, root, exclude, password, only })
+        self.search_with_mode(query, tag, limit, include_deleted, root, exclude, password, only, crate::SearchMode::Hybrid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_mode(
+        &self, query: &str, tag: Option<&str>, limit: usize, include_deleted: bool,
+        root: Option<&str>, exclude: &[String], password: Option<&str>,
+        only: Option<&HashSet<String>>, mode: crate::SearchMode,
+    ) -> Result<Vec<SearchHit>, String> {
+        crate::search::search(self, &crate::search::Request { mode, query, tag, limit, include_deleted, root, exclude, password, only })
     }
 
     pub(crate) fn resolve_scope_page<'a, T: ScopeNode>(pages: &'a [T], key: &str) -> Result<&'a T, String> {

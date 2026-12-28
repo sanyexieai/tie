@@ -523,7 +523,8 @@ fn tool_defs() -> Vec<Value> {
             "exclude": { "type": "array", "items": { "type": "string" }, "description": "忽略这些节点及各自全部后代；优先使用节点 ID" },
             "view": { "type": "string", "description": "视图 id。只保留该视图的页面，再应用 root 和 exclude" }
         }))),
-        tool("tie_search", "先用 tie_tree 逐级选择知识分类，再按关键词或标签搜索。做项目或看方案时传 view，只在该视图里搜。root 限定相关子树，exclude 忽略无关分支；结果带分类路径。加密页面默认仅搜索元数据；提供 password 时只在本次查询内尝试解锁相关正文，不保存密码或授权。", obj_props(json!({
+        tool("tie_search", "按需用自然语言或关键词混合搜索，优先复用已有摘录，需全文再 tie_get。做项目或看方案时传 view，只在该视图里搜。root 限定相关子树，exclude 忽略无关分支；结果带分类路径。加密页面默认仅搜索元数据；提供 password 时只在本次查询内尝试解锁相关正文，不保存密码或授权。", obj_props(json!({
+            "mode": { "type": "string", "enum": ["hybrid", "lexical"], "description": "默认 hybrid 融合全文和本地语义，lexical 只查全文。引号和排除词使用严格全文匹配。" },
             "query": { "type": "string", "description": "多个词需同时出现（没有结果时退为任一出现）；\"短语\" 要求原样连续出现；-词 排除；tag:名称 或 #名称 按标签过滤。中文任意两字以上子串都能命中" },
             "tag": { "type": "string" },
             "limit": { "type": "integer" },
@@ -746,7 +747,12 @@ fn call_tool_in(ws: &LocalWorkspace, name: &str, args: &Value, scoped: Option<&H
                 only = allowed_ids(only, Some(&restricted));
                 scope["restrictedVersion"] = json!(1);
             }
-            let hits = ws.search_scoped_filtered(query, str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?, only.as_ref())?;
+            let mode = match optional_string_arg(args, "mode")? {
+                None | Some("hybrid") => tie_local::SearchMode::Hybrid,
+                Some("lexical") => tie_local::SearchMode::Lexical,
+                _ => return Err("mode 只支持 hybrid 或 lexical".into()),
+            };
+            let hits = ws.search_with_mode(query, str_arg(args, "tag"), limit, false, root, &exclude, protection::password(args)?, only.as_ref(), mode)?;
             Ok(json!({
                 "workspace": ws.root().display().to_string(),
                 "backend": "tie",
@@ -1123,6 +1129,7 @@ fn flatten_hits(hits: Vec<tie_local::SearchHit>) -> Vec<Value> {
     hits.into_iter()
         .filter_map(|hit| {
             let mut page = serde_json::to_value(hit.page).ok()?;
+            if hit.locked { page["locked"] = json!(true); }
             page["snippet"] = json!(hit.snippet);
             page["score"] = json!(hit.score);
             page["breadcrumb"] = json!(hit
@@ -1430,6 +1437,7 @@ mod tests {
         let body_search = call_tool(&ws, "tie_search", &json!({"query":"opaque-search-needle"})).unwrap();
         assert!(body_search["results"].as_array().unwrap().is_empty());
         let metadata_search = call_tool(&ws, "tie_search", &json!({"query":"deployment","tag":"private"})).unwrap();
+        assert_eq!(metadata_search["results"][0]["locked"], true);
         assert_eq!(metadata_search["results"][0]["snippet"], "已加密，解锁后查看正文");
         call_tool(&ws, "tie_write", &json!({"pageId":id,"title":"Renamed private deployment"})).unwrap();
         assert_eq!(ws.get_by_id(id).unwrap().unwrap().markdown, encrypted);
@@ -1522,6 +1530,25 @@ mod tests {
             assert!(!local_only_request(&message), "{name}");
         }
         assert!(!local_only_request(&json!({"method": "initialize"})));
+    }
+
+    #[test]
+    fn hybrid_search_respects_restricted_ids_and_lexical_mode() {
+        let dir = std::env::temp_dir().join(format!("tie-mcp-hybrid-{}", tie_local::new_page_id()));
+        let ws = LocalWorkspace::init(&dir, "src_test").unwrap();
+        let recovery = ws.write_page(WritePageInput {
+            title: Some("凭证手册".into()),
+            markdown: Some("reset password".into()),
+            ..Default::default()
+        }).unwrap().page;
+        let query = "忘记密码怎么办";
+        let hybrid = call_tool(&ws,"tie_search",&json!({"query":query,"onlyPageIds":[recovery.id]})).unwrap();
+        assert_eq!(hybrid["results"][0]["id"], recovery.id);
+        for args in [json!({"query":query,"mode":"lexical"}),json!({"query":query,"onlyPageIds":["pg_other"]})] {
+            assert_eq!(call_tool(&ws,"tie_search",&args).unwrap()["results"],json!([]));
+        }
+        assert!(call_tool(&ws,"tie_search",&json!({"mode":"unknown"})).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

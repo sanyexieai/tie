@@ -1,0 +1,86 @@
+登录 登陆 登入 认证 登录不上 login signin authenticate authentication
+密码 口令 密码忘了 忘记密码 password passphrase credentials
+找回 重置 恢复 复原 还原 挽回 recover restore recovery reset
+账户 帐户 账号 帐号 account accounts
+权限 授权 许可 访问控制 permission permissions access authorization
+加密 密文 机密 encrypt encryption encrypted
+凭据 密钥 令牌 证书 token credential certificate
+安全 防护 保护 安保 security secure protection
+隐私 私密 私有 privacy private
+备份 副本 容灾 灾备 备份数据 backup backups snapshot
+删除 移除 清除 擦除 删掉 误删 垃圾箱 回收站 delete remove deleted trash
+丢失 不见 找不到 丢了 missing lost loss
+存储 保存 落盘 持久化 storage store save persistence
+数据库 数据库系统 db database databases mysql postgres postgresql sqlite
+检索 搜索 查询 查找 搜寻 搜一下 搜到 search query lookup retrieval
+文档 资料 文件 document documents file files
+知识库 知识 笔记 记忆 wiki knowledge notes memory
+图片 图像 照片 image images photo picture
+附件 上传 传文件 upload attachment attachments
+下载 下载不了 获取安装包 download downloading
+更新 升级 升版 新版本 更新包 upgrade update updater updates
+安装 装机 安装包 安装程序 install setup installer installation
+发布 上线 发版 交付 投产 部署 release publish deploy rollout deployment
+回退 回滚 降级 撤回 rollback revert downgrade
+启动 打开 开机 start startup launch boot
+重启 重新启动 重开 restart reboot
+崩溃 闪退 卡死 无响应 死机 crash hangs freeze
+报错 错误 异常 出错 故障 失败 失效 不成功 error failed failure errors exception
+排查 诊断 排障 调试 定位问题 故障排除 debug debugging troubleshoot troubleshooting diagnostics
+修复 解决 修理 处理 fix repair resolve
+网络 联网 上网 网络连接 network networking
+连接 连通 连不上 断开 断连 无法连接 连接不上 connect connection connectivity disconnect
+超时 timeout timedout
+代理 proxy proxies
+域名 解析 dns
+服务器 服务端 后台 后端 server backend
+客户端 前端 client frontend
+本机 本地 离线 local offline
+云端 云上 云服务 cloud
+同步 一致性 同步数据 sync synchronize synchronization
+冲突 合并冲突 conflict conflicts
+缓存 cache caching
+性能 加速 优化 提速 效率 慢 卡顿 延迟 performance speed slow latency optimization
+日志 日志文件 记录 log logs logging
+配置 设置 参数 选项 config configuration settings configure
+构建 编译 打包 build compile compilation packaging
+代码 源码 源代码 code source
+测试 验证 校验 test tests testing validation
+版本 版本号 version revision
+分支 branch branches
+仓库 代码库 repository repo
+提交 commit commits
+接口 api endpoint
+容器 docker containers container
+依赖 dependencies dependency
+任务 工作 待办 事项 task tasks todo work
+计划 规划 排期 日程 安排 schedule roadmap plan planning
+会议 开会 例会 会谈 meeting meetings
+纪要 摘要 总结 概要 要点 summary minutes recap
+协作 共享 分享 协同 collaboration sharing share
+团队 小组 群组 team group
+项目 工程 project projects
+用户 客户 使用者 user users customer
+帮助 指南 教程 手册 文档指南 步骤 方法 攻略 help manual tutorial guide instructions
+费用 价格 成本 花费 开销 收费 cost costs price pricing
+付款 支付 付钱 payment pay
+退款 退钱 退费 refund
+发票 开票 invoice
+出差 差旅 travel trip
+报销 reimbursement reimburse
+休假 请假 假期 年假 vacation leave holiday
+招聘 招人 面试 hiring recruitment interview
+合同 协议 contract agreement
+邮件 邮箱 电子邮件 mail email
+通知 消息 提醒 notification message alert
+删除线 划掉 strikethrough
+手机 移动端 mobile phone
+电脑 桌面端 计算机 desktop computer pc
+安卓 android
+苹果电脑 mac macos
+微软系统 视窗 windows win10 win11
+人工智能 智能助手 智能体 ai agent agents
+模型 大模型 model llm
+向量 嵌入 embedding embeddings vector vectors
+语义 含义 意思 semantic meaning
+索引 index indexing

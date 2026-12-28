@@ -701,6 +701,23 @@ test('conflicts consider the complete visible project, including private evidenc
     assert.equal((await read('bob')).items.find(item => item.id === first).deliverable, false)
   })
 
+test('hybrid project preview returns a translated match and excludes a better match outside the project',
+  { skip: !process.env.TIE_TEST_CLI || !!process.env.TIE_EMBEDDING_MODEL, timeout: 90000 }, async t => {
+    const { call, post } = await fixture(t)
+    const { id: project } = await call('alice', 'knowledge/entities', {
+      name: 'Operations', kind: 'project', visibility: 'workspace',
+    })
+    const { emptyRevision } = await call('alice', 'knowledge/catalog')
+    const { pageId } = await post('alice', randomUUID(), { title: 'Runbook', markdown: 'database backup' })
+    await call('alice', 'pages/' + pageId + '/bindings', { add: [project] }, 200, 'PATCH', emptyRevision)
+    const query = '如何备份数据库'
+    const outside = await post('alice', randomUUID(), { title: query, markdown: 'outside scope' })
+    const preview = await call('alice', 'knowledge/preview', { query, project })
+    assert.deepEqual(preview.items.map(row => row.id), [pageId])
+    assert.equal(preview.items[0].excerpt, 'database backup')
+    assert(!JSON.stringify(preview).includes(outside.pageId))
+  })
+
 test('on-demand lookup is limited to a redeemed selection, worker login and unchanged sources',
   { skip: !process.env.TIE_TEST_CLI, timeout: 90000 }, async t => {
     const { call, post, sessions, revokeSession, team } = await fixture(t)

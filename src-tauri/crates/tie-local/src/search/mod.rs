@@ -1,5 +1,8 @@
-//! Full-text search over a local workspace (CLI / MCP). See `docs/search.md`.
+//! Hybrid search over a local workspace (CLI / MCP / desktop). See `docs/search.md`.
 
+mod embedding;
+mod hnsw;
+mod semantic;
 mod index;
 mod query;
 mod rank;
@@ -27,7 +30,17 @@ const TITLE_PREFIX_BONUS: f32 = 8.0;
 const RECENCY_BONUS: f32 = 2.0;
 const RECENCY_DAYS: f32 = 90.0;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    #[default]
+    Hybrid,
+    Lexical,
+    Semantic,
+}
+
 pub(crate) struct Request<'a> {
+    pub mode: SearchMode,
     pub query: &'a str,
     pub tag: Option<&'a str>,
     pub limit: usize,
@@ -42,6 +55,7 @@ pub(crate) struct Request<'a> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchIndexStatus {
+    pub vector: Option<semantic::VectorStatus>,
     pub path: String,
     pub version: u32,
     pub pages: usize,
@@ -53,6 +67,7 @@ pub struct SearchIndexStatus {
 
 struct Corpus<'a> {
     summaries: Vec<PageSummary>,
+    store: Option<&'a index::Store>,
     index: &'a Index,
     fields: rank::Fields,
     load: &'a dyn Fn(&str) -> Option<Page>,
@@ -65,6 +80,9 @@ pub(crate) fn search(ws: &LocalWorkspace, request: &Request) -> Result<Vec<Searc
                 return search_store(ws, &store, request);
             }
         }
+    }
+    if request.mode == SearchMode::Semantic {
+        return Ok(Vec::new());
     }
     search_scan(ws, request)
 }
@@ -87,7 +105,7 @@ fn search_store(ws: &LocalWorkspace, store: &index::Store, request: &Request) ->
         });
     }
     let load = |id: &str| paths.get(id).and_then(|path| open_with_known_meta(ws.root(), path, Some(id), ws.default_source_id()));
-    run(Corpus { summaries, index: &store.index, fields: store.fields, load: &load }, request)
+    run(Corpus { summaries, store: Some(store), index: &store.index, fields: store.fields, load: &load }, request)
 }
 
 /// Reads every page and searches an in-memory index. Used when the on-disk
@@ -109,11 +127,14 @@ fn search_scan(ws: &LocalWorkspace, request: &Request) -> Result<Vec<SearchHit>,
     let by_id: HashMap<&str, &Page> = pages.iter().map(|page| (page.id.as_str(), page)).collect();
     let load = |id: &str| by_id.get(id).map(|page| (*page).clone());
     let summaries = pages.iter().map(LocalWorkspace::summarize).collect();
-    run(Corpus { summaries, index: &index, fields, load: &load }, request)
+    run(Corpus { summaries, store: None, index: &index, fields, load: &load }, request)
 }
 
 fn run(corpus: Corpus, request: &Request) -> Result<Vec<SearchHit>, String> {
     let parsed = query::parse_query(request.query);
+    if request.mode == SearchMode::Semantic && (!parsed.has_text() || !parsed.phrases.is_empty() || !parsed.excludes.is_empty()) {
+        return Ok(Vec::new());
+    }
     let limit = request.limit.clamp(1, 50);
     let fields = corpus.fields;
     let request_tag = request.tag.map(str::trim).filter(|tag| !tag.is_empty());
@@ -154,11 +175,16 @@ fn run(corpus: Corpus, request: &Request) -> Result<Vec<SearchHit>, String> {
         return Ok(listed
             .into_iter()
             .take(limit)
-            .map(|summary| SearchHit {
-                snippet: (corpus.load)(&summary.id).map(|page| LocalWorkspace::snippet(&page, snippet_query)).unwrap_or_default(),
-                breadcrumb: LocalWorkspace::page_breadcrumb(&summary.id, &by_id),
-                page: summary.clone(),
-                score: 0,
+            .map(|summary| {
+                let page = (corpus.load)(&summary.id);
+                let locked = page.as_ref().is_some_and(|p| is_encrypted_markdown(&p.markdown));
+                SearchHit {
+                    locked,
+                    snippet: page.map(|p| LocalWorkspace::snippet(&p, snippet_query)).unwrap_or_default(),
+                    breadcrumb: LocalWorkspace::page_breadcrumb(&summary.id, &by_id),
+                    page: summary.clone(),
+                    score: 0,
+                }
             })
             .collect());
     }
@@ -201,8 +227,8 @@ fn run(corpus: Corpus, request: &Request) -> Result<Vec<SearchHit>, String> {
         }
         Ok(found)
     };
-    let mut candidates = execute(true)?;
-    if candidates.is_empty() && parsed.terms.len() > 1 {
+    let mut candidates = if request.mode == SearchMode::Semantic { Vec::new() } else { execute(true)? };
+    if request.mode != SearchMode::Semantic && candidates.is_empty() && parsed.terms.len() > 1 {
         candidates = execute(false)?;
     }
 
@@ -210,7 +236,7 @@ fn run(corpus: Corpus, request: &Request) -> Result<Vec<SearchHit>, String> {
     let today = today_days();
     let mut best: HashMap<String, f32> = HashMap::new();
     for (score, id) in candidates {
-        let Some(summary) = by_id.get(&id) else { continue };
+        let Some(summary) = by_id.get(&id).filter(|s| in_scope(s)) else { continue };
         let title = tokenizer::normalize(&summary.title);
         let mut total = score;
         if title == text {
@@ -226,17 +252,37 @@ fn run(corpus: Corpus, request: &Request) -> Result<Vec<SearchHit>, String> {
     }
     let mut ranked: Vec<(f32, &PageSummary)> = best.iter().filter_map(|(id, score)| by_id.get(id).map(|summary| (*score, summary))).collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.updated_at.cmp(&a.1.updated_at)));
+    let mut offsets = HashMap::new();
+    let semantic_query = request.mode != SearchMode::Lexical && parsed.phrases.is_empty()
+        && parsed.excludes.is_empty() && !text.is_empty();
+    if let Some(store) = corpus.store.filter(|_| semantic_query) {
+        let scope = (scoped || !tags.is_empty()).then(|| summaries.iter()
+            .filter(|s| in_scope(s)).map(|s| s.id.as_str()).collect::<HashSet<_>>());
+        let matches = semantic::search(store, corpus.load, &text, scope.as_ref(), limit).unwrap_or_default();
+        if !matches.is_empty() {
+            offsets = semantic::fuse(&mut ranked, matches, &by_id, &text, in_scope);
+        }
+    }
     ranked.truncate(limit);
     let positive = parsed.positive();
     Ok(ranked
         .into_iter()
-        .map(|(score, summary)| SearchHit {
-            snippet: (corpus.load)(&summary.id)
-                .map(|page| if is_encrypted_markdown(&page.markdown) { ENCRYPTED_SNIPPET.to_owned() } else { text::snippet(&page.markdown, &positive) })
-                .unwrap_or_default(),
-            breadcrumb: LocalWorkspace::page_breadcrumb(&summary.id, &by_id),
-            page: summary.clone(),
-            score: ((score * 100.0).round() as i32).max(1),
+        .filter_map(|(score, summary)| {
+            let page = (corpus.load)(&summary.id)?;
+            let locked = is_encrypted_markdown(&page.markdown);
+            let snippet = if locked {
+                ENCRYPTED_SNIPPET.to_owned()
+            } else if let Some(&offset) = offsets.get(&summary.id) {
+                text::page_text(&page.markdown).preview.chars().skip(offset).take(160).collect()
+            } else {
+                text::snippet(&page.markdown, &positive)
+            };
+            Some(SearchHit {
+                locked, snippet,
+                breadcrumb: LocalWorkspace::page_breadcrumb(&summary.id, &by_id),
+                page: summary.clone(),
+                score: ((score * 100.0).round() as i32).max(1),
+            })
         })
         .collect())
 }
@@ -264,6 +310,7 @@ fn epoch_days(stamp: &str) -> Option<i64> {
 pub(crate) fn status(ws: &LocalWorkspace) -> SearchIndexStatus {
     let path = index::index_dir(ws.root()).display().to_string();
     let report = |pages, pending, error: Option<String>| SearchIndexStatus {
+        vector: None,
         path: path.clone(),
         version: index::SCHEMA_VERSION,
         pages,
@@ -275,7 +322,14 @@ pub(crate) fn status(ws: &LocalWorkspace) -> SearchIndexStatus {
         Ok(store) => {
             let pages = store.manifest.entries.values().filter(|entry| !entry.id.is_empty()).map(|entry| &entry.id).collect::<HashSet<_>>().len();
             match index::pending_count(&store, ws.root()) {
-                Ok(pending) => report(pages, pending, None),
+                Ok(pending) => {
+                    let mut result = report(pages, pending, None);
+                    result.vector = semantic::status(&store).map(|mut v| {
+                        v.ready &= pending == 0;
+                        v
+                    });
+                    result
+                },
                 Err(error) => report(pages, 0, Some(error)),
             }
         }
@@ -292,6 +346,12 @@ pub(crate) fn rebuild(ws: &LocalWorkspace) -> Result<SearchIndexStatus, String> 
     if !index::refresh(&mut store, ws.root(), ws.default_source_id())? {
         return Err("搜索索引正被其他进程写入，请稍后重试".into());
     }
+    let mut paths = HashMap::new();
+    for (key, entry) in &store.manifest.entries {
+        paths.entry(entry.id.as_str()).or_insert_with(|| ws.root().join(key));
+    }
+    let load = |id: &str| paths.get(id).and_then(|path| open_with_known_meta(ws.root(), path, Some(id), ws.default_source_id()));
+    semantic::search(&store, &load, "", None, 0).map_err(|e| format!("向量索引：{e}"))?;
     Ok(status(ws))
 }
 

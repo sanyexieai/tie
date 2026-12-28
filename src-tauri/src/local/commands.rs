@@ -895,6 +895,27 @@ fn open_source_workspace(app: &AppHandle, source_id: &str) -> Result<LocalWorksp
     LocalWorkspace::open(Path::new(&source.path), Some(source_id))
 }
 
+/// Only registered local roots can be searched. Never accept a path or unlocked body from the UI.
+#[tauri::command]
+pub(crate) async fn semantic_workspace_search(
+    app: AppHandle,
+    source_id: String,
+    query: String,
+    only: Option<std::collections::HashSet<String>>,
+) -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ws = open_source_workspace(&app, &source_id)?;
+        let hits = ws.search_with_mode(
+            &query, None, 32, false, None, &[], None, only.as_ref(),
+            tie_storage::local::SearchMode::Semantic,
+        )?;
+        Ok(hits.into_iter().filter(|hit| !hit.locked).map(|hit| json!({
+            "id": hit.page.id, "updatedAt": hit.page.updated_at,
+            "score": hit.score, "snippet": hit.snippet,
+        })).collect())
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub(crate) fn list_workspace_views(app: AppHandle, source_id: String) -> Result<Vec<ViewDefinition>, String> {
     open_source_workspace(&app, &source_id)?.list_views()
