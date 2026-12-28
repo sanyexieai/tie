@@ -5685,7 +5685,7 @@ dependencies = [
 
 [[package]]
 name = "tie"
-version = "1.0.94"
+version = "1.0.95"
 dependencies = [
  "futures-util",
  "jni 0.21.1",
